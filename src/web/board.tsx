@@ -13,7 +13,7 @@ export interface BoardProps {
   selected: string | null;
   mode: "list" | "columns";
   secret?: string;
-  embed?: boolean;
+  demo?: boolean;
   act: Act;
   ask: (asking: Asking) => void;
   go: (to: { task?: string | null; mode?: "list" | "columns"; home?: true; board?: string; sheet?: "share" | "connect"; fresh?: true }) => void;
@@ -51,7 +51,7 @@ function faces(task: TaskRow, kids: TaskRow[]) {
   );
 }
 
-export function BoardScreen({ view, detail, selected, mode, secret, embed, act, ask, go }: BoardProps) {
+export function BoardScreen({ view, detail, selected, mode, secret, demo, act, ask, go }: BoardProps) {
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [showClosed, setShowClosed] = useState(false);
@@ -84,7 +84,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
   const order = useMemo(() => [...groups.needs, ...groups.working, ...groups.next, ...(showClosed || mode === "columns" ? groups.closed : [])].map((task) => task.id), [groups, showClosed, mode]);
 
   useEffect(() => {
-    if (embed) return;
+    if (demo) return;
     const key = (event: KeyboardEvent) => {
       const typing = event.target instanceof HTMLElement && (event.target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName));
       const plain = !typing && !event.metaKey && !event.ctrlKey && !event.altKey && !document.querySelector("dialog[open], .w-pop");
@@ -107,7 +107,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [embed, go, query, order, selected, canDo]);
+  }, [demo, go, query, order, selected, canDo]);
 
   const total = view.lists.reduce((sum, list) => sum + list.open, 0);
   const fresh = view.tasks.length === 0 && !query;
@@ -144,8 +144,8 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
     { label: "New board", run: () => go({ fresh: true }) }
   ];
   const moreMenu: (MenuItem | "line")[] = [
-    { label: "Copy your link", hint: "Your way back in", run: () => (copy(link), toast("Your link is on your clipboard. Keep it somewhere safe.")) },
-    {
+    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => (copy(link), toast("Your link is on your clipboard. Keep it somewhere safe.")) }]),
+    ...(demo ? [] : [{
       label: "Copy board as Markdown",
       run: () =>
         void fetch(`/b/${view.id}.md`, { headers: { Authorization: `Bearer ${personToken(view.id, secret ?? "")}` } })
@@ -153,14 +153,14 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
           .then((text) => navigator.clipboard.writeText(text))
           .then(() => toast("The board is on your clipboard as Markdown."))
           .catch(() => toast("Couldn't copy the board. Try again."))
-    },
+    }]),
     ...(manage
       ? ([
-          "line",
+          ...(demo ? [] : ["line"]),
           { label: "Review agents' work", on: view.review, run: () => void act("PATCH", "/board", { review: !view.review }) },
           { label: view.paused ? "Let agents work again" : "Pause all agents", run: () => void act("PATCH", "/board", { paused: !view.paused }) },
-          "line",
-          { label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it goes for good, for everyone. This can't be undone.`, yes: "Delete board", run: () => void act("DELETE", "/board").then(() => go({ home: true })) }) }
+          ...(demo ? [] : ["line" as const]),
+          ...(demo ? [] : [{ label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it goes for good, for everyone. This can't be undone.`, yes: "Delete board", run: () => void act("DELETE", "/board").then(() => go({ home: true })) }) }])
         ] as (MenuItem | "line")[])
       : [])
   ];
@@ -249,7 +249,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
   };
 
   return (
-    <div className={`wb w-app${selected && !embed ? " on-task" : ""}${embed ? " is-embed" : ""}${mode === "columns" ? " is-columns" : ""}`} inert={embed}>
+    <div className={`wb w-app${selected ? " on-task" : ""}${demo ? " is-embed" : ""}${mode === "columns" ? " is-columns" : ""}`}>
       <header className="w-top">
         <a
           className="w-brand"
@@ -287,7 +287,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
             }
           />
         )}
-        <Segmented className="w-hide-phone" label="View" name={embed ? "view-demo" : "view"} value={mode} options={[["list", "List"], ["columns", "Columns"]]} onChange={(next) => go({ mode: next })} />
+        <Segmented className="w-hide-phone" label="View" name={demo ? "view-demo" : "view"} value={mode} options={[["list", "List"], ["columns", "Columns"]]} onChange={(next) => go({ mode: next })} />
         <span className="w-grow" />
         {view.paused &&
           (manage ? (
@@ -317,7 +317,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
         <Menu label="Board menu" className="icon ghost" align="right" items={moreMenu} button={<Icon name="dots" />} />
       </header>
 
-      {!embed && canDo && view.members.some((member) => member.status === "pending") && (
+      {canDo && view.members.some((member) => member.status === "pending") && (
         <div className="w-notice">
           <Joins view={view} act={act} />
         </div>
@@ -423,7 +423,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, embed, act, 
               <form onSubmit={add}>
                 <label className={`w-add${fresh ? " is-first" : ""}`}>
                   <Icon name="plus" />
-                  <input ref={addInput} className="w-bare" aria-label="Add a task" placeholder={fresh ? "What needs doing?" : tag ? `Add a task to ${listName(view, tag)}` : "Add a task"} value={title} maxLength={LIMITS.title} onChange={(event) => setTitle(event.target.value)} autoFocus={fresh && !embed} />
+                  <input ref={addInput} className="w-bare" aria-label="Add a task" placeholder={fresh ? "What needs doing?" : tag ? `Add a task to ${listName(view, tag)}` : "Add a task"} value={title} maxLength={LIMITS.title} onChange={(event) => setTitle(event.target.value)} autoFocus={fresh && !demo} />
                   <kbd className="w-hide-phone">{fresh || title ? "Enter" : "N"}</kbd>
                 </label>
               </form>

@@ -3,8 +3,7 @@ import { useLocation } from "wouter";
 import { LIMITS } from "../shared/contract.ts";
 import { AGENT_PROMPT } from "../shared/guide.ts";
 import { api, known, myName, remember, said } from "./api.ts";
-import { BoardScreen } from "./board.tsx";
-import { DEMO_DETAIL, DEMO_VIEW } from "./demo.ts";
+import { DemoBoard } from "./demo-board.tsx";
 import { Mark, Menu, Segmented, useCopied } from "./ui.tsx";
 
 export async function newBoard(navigate: (to: string) => void) {
@@ -90,8 +89,6 @@ const QUESTIONS: [string, string][] = [
   ["What if I lose my link?", "Whoever manages the board can send you a new one. If you were the only one on it, the board can't be opened again, so keep your link somewhere safe."]
 ];
 
-const noop = async () => null;
-
 export function Landing() {
   const [tab, setTab] = useState<"agents" | "humans">("agents");
   const [copied, copy] = useCopied();
@@ -162,8 +159,8 @@ export function Landing() {
       </section>
 
       <section className="w-wrap">
-        <div className="w-shot" aria-hidden="true">
-          <BoardScreen view={DEMO_VIEW} detail={DEMO_DETAIL} selected="tsk_2c9d1" mode="list" embed act={noop} ask={() => undefined} go={() => undefined} />
+        <div className="w-shot">
+          <DemoBoard />
         </div>
       </section>
 
