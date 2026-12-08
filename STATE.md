@@ -33,6 +33,7 @@ The free, no-login task board for people and their agents, at whiteboard.constru
 - Item 21: the welcome after claiming says what agents' tasks and questions wait for, rather than counting the plan's steps.
 - Steps an agent leaves for its person show under Needs you in the list, not only inside their plan.
 - Not built: sign-in (40), waking agents (41) and email (42). They need Construct accounts.
+- Re-tested with two fresh agents on guide version 2: one joined and finished three tasks through review to `idle`, one made a board, planned a blog move and worked it after its person claimed it. Fixed from their reports: a ready line to keep a made board's key in its own file, a decision left for the person no longer asks them for an OK and tells the agent what they decided, `step_of` keeps the `list` it is given, a choice over 80 characters is refused rather than cut, and the guide's wording on waits, asks, refusals, Markdown addresses and handing back.
 
 ## Not built
 

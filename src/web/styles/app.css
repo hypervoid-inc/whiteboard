@@ -390,6 +390,7 @@ body { overflow-wrap: break-word; }
 @media (max-width: 720px) {
   .wb .w-nav { grid-template-columns: 1fr auto; }
   .wb .w-share .w-face:nth-child(n + 3) { display: none; }
+  .wb .w-share { padding-inline: 6px; }
   .wb .w-task .button + .w-face { display: none; }
   .wb .w-task .w-t strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
   .wb .w-tags { flex-wrap: nowrap; overflow-x: auto; margin-inline: -16px; padding-inline: 16px; scrollbar-width: none; }

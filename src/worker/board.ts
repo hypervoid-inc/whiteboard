@@ -467,6 +467,11 @@ export class Board extends DurableObject<Env> {
     this.event("ready", task, null, `${task.id} ${quote(task.title)} is ready to take.`, task.list);
   }
 
+  // WHY: an agent that leaves a decision for its person is waiting on it, so what the person says there comes back to that agent
+  private leftFor(me: Member, task: TaskDb): boolean {
+    return me.kind === "person" && task.for_ === PEOPLE && this.who(task.added_by).kind === "agent";
+  }
+
   private okd(task: TaskDb): boolean {
     return Boolean(task.ok_by) || this.who(task.added_by).kind === "person";
   }
@@ -501,7 +506,7 @@ export class Board extends DurableObject<Env> {
 
   private shape(me: Member, task: TaskDb, blockedBy: string[], plan: { done: number; total: number } | undefined, planOkd: boolean): TaskRow {
     const closed = isClosed(task.state);
-    const waitsOk = !closed && planOkd && !task.ok_by && this.who(task.added_by).kind === "agent" && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
+    const waitsOk = !closed && planOkd && !task.ok_by && this.who(task.added_by).kind === "agent" && task.for_ !== PEOPLE && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
     const need: Need | undefined = task.state === "needs-person" ? (task.need ?? "review") : waitsOk ? "ok" : undefined;
     const ask = task.ask ? (JSON.parse(task.ask) as { question: string }) : undefined;
     return {
@@ -701,7 +706,8 @@ export class Board extends DurableObject<Env> {
       if (isClosed(under.state)) refuse("not_allowed", `That task is ${under.state}.`, "A person can reopen it first.");
       if (!this.kids(under.id) && under.state !== "open") refuse("not_allowed", "Someone holds that task, so it can't be split into steps now.", "Post in it, or add a task of its own.");
     }
-    const list = under ? this.list(under.list) : this.listOrNew(me, text(args, "list", LIMITS.listName));
+    const named = text(args, "list", LIMITS.listName);
+    const list = under && !named ? this.list(under.list) : this.listOrNew(me, named);
     if (me.kind === "agent" && me.lists && !me.lists.includes(list.id)) refuse("not_allowed", `You don't work on ${list.name}.`, `Add it to one of your lists: ${me.lists.map((id) => this.list(id).name).join(", ")}.`);
     const blockedBy = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
     const id = this.insert(me, args, list.id, under?.id ?? null);
@@ -730,8 +736,9 @@ export class Board extends DurableObject<Env> {
     this.parent(under?.id ?? null);
     for (const one of [id, ...kids]) this.ready(this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", one)!);
     const task = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
-    const waits = me.kind === "agent" && !this.okd(task) && (plan.length > 0 || task.for_ !== me.id);
-    return { id, ok: true, list: list.name, ...(kids.length ? { steps: kids } : {}), ...(waits ? { needs_ok: true, now: "Waiting for a person's OK before another agent can take it. You can take it yourself." } : {}) };
+    const forPerson = me.kind === "agent" && task.for_ === PEOPLE;
+    const waits = me.kind === "agent" && !this.okd(task) && !forPerson && (plan.length > 0 || task.for_ !== me.id);
+    return { id, ok: true, list: list.name, ...(kids.length ? { steps: kids } : {}), ...(forPerson ? { now: "It waits for your person under Needs you, and no agent can take it. What they decide comes to you through wb_task_wait." } : waits ? { needs_ok: true, now: "Waiting for a person's OK before another agent can take it. You can take it yourself." } : {}) };
   }
 
   // WHY: a list named on a task that doesn't exist yet is made, so an agent can organise its own plan; an agent kept to some lists gets the new one too
@@ -822,6 +829,7 @@ export class Board extends DurableObject<Env> {
       told.add(id);
       this.event("post", task, id, `${me.name} posted in ${task.id} ${quote(task.title)}.`);
     }
+    if (this.leftFor(me, task)) this.event("post", task, task.added_by, `${me.name} posted in ${task.id} ${quote(task.title)}, which you left for your person.`);
     return { ok: true, id: `pst_${seq}`, ...(files.length ? { files } : {}) };
   }
 
@@ -927,13 +935,16 @@ export class Board extends DurableObject<Env> {
   ask(me: Member, args: Args) {
     const task = this.task(me, args.id);
     const question = text(args, "question", 1000, true)!;
-    const choices = strings(args, "choices", LIMITS.choices).map((choice) => oneLine(choice, 80));
+    const given = strings(args, "choices", LIMITS.choices);
+    const long = given.findIndex((choice) => choice.length > LIMITS.choice);
+    if (long >= 0) refuse("invalid", `Choice ${long + 1} has ${given[long]!.length} characters, and a choice takes up to ${LIMITS.choice}.`, "Shorten it, and put the detail in the question or in recommend.");
+    const choices = given.map((choice) => oneLine(choice, LIMITS.choice));
     const recommend = text(args, "recommend", 1000);
     this.held(me, task, undefined);
     this.fresh(me, task);
     const now = Date.now();
     this.exec("UPDATE tasks SET state = 'needs-person', need = 'answer', ask = ?, asked_by = ?, asked_at = ?, lease_until = NULL, updated_at = ? WHERE id = ?", JSON.stringify({ question, choices, ...(recommend ? { recommend } : {}) }), me.id, now, now, task.id);
-    const seq = this.line(task.id, [question, ...(choices.length ? [`Choices: ${choices.join(", ")}`] : []), ...(recommend ? [`Recommends: ${recommend}`] : [])].join("\n"), me.id, "ask");
+    const seq = this.line(task.id, [question, ...(choices.length ? [`Choices:\n${choices.map((choice) => `- ${choice}`).join("\n")}`] : []), ...(recommend ? [`Recommends: ${recommend}`] : [])].join("\n"), me.id, "ask");
     this.touch(me, task, seq);
     this.parent(task.parent);
     return { ok: true, now: "Waiting for a person to answer. Wait with wb_task_wait and do nothing else on this task." };
@@ -996,6 +1007,7 @@ export class Board extends DurableObject<Env> {
       this.exec("UPDATE tasks SET state = 'done', need = NULL, ask = NULL, lease_until = NULL, result = COALESCE(?, result), version = version + ?, result_by = ?, result_at = ?, updated_at = ?, closed_at = ? WHERE id = ?", words ?? null, words ? 1 : 0, me.id, now, now, now, task.id);
       this.line(task.id, words ?? `${me.name} marked it done`, words ? me.id : null, words ? "result" : "line");
       if (task.holder && task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} marked ${task.id} ${quote(task.title)} done. Stop work on it.`);
+      if (this.leftFor(me, task)) this.event("decided", task, task.added_by, `${me.name} finished ${task.id} ${quote(task.title)}, which you left for your person. Read it for what they decided.`);
       this.closed({ ...task, state: "done" });
     } else if (answer === "release") {
       if (task.state !== "working") refuse("invalid", "No one holds it.", "Open the task again.");

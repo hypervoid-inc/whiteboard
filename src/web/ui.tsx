@@ -94,6 +94,7 @@ export interface MenuItem {
   on?: boolean;
   danger?: boolean;
   keep?: boolean;
+  // true shows the item only on phones, false never on phones
   phone?: boolean;
   run: () => void;
 }
@@ -182,7 +183,7 @@ export function Menu({ items, ...rest }: { button: ReactNode; items: (MenuItem |
               type="button"
               key={`${index}-${item.label}`}
               role="menuitem"
-              className={`${item.danger ? "is-danger" : ""}${item.phone ? " w-only-phone" : ""}`}
+              className={`${item.danger ? "is-danger" : ""}${item.phone ? " w-only-phone" : item.phone === false ? " w-hide-phone" : ""}`}
               onClick={() => {
                 if (!item.keep) close();
                 item.run();

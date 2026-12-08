@@ -192,7 +192,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
     { label: "New board", run: () => go({ fresh: true }) }
   ];
   const moreMenu: (MenuItem | "line")[] = [
-    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe.")) }, { label: "Open on your phone", run: () => setSheet("phone") }]),
+    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe.")) }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") }]),
     ...(canDo && view.lists.length < 2 ? [{ label: "New list", run: () => setNaming("list") }] : []),
     { label: mode === "columns" ? "Show as a list" : "Show as columns", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) },
     ...(demo ? [] : [{
@@ -374,7 +374,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
               <span>It's the only way back into this board, from this device or any other.</span>
             </span>
             <span className="w-pair">
-              <button type="button" className="small ghost" onClick={() => setSheet("phone")}>
+              <button type="button" className="small ghost w-hide-phone" onClick={() => setSheet("phone")}>
                 Open on your phone
               </button>
               <button type="button" className="small" onClick={() => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe."))}>
@@ -453,7 +453,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
               <Face key={member.id} who={member} live={member.kind === "agent" && member.live} tip={false} />
             ))}
           </span>
-          Share
+          <span className="w-hide-phone">Share</span>
         </button>
         <Menu label="Board menu" className="icon ghost" align="right" items={moreMenu} button={<Icon name="dots" />} />
       </header>

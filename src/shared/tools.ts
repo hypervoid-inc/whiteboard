@@ -170,7 +170,7 @@ export const TOOLS: Tool[] = [
     takes: `id, question, choices (up to ${LIMITS.choices}), recommend`,
     write: true,
     http: { method: "POST", path: "/api/v1/tasks/{id}/ask" },
-    inputSchema: { type: "object", properties: { id, question: { type: "string" }, choices: strings, recommend: { type: "string" } }, required: ["id", "question"] },
+    inputSchema: { type: "object", properties: { id, question: { type: "string" }, choices: { type: "array", items: { type: "string", maxLength: LIMITS.choice }, description: `Up to ${LIMITS.choices}, each up to ${LIMITS.choice} characters` }, recommend: { type: "string" } }, required: ["id", "question"] },
     annotations: writes
   },
   {

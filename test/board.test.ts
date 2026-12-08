@@ -139,6 +139,17 @@ describe("what an agent can count on", () => {
     expect(await call(ines, "take", { id })).toMatchObject({ id });
   });
 
+  it("asks the person to decide, not to OK, and tells the agent what they decided", async () => {
+    const { call, builder, ines } = await board();
+    const { id } = await call(builder, "add", { title: "Pick the launch date", for: "person" });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    expect(view.tasks.find((task) => task.id === id)).not.toHaveProperty("need");
+    const { since } = await call(builder, "since", { since: "evt_0", seconds: 0 });
+    await call(ines, "decide", { id, answer: "done", text: "14 March" });
+    const heard = await call(builder, "since", { since });
+    expect(heard.events).toEqual([expect.objectContaining({ task: id })]);
+  });
+
   it("tells an agent when it holds nothing and nothing is ready, and not before", async () => {
     const { call, builder, ines } = await board();
     expect(await call(builder, "since", { since: "evt_0" })).toMatchObject({ idle: true });

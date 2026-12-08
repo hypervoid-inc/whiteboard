@@ -16,6 +16,7 @@ export const LIMITS = {
   blockedBy: 20,
   plan: 50,
   choices: 6,
+  choice: 80,
   find: 20,
   leaseSeconds: 900,
   waitSeconds: 50,
