@@ -1,0 +1,1027 @@
+import { DurableObject } from "cloudflare:workers";
+import { KEY_PREFIX, LIMITS, TINTS, headline, isClosed, personToken, type BoardView, type Decision, type Kind, type ListRow, type MemberRow, type Need, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
+import { hash, joinCode, memberId, secret, shortId, taskId } from "./ids.ts";
+import { Refused, count, flag, isRecord, oneLine, plain, refusal, refuse, strings, text, type Args } from "./input.ts";
+import { migrate, type MigrationStep } from "./migrate.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const LEASE = LIMITS.leaseSeconds * 1000;
+const GENERAL = "general";
+const LIVE_MS = 90_000;
+const KEY_SHAPE = /wb_live_[A-Za-z0-9]{10}_[1-9A-HJ-NP-Za-km-z]{32}/g;
+
+const steps: MigrationStep[] = [
+  (sql) =>
+    void sql.exec(`
+      CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), board TEXT NOT NULL, title TEXT NOT NULL, created_at INTEGER NOT NULL, opened_at INTEGER, active_at INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0, review INTEGER NOT NULL DEFAULT 1, claim_hash TEXT, task_seq INTEGER NOT NULL DEFAULT 0, join_fails INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE members (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL, token_hash TEXT UNIQUE, lists TEXT, place TEXT, host TEXT, created_at INTEGER NOT NULL, seen_at INTEGER);
+      CREATE TABLE lists (id TEXT PRIMARY KEY, name TEXT NOT NULL, tint TEXT NOT NULL, pos INTEGER NOT NULL);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, n INTEGER NOT NULL, title TEXT NOT NULL, list TEXT NOT NULL, state TEXT NOT NULL, for_ TEXT, holder TEXT, epoch INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, parent TEXT, done_when TEXT, due TEXT, priority TEXT, added_by TEXT NOT NULL, ok_by TEXT, need TEXT, ask TEXT, asked_by TEXT, asked_at INTEGER, result TEXT, checked TEXT, version INTEGER NOT NULL DEFAULT 0, result_by TEXT, result_at INTEGER, why TEXT, approved_by TEXT, approved_version INTEGER, approved_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER);
+      CREATE INDEX tasks_parent ON tasks (parent);
+      CREATE TABLE deps (task TEXT NOT NULL, on_ TEXT NOT NULL, PRIMARY KEY (task, on_));
+      CREATE TABLE posts (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, by TEXT, kind TEXT NOT NULL, text TEXT NOT NULL, mentions TEXT, ref TEXT, at INTEGER NOT NULL);
+      CREATE INDEX posts_task ON posts (task, seq);
+      CREATE UNIQUE INDEX posts_ref ON posts (by, ref) WHERE ref IS NOT NULL;
+      CREATE TABLE refs (member TEXT NOT NULL, ref TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY (member, ref));
+      CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, task TEXT, kind TEXT NOT NULL, to_ TEXT, list TEXT, text TEXT NOT NULL);
+      CREATE TABLE seen (member TEXT NOT NULL, task TEXT NOT NULL, post INTEGER NOT NULL, PRIMARY KEY (member, task));
+      CREATE TABLE invites (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, role TEXT, lists TEXT, place TEXT, expires_at INTEGER, used_by TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+    `)
+];
+
+type Stored = Exclude<State, "blocked">;
+
+type Meta = { board: string; title: string; created_at: number; opened_at: number | null; active_at: number; paused: number; review: number; claim_hash: string | null; task_seq: number; join_fails: number };
+type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null };
+type Member = Omit<MemberDb, "lists"> & { lists: string[] | null };
+type ListDb = { id: string; name: string; tint: Tint; pos: number };
+type TaskDb = { id: string; n: number; title: string; list: string; state: Stored; for_: string | null; holder: string | null; epoch: number; lease_until: number | null; parent: string | null; done_when: string | null; due: string | null; priority: Priority | null; added_by: string; ok_by: string | null; need: "review" | "answer" | null; ask: string | null; asked_by: string | null; asked_at: number | null; result: string | null; checked: string | null; version: number; result_by: string | null; result_at: number | null; why: string | null; approved_by: string | null; approved_version: number | null; approved_at: number | null; created_at: number; updated_at: number; closed_at: number | null };
+type PostDb = { seq: number; task: string; by: string | null; kind: PostKind; text: string; mentions: string | null; ref: string | null; at: number };
+type EventDb = { seq: number; at: number; task: string | null; kind: string; to_: string | null; list: string | null; text: string };
+type Socket = { member: string; kind: Kind; lists: string[] | null };
+
+interface Spare {
+  code: string;
+  codeHash: string;
+  join: string;
+  joinHash: string;
+  key: string;
+  keyHash: string;
+}
+
+interface Op {
+  write?: true;
+  person?: true;
+  role?: Role;
+  mints?: true;
+  run: (board: Board, me: Member, args: Args, spare: Spare) => unknown;
+}
+
+const NO_SPARE: Spare = { code: "", codeHash: "", join: "", joinHash: "", key: "", keyHash: "" };
+
+const ROLES: readonly Role[] = ["view", "do", "manage"];
+const atLeast = (role: Role, least: Role) => ROLES.indexOf(role) >= ROLES.indexOf(least);
+const quote = (title: string) => `"${title.replaceAll('"', "'")}"`;
+const parse = (lists: string | null): string[] | null => (lists ? (JSON.parse(lists) as string[]) : null);
+
+export class Board extends DurableObject<Env> {
+  #calls = new Map<string, { all: number[]; writes: number[] }>();
+  #changed = false;
+  #pointers = new Set<string>();
+  #whos = new Map<string, Who>();
+  #erase = false;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    migrate(ctx.storage, steps);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  private one<T extends Record<string, SqlStorageValue>>(query: string, ...binds: unknown[]): T | undefined {
+    return this.ctx.storage.sql.exec<T>(query, ...binds).toArray()[0];
+  }
+
+  private all<T extends Record<string, SqlStorageValue>>(query: string, ...binds: unknown[]): T[] {
+    return this.ctx.storage.sql.exec<T>(query, ...binds).toArray();
+  }
+
+  private exec(query: string, ...binds: unknown[]) {
+    this.ctx.storage.sql.exec(query, ...binds);
+  }
+
+  private meta(): Meta | undefined {
+    return this.one<Meta>("SELECT * FROM meta WHERE id = 1");
+  }
+
+  private run<T>(work: () => T): T | Refusal {
+    this.#changed = false;
+    this.#pointers.clear();
+    this.#whos.clear();
+    try {
+      const result = this.ctx.storage.transactionSync(work);
+      this.flush();
+      return result;
+    } catch (error) {
+      if (!(error instanceof Refused)) throw error;
+      this.#changed = false;
+      this.#pointers.clear();
+      if (error.after) {
+        this.ctx.storage.transactionSync(error.after);
+        this.flush();
+      }
+      return refusal(error.code, error.message, error.next, error.retryAfter);
+    }
+  }
+
+  private flush() {
+    if (this.#changed) for (const socket of this.ctx.getWebSockets("person")) socket.send('{"type":"changed"}');
+    if (!this.#pointers.size) return;
+    for (const socket of this.ctx.getWebSockets("agent")) {
+      const held = socket.deserializeAttachment() as Socket;
+      const hit = [...this.#pointers].some((target) => target === "*" || target === held.member || (target.startsWith("list:") && (!held.lists || held.lists.includes(target.slice(5)))));
+      if (hit) socket.send('{"type":"pointer"}');
+    }
+    this.#changed = false;
+    this.#pointers.clear();
+  }
+
+  async create(input: { board: string; title: string; by: Kind; name?: string }): Promise<{ secret: string; claim?: string } | Refusal> {
+    const now = Date.now();
+    const own = secret();
+    const claim = input.by === "agent" ? secret() : undefined;
+    const [tokenHash, claimHash] = await Promise.all([hash(input.by === "agent" ? `${KEY_PREFIX}${input.board}_${own}` : personToken(input.board, own)), claim ? hash(claim) : null]);
+    const made = this.run(() => {
+      if (this.meta()) refuse("invalid", "That board id is taken.", "Try again.");
+      this.exec("INSERT INTO meta (id, board, title, created_at, opened_at, active_at, claim_hash) VALUES (1, ?, ?, ?, ?, ?, ?)", input.board, oneLine(input.title, LIMITS.boardTitle) || "Untitled board", now, input.by === "person" ? now : null, now, claimHash);
+      this.exec("INSERT INTO lists (id, name, tint, pos) VALUES (?, 'General', 'sea', 0)", GENERAL);
+      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, place, created_at, seen_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)", memberId(input.by), input.by, plain(input.name, LIMITS.name) || (input.by === "agent" ? "Agent" : "Owner"), input.by === "agent" ? "do" : "manage", tokenHash, input.by === "agent" ? "terminal" : null, now, now);
+      return { secret: own, ...(claim ? { claim } : {}) };
+    });
+    if (!("error" in made)) await this.ctx.storage.setAlarm(now + (input.by === "agent" ? LIMITS.unopenedDays : LIMITS.idleDays) * DAY);
+    return made;
+  }
+
+  async preview(kind: "claim" | "invite", code: string): Promise<{ title: string } | Refusal> {
+    const meta = this.meta();
+    if (!meta) return refusal("board_gone", "This board was deleted.", "Stop.");
+    const codeHash = await hash(code);
+    const good = kind === "claim" ? meta.claim_hash === codeHash : Boolean(this.one("SELECT 1 AS x FROM invites WHERE hash = ? AND kind = 'person' AND used_by IS NULL AND (expires_at IS NULL OR expires_at > ?)", codeHash, Date.now()));
+    return good ? { title: meta.title } : refusal("not_allowed", "That link was already used, or it ran out.", "Ask whoever sent it for a new one.");
+  }
+
+  async claim(code: string, name?: string): Promise<{ secret: string } | Refusal> {
+    const board = this.meta()?.board;
+    if (!board) return refusal("board_gone", "This board was deleted.", "Stop.");
+    const own = secret();
+    const [codeHash, tokenHash] = await Promise.all([hash(code), hash(personToken(board, own))]);
+    return this.run(() => {
+      if (this.meta()?.claim_hash !== codeHash) refuse("not_allowed", "That claim link was already used.", "Whoever opened it first owns the board. Ask them to share it with you.");
+      const now = Date.now();
+      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, created_at, seen_at) VALUES (?, 'person', ?, 'manage', 'active', ?, ?, ?)", memberId("person"), this.unique(plain(name, LIMITS.name) || "Owner"), tokenHash, now, now);
+      this.exec("UPDATE meta SET claim_hash = NULL, opened_at = ?, active_at = ? WHERE id = 1", now, now);
+      this.#changed = true;
+      return { secret: own };
+    });
+  }
+
+  async join(code: string, name?: string, host?: string): Promise<{ key: string; board: string } | Refusal> {
+    const meta = this.meta();
+    if (!meta) return refusal("board_gone", "This board was deleted.", "Stop.");
+    const key = `${KEY_PREFIX}${meta.board}_${secret()}`;
+    const [codeHash, keyHash] = await Promise.all([hash(code), hash(key)]);
+    const now = Date.now();
+    if (!this.one("SELECT id FROM invites WHERE hash = ? AND kind = 'agent' AND used_by IS NULL AND expires_at > ?", codeHash, now)) {
+      const burn = meta.join_fails + 1 >= LIMITS.joinFails;
+      if (burn) this.exec("DELETE FROM invites WHERE kind = 'agent' AND used_by IS NULL");
+      this.exec("UPDATE meta SET join_fails = ? WHERE id = 1", burn ? 0 : meta.join_fails + 1);
+      return refusal("not_allowed", `That code isn't good: it was used, it ran out after ${LIMITS.joinMinutes} minutes, or it was mistyped.`, "Ask your person for a new message from Connect an agent on the board.");
+    }
+    return this.run(() => {
+      const invite = this.one<{ id: string; lists: string | null; place: string | null }>("SELECT id, lists, place FROM invites WHERE hash = ? AND used_by IS NULL", codeHash);
+      if (!invite) refuse("not_allowed", "That code was just used.", "Ask your person for a new message from Connect an agent on the board.");
+      this.room("agent");
+      const id = memberId("agent");
+      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, host, created_at) VALUES (?, 'agent', ?, 'do', 'pending', ?, ?, ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || "Agent"), keyHash, invite.lists, invite.place ?? "terminal", oneLine(host, 40) || null, now);
+      this.exec("UPDATE invites SET used_by = ? WHERE id = ?", id, invite.id);
+      this.#changed = true;
+      return { key, board: meta.title };
+    });
+  }
+
+  async invited(code: string, name?: string): Promise<{ secret: string } | Refusal> {
+    const board = this.meta()?.board;
+    if (!board) return refusal("board_gone", "This board was deleted.", "Stop.");
+    const own = secret();
+    const [codeHash, tokenHash] = await Promise.all([hash(code), hash(personToken(board, own))]);
+    return this.run(() => {
+      const now = Date.now();
+      const invite = this.one<{ id: string; role: Role }>("SELECT id, role FROM invites WHERE hash = ? AND kind = 'person' AND used_by IS NULL AND (expires_at IS NULL OR expires_at > ?)", codeHash, now);
+      if (!invite) refuse("not_allowed", "That link was already used, or it ran out.", "Ask whoever sent it for a new one.");
+      this.room("person");
+      const id = memberId("person");
+      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, created_at, seen_at) VALUES (?, 'person', ?, ?, 'active', ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || "Guest"), invite.role, tokenHash, now, now);
+      this.exec("UPDATE invites SET used_by = ? WHERE id = ?", id, invite.id);
+      this.#changed = true;
+      return { secret: own };
+    });
+  }
+
+  async call(token: string, op: string, input?: unknown): Promise<unknown> {
+    const handler = OPS[op];
+    const [tokenHash, leaked, spare] = await Promise.all([hash(token), Promise.all((JSON.stringify(input ?? null).match(KEY_SHAPE) ?? []).map((key) => hash(key))), handler?.mints ? this.spare() : NO_SPARE]);
+    const result = this.run(() => {
+      const me = this.actor(tokenHash);
+      if (!handler) refuse("invalid", `There's no call named ${op}.`, "Read the guide at /skill.md.");
+      this.throttle(me, Boolean(handler.write));
+      const meta = this.meta()!;
+      if (handler.write && leaked.length) {
+        refuse("invalid", "That contains a key, so nothing was posted and the key no longer works.", "Never put a key in a task. Ask your person to connect you again.", undefined, () => {
+          for (const one of leaked) {
+            const member = this.one<{ id: string }>("SELECT id FROM members WHERE token_hash = ? AND kind = 'agent'", one);
+            if (member) this.drop(member.id);
+          }
+        });
+      }
+      if (handler.person && me.kind !== "person") refuse("not_allowed", "Only a person can do that.", "Ask your person in the task's thread, or with wb_task_ask.");
+      if (handler.role && !atLeast(me.role, handler.role)) refuse("not_allowed", handler.role === "manage" ? "Only someone who can manage this board can do that." : "You can view this board, not change it.", "Ask the board's owner.");
+      if (handler.write && me.kind === "agent" && meta.paused) refuse("not_allowed", "A person paused all agents on this board.", "Start nothing new. wb_task_wait tells you when stop is over.");
+      const now = Date.now();
+      if (handler.write && now - meta.active_at > HOUR) this.exec("UPDATE meta SET active_at = ? WHERE id = 1", now);
+      this.sweep(now);
+      return handler.run(this, me, isRecord(input) ? input : {}, spare);
+    });
+    if (this.#erase) await this.erase();
+    return result;
+  }
+
+  private async spare(): Promise<Spare> {
+    const board = this.meta()?.board ?? "";
+    const code = secret();
+    const join = `${board}-${joinCode()}`;
+    const key = `${KEY_PREFIX}${board}_${secret()}`;
+    const [codeHash, joinHash, keyHash] = await Promise.all([hash(code), hash(join), hash(key)]);
+    return { code, codeHash, join, joinHash, key, keyHash };
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const token = request.headers.get("X-Whiteboard-Token") ?? "";
+    const tokenHash = await hash(token);
+    const me = this.run(() => this.actor(tokenHash));
+    if ("error" in me) return Response.json(me, { status: 401 });
+    const pair = new WebSocketPair();
+    const held: Socket = { member: me.id, kind: me.kind, lists: me.lists };
+    this.ctx.acceptWebSocket(pair[1], [me.kind, me.id]);
+    pair[1].serializeAttachment(held);
+    if (me.kind === "person") for (const socket of this.ctx.getWebSockets("person")) if (socket !== pair[1]) socket.send('{"type":"changed"}');
+    const asked = request.headers.get("Sec-WebSocket-Protocol");
+    return new Response(null, { status: 101, webSocket: pair[0], ...(asked ? { headers: { "Sec-WebSocket-Protocol": "wb" } } : {}) });
+  }
+
+  webSocketMessage() {}
+
+  webSocketClose(socket: WebSocket) {
+    const held = socket.deserializeAttachment() as Socket | null;
+    socket.close(1000, "bye");
+    if (held?.kind === "person") for (const other of this.ctx.getWebSockets("person")) if (other !== socket) other.send('{"type":"changed"}');
+  }
+
+  async alarm() {
+    const meta = this.meta();
+    if (!meta) return;
+    const now = Date.now();
+    const unopened = !meta.opened_at && now - meta.created_at >= LIMITS.unopenedDays * DAY;
+    if (unopened || now - meta.active_at >= LIMITS.idleDays * DAY) return this.erase();
+    await this.ctx.storage.setAlarm(meta.opened_at ? meta.active_at + LIMITS.idleDays * DAY : meta.created_at + LIMITS.unopenedDays * DAY);
+  }
+
+  private async erase() {
+    this.#erase = false;
+    for (const socket of this.ctx.getWebSockets()) socket.close(1000, "board gone");
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    migrate(this.ctx.storage, steps);
+  }
+
+  private actor(tokenHash: string): Member {
+    const meta = this.meta();
+    if (!meta) refuse("board_gone", "This board was deleted.", "Stop.");
+    const row = this.one<MemberDb>("SELECT * FROM members WHERE token_hash = ?", tokenHash);
+    if (!row || row.status === "removed") refuse("key_revoked", "That key no longer works on this board.", "Stop and tell your person.");
+    if (row.status === "pending") refuse("not_allowed", "No person has allowed you on this board yet.", "Tell your person you're ready, then call again once they allow you.");
+    const now = Date.now();
+    if (!row.seen_at || now - row.seen_at > 30_000) this.exec("UPDATE members SET seen_at = ? WHERE id = ?", now, row.id);
+    if (row.kind === "person" && !meta.opened_at) this.exec("UPDATE meta SET opened_at = ?, active_at = ? WHERE id = 1", now, now);
+    return { ...row, lists: parse(row.lists) };
+  }
+
+  private throttle(me: Member, write: boolean) {
+    if (me.kind !== "agent") return;
+    const now = Date.now();
+    const calls = this.#calls.get(me.id) ?? { all: [], writes: [] };
+    this.#calls.set(me.id, calls);
+    const check = (times: number[], most: number, what: string) => {
+      while (times.length && times[0]! <= now - MINUTE) times.shift();
+      if (times.length >= most) refuse("too_many", `You're calling too fast: ${most} ${what} a minute is the most.`, "Wait the seconds in retry_after, then call again.", Math.max(1, Math.ceil((times[0]! + MINUTE - now) / 1000)));
+    };
+    check(calls.all, LIMITS.callsPerMinute, "calls");
+    if (write) check(calls.writes, LIMITS.writesPerMinute, "writes");
+    calls.all.push(now);
+    if (write) calls.writes.push(now);
+  }
+
+  private sweep(now: number) {
+    for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'working' AND lease_until IS NOT NULL AND lease_until < ?", now)) {
+      this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
+      this.line(task.id, `${this.who(task.holder).name}'s hold lapsed`);
+      this.ready({ ...task, state: "open", holder: null });
+    }
+  }
+
+  private who(id: string | null): Who {
+    if (!id) return { id: "", kind: "person", name: "Someone" };
+    const known = this.#whos.get(id);
+    if (known) return known;
+    const row = this.one<{ id: string; kind: Kind; name: string }>("SELECT id, kind, name FROM members WHERE id = ?", id);
+    const who: Who = row ?? { id, kind: "person", name: "Someone" };
+    this.#whos.set(id, who);
+    return who;
+  }
+
+  private unique(name: string): string {
+    const taken = new Set(this.all<{ name: string }>("SELECT name FROM members WHERE status != 'removed'").map((row) => row.name.toLowerCase()));
+    if (!taken.has(name.toLowerCase())) return name;
+    for (let n = 2; ; n++) {
+      const next = `${name.slice(0, LIMITS.name - String(n).length - 1)} ${n}`;
+      if (!taken.has(next.toLowerCase())) return next;
+    }
+  }
+
+  private room(kind: Kind) {
+    const have = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM members WHERE kind = ? AND status != 'removed'", kind)!.n;
+    const most = kind === "agent" ? LIMITS.agents : LIMITS.people;
+    if (have >= most) refuse("full", `This board already has ${most} ${kind === "agent" ? "agents" : "people"}.`, "Ask the board's owner to remove one first.");
+  }
+
+  private line(task: string, words: string, by: string | null = null, kind: PostKind = "line", mentions: string[] = [], ref: string | null = null): number {
+    this.exec("INSERT INTO posts (task, by, kind, text, mentions, ref, at) VALUES (?, ?, ?, ?, ?, ?, ?)", task, by, kind, words, mentions.length ? JSON.stringify(mentions) : null, ref, Date.now());
+    this.#changed = true;
+    return this.one<{ seq: number }>("SELECT last_insert_rowid() AS seq")!.seq;
+  }
+
+  private event(kind: string, task: TaskDb | null, to: string | null, words: string, list: string | null = null) {
+    this.exec("INSERT INTO events (at, task, kind, to_, list, text) VALUES (?, ?, ?, ?, ?, ?)", Date.now(), task?.id ?? null, kind, to, list, words);
+    this.#pointers.add(to ?? (list ? `list:${list}` : "*"));
+  }
+
+  private ready(task: TaskDb) {
+    if (task.state !== "open" || this.blockers(task.id).length || this.kids(task.id)) return;
+    if (task.for_) return this.event("given", task, task.for_, `${task.id} ${quote(task.title)} is yours to take.`);
+    if (this.okd(task)) this.event("ready", task, null, `${task.id} ${quote(task.title)} is ready to take.`, task.list);
+  }
+
+  private okd(task: TaskDb): boolean {
+    return Boolean(task.ok_by) || this.who(task.added_by).kind === "person";
+  }
+
+  private blockers(id: string): string[] {
+    return this.all<{ on_: string }>("SELECT d.on_ FROM deps d JOIN tasks t ON t.id = d.on_ WHERE d.task = ? AND t.state != 'done'", id).map((row) => row.on_);
+  }
+
+  private kids(id: string): number {
+    return this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE parent = ?", id)!.n;
+  }
+
+  private sees(me: Member, task: TaskDb): boolean {
+    return me.kind === "person" || !me.lists || me.lists.includes(task.list) || task.for_ === me.id || task.holder === me.id || task.added_by === me.id;
+  }
+
+  private takeable(me: Member, task: TaskDb, blocked: boolean): boolean {
+    if (task.state !== "open" || blocked) return false;
+    if (task.for_ && task.for_ !== me.id) return false;
+    if (me.kind === "agent" && me.lists && !me.lists.includes(task.list) && task.for_ !== me.id) return false;
+    return me.kind === "person" || task.added_by === me.id || this.okd(task);
+  }
+
+  private rows(me: Member, tasks: TaskDb[]): TaskRow[] {
+    const open = new Map<string, string[]>();
+    for (const dep of this.all<{ task: string; on_: string }>("SELECT d.task, d.on_ FROM deps d JOIN tasks t ON t.id = d.on_ WHERE t.state != 'done'")) open.set(dep.task, [...(open.get(dep.task) ?? []), dep.on_]);
+    const plans = new Map(this.all<{ parent: string; total: number; done: number }>("SELECT parent, COUNT(*) AS total, SUM(state = 'done') AS done FROM tasks WHERE parent IS NOT NULL GROUP BY parent").map((plan) => [plan.parent, { done: plan.done, total: plan.total }]));
+    return tasks.map((task) => this.shape(me, task, open.get(task.id) ?? [], plans.get(task.id)));
+  }
+
+  private shape(me: Member, task: TaskDb, blockedBy: string[], plan?: { done: number; total: number }): TaskRow {
+    const closed = isClosed(task.state);
+    const waitsOk = !closed && !task.parent && !task.ok_by && this.who(task.added_by).kind === "agent" && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
+    const need: Need | undefined = task.state === "needs-person" ? (task.need ?? "review") : waitsOk ? "ok" : undefined;
+    const ask = task.ask ? (JSON.parse(task.ask) as { question: string }) : undefined;
+    return {
+      id: task.id,
+      n: task.n,
+      title: task.title,
+      list: task.list,
+      state: task.state === "open" && blockedBy.length ? "blocked" : task.state,
+      ...(need ? { need } : {}),
+      ...(task.for_ ? { for: this.who(task.for_) } : {}),
+      ...(task.holder ? { holder: this.who(task.holder) } : {}),
+      addedBy: this.who(task.added_by),
+      ...(task.ok_by ? { okBy: this.who(task.ok_by) } : {}),
+      ...(task.lease_until ? { leaseUntil: task.lease_until } : {}),
+      ...(task.parent ? { parent: task.parent } : {}),
+      ...(plan ? { plan } : {}),
+      blockedBy,
+      ...(task.due ? { due: task.due } : {}),
+      ...(task.priority ? { priority: task.priority } : {}),
+      ...(need === "answer" && ask ? { question: ask.question } : {}),
+      ...(task.result ? { result: headline(task.result), version: task.version } : {}),
+      ...(task.why ? { why: headline(task.why) } : {}),
+      ...(me.kind === "agent" && !plan && this.takeable(me, task, blockedBy.length > 0) ? { ready: true } : {}),
+      updatedAt: task.updated_at,
+      ...(task.closed_at ? { closedAt: task.closed_at } : {})
+    };
+  }
+
+  private task(me: Member, id: unknown): TaskDb {
+    const task = typeof id === "string" ? this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id.trim()) : undefined;
+    if (!task || !this.sees(me, task)) refuse("not_found", `No task has the id ${typeof id === "string" ? id : "you sent"} on this board.`, "Find tasks with wb_tasks_find.");
+    return task;
+  }
+
+  private member(me: Member, name: string): Who {
+    if (name.toLowerCase() === "me") return this.who(me.id);
+    const active = this.all<{ id: string; kind: Kind; name: string }>("SELECT id, kind, name FROM members WHERE status = 'active'");
+    const found = active.find((row) => row.id === name) ?? active.find((row) => row.name.toLowerCase() === name.toLowerCase());
+    if (!found) refuse("invalid", `No one on this board is called ${quote(name)}.`, `Use one of: ${active.map((row) => row.name).join(", ")}.`);
+    return found;
+  }
+
+  private list(name: string | undefined): ListDb {
+    const lists = this.all<ListDb>("SELECT * FROM lists ORDER BY pos");
+    const found = name ? (lists.find((row) => row.id === name) ?? lists.find((row) => row.name.toLowerCase() === name.toLowerCase())) : lists.find((row) => row.id === GENERAL);
+    if (!found) refuse("invalid", `This board has no list called ${quote(name ?? "")}.`, `Use one of: ${lists.map((row) => row.name).join(", ")}.`);
+    return found;
+  }
+
+  private memberRow(me: Member, row: MemberDb, live: Set<string>): MemberRow {
+    const now = Date.now();
+    return {
+      id: row.id,
+      kind: row.kind,
+      name: row.name,
+      role: row.role,
+      status: row.status === "pending" ? "pending" : "active",
+      lists: parse(row.lists),
+      ...(row.place ? { where: row.place } : {}),
+      ...(row.host ? { host: row.host } : {}),
+      live: live.has(row.id) || (row.kind === "agent" && row.seen_at !== null && now - row.seen_at < LIVE_MS),
+      ...(row.seen_at ? { seenAt: row.seen_at } : {}),
+      ...(row.status === "pending" ? { askedAt: row.created_at } : {}),
+      ...(row.id === me.id ? { you: true as const } : {})
+    };
+  }
+
+  view(me: Member): BoardView {
+    const meta = this.meta()!;
+    const since = Date.now() - DAY;
+    const tasks = this.all<TaskDb>("SELECT * FROM tasks WHERE closed_at IS NULL OR closed_at > ? ORDER BY n", since).filter((task) => this.sees(me, task));
+    const live = new Set(this.ctx.getWebSockets().map((socket) => (socket.deserializeAttachment() as Socket).member));
+    const members = this.all<MemberDb>("SELECT * FROM members WHERE status != 'removed' ORDER BY kind DESC, created_at").map((row) => this.memberRow(me, row, live));
+    const counts = new Map(this.all<{ list: string; n: number }>("SELECT list, COUNT(*) AS n FROM tasks WHERE closed_at IS NULL AND parent IS NULL GROUP BY list").map((row) => [row.list, row.n]));
+    const lists: ListRow[] = this.all<ListDb>("SELECT * FROM lists ORDER BY pos").map((row) => ({ id: row.id, name: row.name, tint: row.tint, open: counts.get(row.id) ?? 0 }));
+    const closed = { done: 0, failed: 0, stopped: 0 };
+    for (const task of tasks) if (!task.parent && (task.state === "done" || task.state === "failed" || task.state === "stopped")) closed[task.state]++;
+    return { id: meta.board, title: meta.title, paused: Boolean(meta.paused), review: Boolean(meta.review), claimed: !meta.claim_hash, me: members.find((row) => row.id === me.id)!, members, lists, tasks: this.rows(me, tasks), closed, cursor: this.cursor() };
+  }
+
+  private names(): Record<string, string> {
+    return Object.fromEntries(this.all<ListDb>("SELECT * FROM lists").map((row) => [row.id, row.name]));
+  }
+
+  private cursor(): number {
+    return this.one<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events")?.seq ?? 0;
+  }
+
+  find(me: Member, args: Args) {
+    const states = strings(args, "state", 7);
+    const list = text(args, "list", LIMITS.listName);
+    const words = text(args, "text", 200)?.toLowerCase();
+    const after = count(args, "since") ?? 0;
+    const listId = list ? this.list(list).id : undefined;
+    const mentioned = flag(args, "mentions") ? new Set(this.all<{ task: string }>("SELECT DISTINCT task FROM posts WHERE mentions LIKE ?", `%"${me.id}"%`).map((row) => row.task)) : undefined;
+    const rows = this.rows(
+      me,
+      this.all<TaskDb>("SELECT * FROM tasks WHERE n > ? ORDER BY n", after).filter((task) => this.sees(me, task))
+    ).filter((row) => {
+      if (listId && row.list !== listId) return false;
+      if (words && !row.title.toLowerCase().includes(words)) return false;
+      if (flag(args, "mine") && row.for?.id !== me.id && row.holder?.id !== me.id) return false;
+      if (mentioned && !mentioned.has(row.id)) return false;
+      if (flag(args, "ready") && !("ready" in row)) return false;
+      return states.length ? states.includes(row.state) : !isClosed(row.state);
+    });
+    const page = rows.slice(0, LIMITS.find);
+    return { tasks: page, ...(rows.length > page.length ? { next: String(page.at(-1)!.n) } : {}), lists: this.names(), cursor: this.cursor() };
+  }
+
+  read(me: Member, args: Args): TaskDetail & { lists: Record<string, string> } {
+    const task = this.task(me, args.id);
+    const since = typeof args.since === "string" ? Number(args.since.replace(/^pst_/, "")) || 0 : 0;
+    const posts = this.all<PostDb>("SELECT * FROM posts WHERE task = ? AND seq > ? ORDER BY seq", task.id, since);
+    const last = this.one<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM posts WHERE task = ?", task.id)?.seq ?? 0;
+    this.exec("INSERT INTO seen (member, task, post) VALUES (?, ?, ?) ON CONFLICT(member, task) DO UPDATE SET post = excluded.post", me.id, task.id, last);
+    const children = this.all<TaskDb>("SELECT * FROM tasks WHERE parent = ? ORDER BY n", task.id);
+    const ask = task.ask ? (JSON.parse(task.ask) as { question: string; choices: string[]; recommend?: string }) : undefined;
+    const [row] = this.rows(me, [task]);
+    return {
+      task: row!,
+      ...(task.done_when ? { doneWhen: task.done_when } : {}),
+      children: this.rows(me, children),
+      blockers: this.all<{ id: string; title: string; state: Stored }>("SELECT t.id, t.title, t.state FROM deps d JOIN tasks t ON t.id = d.on_ WHERE d.task = ? ORDER BY t.n", task.id),
+      ...(task.result ? { result: { text: task.result, ...(task.checked ? { checked: task.checked } : {}), version: task.version, ...(task.result_by ? { by: this.who(task.result_by) } : {}), at: task.result_at ?? task.updated_at } } : {}),
+      ...(task.state === "needs-person" && task.need === "answer" && ask ? { ask: { ...ask, ...(task.asked_by ? { by: this.who(task.asked_by) } : {}), at: task.asked_at ?? task.updated_at } } : {}),
+      ...(task.approved_by ? { approval: { by: this.who(task.approved_by), version: task.approved_version ?? task.version, at: task.approved_at ?? task.updated_at } } : {}),
+      posts: posts.map((post): Post => ({ id: `pst_${post.seq}`, ...(post.by ? { by: this.who(post.by) } : {}), kind: post.kind, text: post.text, at: post.at, ...(post.mentions ? { mentions: (JSON.parse(post.mentions) as string[]).map((id) => this.who(id)) } : {}) })),
+      cursor: `pst_${last}`,
+      lists: this.names()
+    };
+  }
+
+  take(me: Member, args: Args) {
+    const now = Date.now();
+    let task: TaskDb;
+    if (typeof args.id === "string" && args.id) task = this.task(me, args.id);
+    else {
+      const list = this.list(text(args, "list", LIMITS.listName, true));
+      const open = this.all<TaskDb>("SELECT * FROM tasks WHERE list = ? AND state = 'open' ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END, due IS NULL, due, n", list.id);
+      const next = open.find((one) => !this.kids(one.id) && this.takeable(me, one, this.blockers(one.id).length > 0));
+      if (!next) refuse("not_found", `Nothing on ${list.name} is ready for you.`, "Wait with wb_task_wait, or look at another list.");
+      task = next;
+    }
+    if (this.kids(task.id)) refuse("not_allowed", "That task is a plan. Its steps are the work.", "Read it with wb_task_read and take one of its steps.");
+    if (task.holder === me.id && task.state === "working") {
+      if (me.kind === "agent") this.exec("UPDATE tasks SET lease_until = ? WHERE id = ?", now + LEASE, task.id);
+      return this.lease(me, { ...task, lease_until: now + LEASE });
+    }
+    if (task.state === "working") refuse("taken", `${this.who(task.holder).name} holds it${task.lease_until ? ` until ${new Date(task.lease_until).toISOString()}` : ""}.`, `Take another, or mention ${this.who(task.holder).name} in it.`);
+    if (task.state === "needs-person") refuse("not_allowed", "It's waiting on a person.", "Take another.");
+    if (isClosed(task.state)) refuse("not_allowed", `It's ${task.state}.`, "Take another. Only a person reopens a closed task.");
+    const waits = this.blockers(task.id);
+    if (waits.length) refuse("not_allowed", `It waits on ${waits.join(", ")}.`, "Take another, or wait for those to be done.");
+    if (task.for_ && task.for_ !== me.id) refuse("not_allowed", `That task is for ${this.who(task.for_).name}.`, "Take another.");
+    if (me.kind === "agent" && me.lists && !me.lists.includes(task.list) && task.for_ !== me.id) refuse("not_allowed", "That task is on a list you don't work on.", "Take one from your own lists.");
+    if (!this.takeable(me, task, false)) refuse("not_allowed", `${this.who(task.added_by).name} added this and no person has OK'd it yet.`, "Take another. A person OKs it on the board.");
+    const lease = me.kind === "agent" ? now + LEASE : null;
+    this.exec("UPDATE tasks SET state = 'working', holder = ?, epoch = epoch + 1, lease_until = ?, updated_at = ? WHERE id = ?", me.id, lease, now, task.id);
+    const seq = this.line(task.id, `${me.name} took it`);
+    this.exec("INSERT INTO seen (member, task, post) VALUES (?, ?, ?) ON CONFLICT(member, task) DO UPDATE SET post = excluded.post", me.id, task.id, seq);
+    this.parent(task.parent);
+    return this.lease(me, { ...task, epoch: task.epoch + 1, lease_until: lease });
+  }
+
+  private lease(me: Member, task: TaskDb) {
+    return { id: task.id, title: task.title, ...(task.done_when ? { done_when: task.done_when } : {}), ...(me.kind === "agent" && task.lease_until ? { lease: { epoch: task.epoch, seconds_left: Math.max(0, Math.round((task.lease_until - Date.now()) / 1000)), until: new Date(task.lease_until).toISOString() } } : { lease: { epoch: task.epoch } }) };
+  }
+
+  add(me: Member, args: Args) {
+    const ref = text(args, "ref", 100);
+    const before = ref ? this.one<{ task: string }>("SELECT task FROM refs WHERE member = ? AND ref = ?", me.id, ref) : undefined;
+    if (before) return { id: before.task, ok: true, again: true };
+    const plan = Array.isArray(args.plan) ? args.plan : [];
+    if (plan.length > LIMITS.plan) refuse("invalid", `A plan takes up to ${LIMITS.plan} steps; yours has ${plan.length}.`, "Split it into two plans.");
+    const open = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE closed_at IS NULL")!.n;
+    if (open + 1 + plan.length > LIMITS.openTasks) refuse("full", `This board holds ${LIMITS.openTasks} open tasks and has ${open}.`, "Settle something first.");
+    const list = this.list(text(args, "list", LIMITS.listName));
+    if (me.kind === "agent" && me.lists && !me.lists.includes(list.id)) refuse("not_allowed", `You don't work on ${list.name}.`, `Add it to one of your lists: ${me.lists.map((id) => this.list(id).name).join(", ")}.`);
+    const blockedBy = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
+    const id = this.insert(me, args, list.id, null);
+    for (const on of blockedBy) this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", id, on);
+    const first = text(args, "text", LIMITS.post);
+    if (first) this.line(id, first, me.id, "post");
+    const kids: string[] = [];
+    for (const [index, step] of plan.entries()) {
+      if (!isRecord(step)) refuse("invalid", `Step ${index + 1} of the plan isn't an object.`, "Send each step as { title, for, done_when, blocked_by }.");
+      kids.push(this.insert(me, step, list.id, id));
+    }
+    for (const [index, step] of plan.entries()) {
+      for (const number of Array.isArray((step as Args).blocked_by) ? ((step as Args).blocked_by as unknown[]) : []) {
+        const on = typeof number === "number" && Number.isInteger(number) ? kids[number - 1] : undefined;
+        if (!on) refuse("invalid", `Step ${index + 1} is blocked by step ${String(number)}, which isn't in the plan.`, `Use step numbers from 1 to ${plan.length}.`);
+        if ((number as number) - 1 >= index) refuse("cycle", `Step ${index + 1} can only wait on a step before it.`, "Order the steps so each waits on earlier ones.");
+        this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", kids[index]!, on);
+      }
+    }
+    if (ref) this.exec("INSERT INTO refs (member, ref, task) VALUES (?, ?, ?)", me.id, ref, id);
+    for (const one of [id, ...kids]) this.ready(this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", one)!);
+    const task = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
+    const waits = me.kind === "agent" && !this.okd(task) && (plan.length > 0 || task.for_ !== me.id);
+    return { id, ok: true, ...(kids.length ? { steps: kids } : {}), ...(waits ? { needs_ok: true, now: "Waiting for a person's OK before another agent can take it. You can take it yourself." } : {}) };
+  }
+
+  private insert(me: Member, args: Args, list: string, parent: string | null): string {
+    const title = oneLine(text(args, "title", LIMITS.title, true), LIMITS.title);
+    const doneWhen = text(args, "done_when", LIMITS.doneWhen);
+    const due = text(args, "due", 10);
+    if (due && !/^\d{4}-\d{2}-\d{2}$/.test(due)) refuse("invalid", "due takes a date like 2026-12-31.", "Send due as YYYY-MM-DD.");
+    const priority = text(args, "priority", 10);
+    if (priority && priority !== "high" && priority !== "low" && priority !== "normal") refuse("invalid", "priority takes high or low.", "Leave priority out for a normal task.");
+    const owner = text(args, "for", LIMITS.name + 10);
+    const forId = owner ? this.member(me, owner).id : null;
+    const now = Date.now();
+    let id = taskId();
+    while (this.one("SELECT 1 AS x FROM tasks WHERE id = ?", id)) id = taskId();
+    this.exec("UPDATE meta SET task_seq = task_seq + 1 WHERE id = 1");
+    this.exec("INSERT INTO tasks (id, n, title, list, state, for_, parent, done_when, due, priority, added_by, ok_by, created_at, updated_at) VALUES (?, (SELECT task_seq FROM meta), ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, title, list, forId, parent, doneWhen ?? null, due ?? null, priority === "high" || priority === "low" ? priority : null, me.id, me.kind === "person" ? me.id : null, now, now);
+    this.#changed = true;
+    return id;
+  }
+
+  private drop(id: string) {
+    const now = Date.now();
+    this.exec("UPDATE members SET status = 'removed', token_hash = NULL WHERE id = ?", id);
+    for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND closed_at IS NULL", id)) {
+      this.exec("UPDATE tasks SET state = CASE WHEN state = 'working' THEN 'open' ELSE state END, holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
+      if (task.state === "working") this.ready({ ...task, state: "open", holder: null });
+    }
+    this.exec("UPDATE tasks SET for_ = NULL WHERE for_ = ? AND closed_at IS NULL", id);
+    for (const socket of this.ctx.getWebSockets(id)) socket.close(1000, "removed");
+    this.#changed = true;
+  }
+
+  private fresh(me: Member, task: TaskDb) {
+    if (me.kind !== "agent") return;
+    const seen = this.one<{ post: number }>("SELECT post FROM seen WHERE member = ? AND task = ?", me.id, task.id)?.post ?? 0;
+    const newer = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM posts WHERE task = ? AND seq > ? AND by IS NOT NULL AND by != ?", task.id, seen, me.id)!.n;
+    if (newer) refuse("moved_on", `${newer} newer ${newer === 1 ? "post" : "posts"} landed since you read it.`, `Read it again with wb_task_read { "id": "${task.id}", "since": "pst_${seen}" }, then decide again.`);
+  }
+
+  private touch(me: Member, task: TaskDb, seq: number) {
+    this.exec("INSERT INTO seen (member, task, post) VALUES (?, ?, ?) ON CONFLICT(member, task) DO UPDATE SET post = excluded.post", me.id, task.id, seq);
+    if (me.kind === "agent" && task.holder === me.id && task.state === "working") this.exec("UPDATE tasks SET lease_until = ? WHERE id = ?", Date.now() + LEASE, task.id);
+  }
+
+  reply(me: Member, args: Args) {
+    const task = this.task(me, args.id);
+    const words = text(args, "text", LIMITS.post, true)!;
+    const ref = text(args, "ref", 100);
+    const before = ref ? this.one<{ seq: number }>("SELECT seq FROM posts WHERE by = ? AND ref = ?", me.id, ref) : undefined;
+    if (before) return { ok: true, id: `pst_${before.seq}`, again: true };
+    this.fresh(me, task);
+    const mentions = strings(args, "mention", 10).map((name) => this.member(me, name));
+    const seq = this.line(task.id, words, me.id, "post", mentions.map((who) => who.id), ref ?? null);
+    this.touch(me, task, seq);
+    this.exec("UPDATE tasks SET updated_at = ? WHERE id = ?", Date.now(), task.id);
+    const told = new Set([me.id]);
+    for (const who of mentions) {
+      told.add(who.id);
+      this.event("mention", task, who.id, `${me.name} mentioned you in ${task.id} ${quote(task.title)}.`);
+    }
+    for (const id of [task.holder, task.for_]) {
+      if (!id || told.has(id)) continue;
+      told.add(id);
+      this.event("post", task, id, `${me.name} posted in ${task.id} ${quote(task.title)}.`);
+    }
+    return { ok: true, id: `pst_${seq}` };
+  }
+
+  private held(me: Member, task: TaskDb, epoch: number | undefined) {
+    if (task.holder === me.id && task.state === "working" && (me.kind === "person" || epoch === undefined || epoch === task.epoch)) return;
+    if (task.state === "needs-person" && task.holder === me.id) refuse("not_allowed", "It's waiting on a person.", "Wait with wb_task_wait for their answer.");
+    refuse("lease_lost", task.holder && task.holder !== me.id ? `Your lease lapsed and ${this.who(task.holder).name} took it.` : "You don't hold this task: your lease lapsed, or you never took it.", "Stop and change nothing else on it. Take it again only if it's still open.");
+  }
+
+  settle(me: Member, args: Args) {
+    const task = this.task(me, args.id);
+    const how = text(args, "state", 10, true);
+    if (how !== "done" && how !== "failed" && how !== "back") refuse("invalid", "state takes done, failed or back.", "Send one of those.");
+    this.held(me, task, count(args, "lease"));
+    this.fresh(me, task);
+    const now = Date.now();
+    const meta = this.meta()!;
+    if (how === "back") {
+      const why = text(args, "why", LIMITS.post);
+      this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
+      this.line(task.id, `${me.name} handed it back${why ? `: ${why}` : ""}`);
+      this.ready({ ...task, state: "open", holder: null });
+      this.parent(task.parent);
+      return { ok: true, now: "Open again for anyone allowed" };
+    }
+    if (how === "failed") {
+      const why = text(args, "why", LIMITS.post, true)!;
+      this.exec("UPDATE tasks SET state = 'failed', why = ?, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", why, now, now, task.id);
+      this.line(task.id, why, me.id, "result");
+      this.parent(task.parent);
+      return { ok: true, now: "Closed as failed" };
+    }
+    const result = text(args, "result", LIMITS.post, me.kind === "agent");
+    const checked = text(args, "checked", LIMITS.post);
+    if (me.kind === "agent" && !checked) refuse("invalid", "checked is missing: a finished task is a claim, not proof.", "Send checked with how you checked the result.");
+    const review = me.kind === "agent" && Boolean(meta.review);
+    this.exec("UPDATE tasks SET state = ?, need = ?, result = ?, checked = ?, version = version + ?, result_by = ?, result_at = ?, why = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", review ? "needs-person" : "done", review ? "review" : null, result ?? task.result, checked ?? null, result ? 1 : 0, me.id, now, now, review ? null : now, task.id);
+    if (result) this.line(task.id, checked ? `${result}\n\nChecked: ${checked}` : result, me.id, "result");
+    else this.line(task.id, `${me.name} marked it done`);
+    if (review) return { ok: true, now: `Waiting for ${this.reviewer(task)} to review` };
+    this.closed(task);
+    return { ok: true, now: "Done" };
+  }
+
+  private reviewer(task: TaskDb): string {
+    const adder = this.who(task.added_by);
+    if (adder.kind === "person") return adder.name;
+    return this.one<{ name: string }>("SELECT name FROM members WHERE kind = 'person' AND status = 'active' AND role = 'manage' ORDER BY created_at")?.name ?? "a person";
+  }
+
+  private closed(task: TaskDb) {
+    for (const dep of this.all<{ task: string }>("SELECT task FROM deps WHERE on_ = ?", task.id)) {
+      const waiting = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", dep.task);
+      if (waiting) this.ready(waiting);
+    }
+    this.parent(task.parent);
+  }
+
+  private parent(id: string | null) {
+    if (!id) return;
+    const kids = this.all<{ state: Stored }>("SELECT state FROM tasks WHERE parent = ?", id).map((row) => row.state);
+    const now = Date.now();
+    const all = kids.every(isClosed);
+    const state: Stored = all ? (kids.includes("done") ? "done" : kids.includes("failed") ? "failed" : "stopped") : kids.some((one) => one !== "open") ? "working" : "open";
+    const before = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id);
+    if (!before || before.state === state) return;
+    this.exec("UPDATE tasks SET state = ?, updated_at = ?, closed_at = ? WHERE id = ?", state, now, all ? now : null, id);
+    this.#changed = true;
+    if (state === "done") this.closed({ ...before, state });
+  }
+
+  ask(me: Member, args: Args) {
+    const task = this.task(me, args.id);
+    const question = text(args, "question", 1000, true)!;
+    const choices = strings(args, "choices", LIMITS.choices).map((choice) => oneLine(choice, 80));
+    const recommend = text(args, "recommend", 1000);
+    this.held(me, task, undefined);
+    this.fresh(me, task);
+    const now = Date.now();
+    this.exec("UPDATE tasks SET state = 'needs-person', need = 'answer', ask = ?, asked_by = ?, asked_at = ?, lease_until = NULL, updated_at = ? WHERE id = ?", JSON.stringify({ question, choices, ...(recommend ? { recommend } : {}) }), me.id, now, now, task.id);
+    const seq = this.line(task.id, [question, ...(choices.length ? [`Choices: ${choices.join(", ")}`] : []), ...(recommend ? [`Recommends: ${recommend}`] : [])].join("\n"), me.id, "ask");
+    this.touch(me, task, seq);
+    this.parent(task.parent);
+    return { ok: true, now: "Waiting for a person to answer. Wait with wb_task_wait and do nothing else on this task." };
+  }
+
+  decide(me: Member, args: Args) {
+    const task = this.task(me, args.id);
+    const answer = text(args, "answer", 10, true) as Decision;
+    const words = text(args, "text", LIMITS.post);
+    const now = Date.now();
+    const kids = this.kids(task.id);
+    const holder = task.holder ? this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'active'", task.holder) : undefined;
+    const resume = (kind: string, said: string) => {
+      const lease = holder?.kind === "agent" ? now + LEASE : null;
+      this.exec("UPDATE tasks SET state = ?, holder = ?, need = NULL, ask = NULL, lease_until = ?, updated_at = ? WHERE id = ?", holder ? "working" : "open", holder?.id ?? null, lease, now, task.id);
+      if (holder) this.event(kind, task, holder.id, said);
+      else this.ready({ ...task, state: "open", holder: null });
+    };
+    if (answer === "approve") {
+      if (task.state !== "needs-person" || task.need !== "review") refuse("invalid", "Nothing here is waiting for approval.", "Open the task again.");
+      this.exec("UPDATE tasks SET state = 'done', need = NULL, approved_by = ?, approved_version = ?, approved_at = ?, updated_at = ?, closed_at = ? WHERE id = ?", me.id, task.version, now, now, now, task.id);
+      this.line(task.id, `${me.name} approved version ${task.version}`);
+      if (task.holder) this.event("approved", task, task.holder, `${me.name} approved ${task.id} ${quote(task.title)}.`);
+      this.closed({ ...task, state: "done" });
+    } else if (answer === "changes") {
+      if (task.state !== "needs-person" || task.need !== "review") refuse("invalid", "Nothing here is waiting for review.", "Open the task again.");
+      if (!words) refuse("invalid", "Say what to change.", "Write it in the reply box, then ask for changes.");
+      this.line(task.id, words, me.id, "changes");
+      resume("changes", `${me.name} asked for changes on ${task.id} ${quote(task.title)}. Read it, then carry on.`);
+    } else if (answer === "answer") {
+      if (task.state !== "needs-person" || task.need !== "answer") refuse("invalid", "No question here is waiting for an answer.", "Open the task again.");
+      if (!words) refuse("invalid", "Pick a choice or write an answer.", "Answer, then send again.");
+      this.line(task.id, words, me.id, "answer");
+      resume("answered", `${me.name} answered your question on ${task.id} ${quote(task.title)}. Read it, then carry on.`);
+    } else if (answer === "ok") {
+      this.exec("UPDATE tasks SET ok_by = ?, updated_at = ? WHERE (id = ? OR parent = ?) AND ok_by IS NULL", me.id, now, task.id, task.id);
+      this.line(task.id, `${me.name} OK'd it`);
+      for (const one of this.all<TaskDb>("SELECT * FROM tasks WHERE id = ? OR parent = ?", task.id, task.id)) this.ready(one);
+    } else if (answer === "stop") {
+      if (isClosed(task.state)) refuse("invalid", `It's already ${task.state}.`, "Nothing to stop.");
+      for (const one of kids ? this.all<TaskDb>("SELECT * FROM tasks WHERE parent = ? AND closed_at IS NULL", task.id) : [task]) {
+        this.exec("UPDATE tasks SET state = 'stopped', need = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", now, now, one.id);
+        this.line(one.id, `${me.name} stopped it`);
+        if (one.holder && one.holder !== me.id) this.event("stopped", one, one.holder, `${me.name} stopped ${one.id} ${quote(one.title)}. Stop work on it.`);
+      }
+      if (kids) this.parent(task.id);
+      else this.parent(task.parent);
+    } else if (answer === "reopen") {
+      if (!isClosed(task.state)) refuse("invalid", "It isn't closed.", "Nothing to reopen.");
+      for (const one of kids ? this.all<TaskDb>("SELECT * FROM tasks WHERE parent = ?", task.id) : [task]) {
+        this.exec("UPDATE tasks SET state = 'open', holder = NULL, need = NULL, ask = NULL, lease_until = NULL, approved_by = NULL, approved_version = NULL, approved_at = NULL, updated_at = ?, closed_at = NULL WHERE id = ?", now, one.id);
+        this.line(one.id, `${me.name} reopened it`);
+        this.ready({ ...one, state: "open", holder: null });
+      }
+      if (kids) this.exec("UPDATE tasks SET state = 'open', closed_at = NULL, updated_at = ? WHERE id = ?", now, task.id);
+      else this.parent(task.parent);
+    } else if (answer === "done") {
+      if (isClosed(task.state) || kids) refuse("invalid", kids ? "A plan is done when its steps are." : `It's already ${task.state}.`, "Open the task again.");
+      this.exec("UPDATE tasks SET state = 'done', need = NULL, ask = NULL, lease_until = NULL, result = COALESCE(?, result), version = version + ?, result_by = ?, result_at = ?, updated_at = ?, closed_at = ? WHERE id = ?", words ?? null, words ? 1 : 0, me.id, now, now, now, task.id);
+      this.line(task.id, words ?? `${me.name} marked it done`, words ? me.id : null, words ? "result" : "line");
+      if (task.holder && task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} marked ${task.id} ${quote(task.title)} done. Stop work on it.`);
+      this.closed({ ...task, state: "done" });
+    } else if (answer === "release") {
+      if (task.state !== "working") refuse("invalid", "No one holds it.", "Open the task again.");
+      this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
+      this.line(task.id, task.holder === me.id ? `${me.name} handed it back` : `${me.name} took it back from ${this.who(task.holder).name}`);
+      if (task.holder && task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} took ${task.id} ${quote(task.title)} back. Stop work on it.`);
+      this.ready({ ...task, state: "open", holder: null });
+      this.parent(task.parent);
+    } else refuse("invalid", "answer takes approve, changes, answer, ok, stop, reopen, done or release.", "Send one of those.");
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  edit(me: Member, args: Args) {
+    const task = this.task(me, args.id);
+    const now = Date.now();
+    if ("title" in args) this.exec("UPDATE tasks SET title = ? WHERE id = ?", oneLine(text(args, "title", LIMITS.title, true), LIMITS.title), task.id);
+    if ("list" in args) this.exec("UPDATE tasks SET list = ? WHERE id = ? OR parent = ?", this.list(text(args, "list", LIMITS.listName, true)).id, task.id, task.id);
+    if ("done_when" in args) this.exec("UPDATE tasks SET done_when = ? WHERE id = ?", text(args, "done_when", LIMITS.doneWhen) ?? null, task.id);
+    if ("due" in args) {
+      const due = text(args, "due", 10);
+      if (due && !/^\d{4}-\d{2}-\d{2}$/.test(due)) refuse("invalid", "due takes a date like 2026-12-31.", "Send due as YYYY-MM-DD.");
+      this.exec("UPDATE tasks SET due = ? WHERE id = ?", due ?? null, task.id);
+    }
+    if ("priority" in args) {
+      const priority = text(args, "priority", 10);
+      this.exec("UPDATE tasks SET priority = ? WHERE id = ?", priority === "high" || priority === "low" ? priority : null, task.id);
+    }
+    if ("for" in args) {
+      const owner = text(args, "for", LIMITS.name + 10);
+      const who = owner ? this.member(me, owner) : null;
+      this.exec("UPDATE tasks SET for_ = ? WHERE id = ?", who?.id ?? null, task.id);
+      if (who && who.id !== task.for_) this.line(task.id, `${me.name} gave it to ${who.name}`);
+    }
+    if ("blocked_by" in args) {
+      const on = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
+      for (const one of on) if (one === task.id || this.reaches(one, task.id)) refuse("cycle", `${task.id} and ${one} would wait on each other.`, "Drop one of them.");
+      this.exec("DELETE FROM deps WHERE task = ?", task.id);
+      for (const one of on) this.exec("INSERT INTO deps (task, on_) VALUES (?, ?)", task.id, one);
+    }
+    this.exec("UPDATE tasks SET updated_at = ? WHERE id = ?", now, task.id);
+    this.#changed = true;
+    this.ready(this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", task.id)!);
+    return { ok: true };
+  }
+
+  private reaches(from: string, to: string, seen = new Set<string>()): boolean {
+    if (from === to) return true;
+    if (seen.has(from)) return false;
+    seen.add(from);
+    return this.all<{ on_: string }>("SELECT on_ FROM deps WHERE task = ?", from).some((dep) => this.reaches(dep.on_, to, seen));
+  }
+
+  remove(me: Member, args: Args) {
+    const task = this.task(me, args.id);
+    const ids = [task.id, ...this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ?", task.id).map((row) => row.id)];
+    for (const id of ids) {
+      const one = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
+      if (one.holder && one.holder !== me.id && one.state === "working") this.event("stopped", one, one.holder, `${me.name} removed ${one.id} ${quote(one.title)}. Stop work on it.`);
+      for (const table of ["posts", "deps", "seen", "refs"]) this.exec(`DELETE FROM ${table} WHERE task = ?`, id);
+      this.exec("DELETE FROM deps WHERE on_ = ?", id);
+      this.exec("DELETE FROM tasks WHERE id = ?", id);
+    }
+    this.parent(task.parent);
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  listAdd(_me: Member, args: Args) {
+    const name = oneLine(text(args, "name", LIMITS.listName, true), LIMITS.listName);
+    const lists = this.all<ListDb>("SELECT * FROM lists ORDER BY pos");
+    if (lists.length >= LIMITS.lists) refuse("full", `A board holds ${LIMITS.lists} lists.`, "Remove one first.");
+    if (lists.some((row) => row.name.toLowerCase() === name.toLowerCase())) refuse("invalid", `There's already a list called ${quote(name)}.`, "Pick another name.");
+    const tint = TINTS.includes(args.tint as Tint) ? (args.tint as Tint) : TINTS[lists.length % TINTS.length]!;
+    const id = shortId();
+    this.exec("INSERT INTO lists (id, name, tint, pos) VALUES (?, ?, ?, ?)", id, name, tint, (lists.at(-1)?.pos ?? 0) + 1);
+    this.#changed = true;
+    return { ok: true, id };
+  }
+
+  listEdit(_me: Member, args: Args) {
+    const list = this.list(text(args, "id", LIMITS.listName, true));
+    if ("name" in args) this.exec("UPDATE lists SET name = ? WHERE id = ?", oneLine(text(args, "name", LIMITS.listName, true), LIMITS.listName), list.id);
+    if (TINTS.includes(args.tint as Tint)) this.exec("UPDATE lists SET tint = ? WHERE id = ?", args.tint, list.id);
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  listRemove(_me: Member, args: Args) {
+    const list = this.list(text(args, "id", LIMITS.listName, true));
+    if (list.id === GENERAL) refuse("invalid", "General stays: it's where tasks go when their list is removed.", "Rename it instead.");
+    this.exec("UPDATE tasks SET list = ? WHERE list = ?", GENERAL, list.id);
+    this.exec("DELETE FROM lists WHERE id = ?", list.id);
+    for (const row of this.all<{ id: string; lists: string }>("SELECT id, lists FROM members WHERE lists IS NOT NULL")) {
+      const left = (JSON.parse(row.lists) as string[]).filter((id) => id !== list.id);
+      this.exec("UPDATE members SET lists = ? WHERE id = ?", left.length ? JSON.stringify(left) : null, row.id);
+    }
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  private scope(args: Args): string | null {
+    const lists = strings(args, "lists", LIMITS.lists).map((name) => this.list(name).id);
+    return lists.length ? JSON.stringify(lists) : null;
+  }
+
+  invite(me: Member, args: Args, spare: Spare) {
+    const role: Role = args.role === "manage" || args.role === "view" ? args.role : "do";
+    const days = count(args, "days");
+    this.exec("INSERT INTO invites (id, hash, kind, role, expires_at, created_by, created_at) VALUES (?, ?, 'person', ?, ?, ?, ?)", shortId(), spare.codeHash, role, days ? Date.now() + days * DAY : null, me.id, Date.now());
+    return { code: spare.code };
+  }
+
+  connectAgent(me: Member, args: Args, spare: Spare) {
+    const place: Where = args.where === "chat" || args.where === "server" ? args.where : "terminal";
+    const lists = this.scope(args);
+    const now = Date.now();
+    this.room("agent");
+    if (place !== "chat") {
+      this.exec("UPDATE meta SET join_fails = 0 WHERE id = 1");
+      this.exec("INSERT INTO invites (id, hash, kind, lists, place, expires_at, created_by, created_at) VALUES (?, ?, 'agent', ?, ?, ?, ?, ?)", shortId(), spare.joinHash, lists, place, now + LIMITS.joinMinutes * MINUTE, me.id, now);
+      return { code: spare.join, minutes: LIMITS.joinMinutes };
+    }
+    const id = memberId("agent");
+    this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at) VALUES (?, 'agent', ?, 'do', 'active', ?, ?, 'chat', ?)", id, this.unique(plain(args.name, LIMITS.name) || "Agent"), spare.keyHash, lists, now);
+    this.#changed = true;
+    return { key: spare.key, id };
+  }
+
+  joinAnswer(_me: Member, args: Args) {
+    const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'pending'", args.id);
+    if (!member) refuse("not_found", "That request is gone.", "Open Connect an agent again.");
+    if (!flag(args, "allow")) {
+      this.exec("UPDATE members SET status = 'removed', token_hash = NULL WHERE id = ?", member.id);
+      this.#changed = true;
+      return { ok: true };
+    }
+    const name = plain(args.name, LIMITS.name);
+    this.exec("UPDATE members SET status = 'active', name = ? WHERE id = ?", name && name !== member.name ? this.unique(name) : member.name, member.id);
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  memberEdit(me: Member, args: Args) {
+    const id = typeof args.id === "string" && args.id !== "me" ? args.id : me.id;
+    const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status != 'removed'", id);
+    if (!member) refuse("not_found", "No one here has that id.", "Open Share again.");
+    if (member.id !== me.id && me.role !== "manage") refuse("not_allowed", "Only someone who can manage this board can change other people.", "Ask the board's owner.");
+    if ("name" in args) {
+      const name = plain(args.name, LIMITS.name);
+      if (!name) refuse("invalid", `A name takes up to ${LIMITS.name} plain characters.`, "Use letters, digits and spaces.");
+      if (name.toLowerCase() !== member.name.toLowerCase()) this.exec("UPDATE members SET name = ? WHERE id = ?", this.unique(name), member.id);
+      else this.exec("UPDATE members SET name = ? WHERE id = ?", name, member.id);
+    }
+    if ("lists" in args && member.kind === "agent" && me.role === "manage") this.exec("UPDATE members SET lists = ? WHERE id = ?", this.scope(args), member.id);
+    if ((args.role === "manage" || args.role === "do" || args.role === "view") && member.kind === "person" && me.role === "manage" && member.id !== me.id) this.exec("UPDATE members SET role = ? WHERE id = ?", args.role, member.id);
+    for (const socket of this.ctx.getWebSockets(member.id)) socket.serializeAttachment({ ...(socket.deserializeAttachment() as Socket), lists: parse(this.one<{ lists: string | null }>("SELECT lists FROM members WHERE id = ?", member.id)!.lists) });
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  memberRemove(me: Member, args: Args) {
+    const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status != 'removed'", args.id);
+    if (!member) refuse("not_found", "No one here has that id.", "Open Share again.");
+    if (member.id === me.id) refuse("invalid", "You can't remove yourself.", "Delete the board instead, or ask someone else who manages it.");
+    this.drop(member.id);
+    return { ok: true };
+  }
+
+  boardEdit(me: Member, args: Args) {
+    const meta = this.meta()!;
+    if ("title" in args) this.exec("UPDATE meta SET title = ? WHERE id = 1", oneLine(text(args, "title", LIMITS.boardTitle, true), LIMITS.boardTitle));
+    if ("review" in args) this.exec("UPDATE meta SET review = ? WHERE id = 1", flag(args, "review") ? 1 : 0);
+    if ("paused" in args && flag(args, "paused") !== Boolean(meta.paused)) {
+      this.exec("UPDATE meta SET paused = ? WHERE id = 1", flag(args, "paused") ? 1 : 0);
+      this.event("board", null, null, flag(args, "paused") ? `${me.name} paused all agents. Start nothing new.` : `${me.name} let agents work again.`);
+    }
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  boardDelete() {
+    this.#erase = true;
+    return { ok: true };
+  }
+
+  since(me: Member, args: Args) {
+    const meta = this.meta()!;
+    const given = typeof args.since === "string" && /^(evt_)?\d+$/.test(args.since) ? Number(args.since.replace("evt_", "")) : typeof args.since === "number" ? args.since : null;
+    const mine = (event: EventDb) => event.to_ === me.id || (event.to_ === null && (event.kind === "board" || (event.kind === "ready" && (!me.lists || (event.list !== null && me.lists.includes(event.list))))));
+    const say = (events: EventDb[], cursor: number) => ({ events: events.map((event) => ({ id: `evt_${event.seq}`, ...(event.task ? { task: event.task } : {}), text: event.text, at: new Date(event.at).toISOString() })), since: `evt_${cursor}`, stop: Boolean(meta.paused) });
+    if (given === null) return say(this.all<EventDb>("SELECT * FROM events ORDER BY seq DESC LIMIT 200").filter(mine).slice(0, 10).reverse(), this.cursor());
+    const scanned = this.all<EventDb>("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT 500", given);
+    const page = scanned.filter(mine).slice(0, 20);
+    return say(page, page.length === 20 ? page[19]!.seq : (scanned.at(-1)?.seq ?? given));
+  }
+}
+
+const OPS: Record<string, Op> = {
+  view: { run: (board, me) => board.view(me) },
+  find: { run: (board, me, args) => board.find(me, args) },
+  read: { run: (board, me, args) => board.read(me, args) },
+  since: { run: (board, me, args) => board.since(me, args) },
+  take: { write: true, role: "do", run: (board, me, args) => board.take(me, args) },
+  add: { write: true, role: "do", run: (board, me, args) => board.add(me, args) },
+  reply: { write: true, role: "do", run: (board, me, args) => board.reply(me, args) },
+  settle: { write: true, role: "do", run: (board, me, args) => board.settle(me, args) },
+  ask: { write: true, role: "do", run: (board, me, args) => board.ask(me, args) },
+  decide: { write: true, person: true, role: "do", run: (board, me, args) => board.decide(me, args) },
+  edit: { write: true, person: true, role: "do", run: (board, me, args) => board.edit(me, args) },
+  remove: { write: true, person: true, role: "do", run: (board, me, args) => board.remove(me, args) },
+  list_add: { write: true, person: true, role: "do", run: (board, me, args) => board.listAdd(me, args) },
+  list_edit: { write: true, person: true, role: "do", run: (board, me, args) => board.listEdit(me, args) },
+  list_remove: { write: true, person: true, role: "manage", run: (board, me, args) => board.listRemove(me, args) },
+  invite: { write: true, person: true, role: "manage", mints: true, run: (board, me, args, spare) => board.invite(me, args, spare) },
+  connect: { write: true, person: true, role: "do", mints: true, run: (board, me, args, spare) => board.connectAgent(me, args, spare) },
+  join_answer: { write: true, person: true, role: "do", run: (board, me, args) => board.joinAnswer(me, args) },
+  member_edit: { write: true, person: true, run: (board, me, args) => board.memberEdit(me, args) },
+  member_remove: { write: true, person: true, role: "manage", run: (board, me, args) => board.memberRemove(me, args) },
+  board_edit: { write: true, person: true, role: "manage", run: (board, me, args) => board.boardEdit(me, args) },
+  board_delete: { write: true, person: true, role: "manage", run: (board) => board.boardDelete() }
+};

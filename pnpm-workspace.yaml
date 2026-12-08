@@ -1,0 +1,7 @@
+# Install scripts are blocked unless listed here.
+allowBuilds:
+  esbuild: true
+  workerd: true
+
+# Nothing published in the last 7 days installs.
+minimumReleaseAge: 10080

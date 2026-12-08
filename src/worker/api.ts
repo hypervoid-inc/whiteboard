@@ -1,0 +1,148 @@
+import { Hono, type Context } from "hono";
+import { boardOf, isRefusal, personToken, type Refusal } from "../shared/contract.ts";
+import { TOOLS } from "../shared/tools.ts";
+import { type Args, refusal } from "./input.ts";
+import { NO_KEY, bearer, call, input, isAgent, newBoard, runTool, say, shaped, stubOf } from "./service.ts";
+
+type C = Context<{ Bindings: Env }>;
+
+const ctxOf = (c: C) => c.executionCtx as unknown as ExecutionContext;
+const HTTP_WAIT_MOST = 300;
+
+async function read(c: C, extra: Args = {}): Promise<Args | Refusal> {
+  const args = await input(c.req.raw);
+  return isRefusal(args) ? args : { ...args, ...extra };
+}
+
+// WHY: one handler shape for every call that needs a key: read what was sent, run the board's op, and answer in the caller's shape
+const op = (name: string, extra?: (c: C) => Args) => async (c: C) => {
+  const token = bearer(c.req.raw);
+  if (!token) return say(NO_KEY);
+  const args = await read(c, extra?.(c));
+  if (isRefusal(args)) return say(args);
+  return say(shaped(token, name, await call(ctxOf(c), token, name, args)));
+};
+
+const tool = (name: string, extra?: (c: C) => Args) => async (c: C) => {
+  const args = await read(c, extra?.(c));
+  if (isRefusal(args)) return say(args);
+  return say(await runTool(c.req.raw, ctxOf(c), bearer(c.req.raw), name, args, HTTP_WAIT_MOST, c.req.raw.signal));
+};
+
+const id = (c: C) => ({ id: c.req.param("id") });
+
+// WHY: a code carries its board's id in front, since there is no global table to look a code up in
+function coded(value: unknown, separator: string): { board: string; code: string } | null {
+  if (typeof value !== "string") return null;
+  const cut = value.indexOf(separator);
+  const board = cut > 0 ? value.slice(0, cut) : "";
+  return boardOf(personToken(board, "x")) ? { board, code: value } : null;
+}
+
+const BAD_LINK = refusal("not_allowed", "That link isn't good.", "Ask whoever sent it for a new one.");
+
+export const api = new Hono<{ Bindings: Env }>()
+  .post("/boards", async (c) => {
+    const args = await read(c);
+    if (isRefusal(args)) return say(args);
+    const person = c.req.header("x-whiteboard-person") === "1" && c.req.header("sec-fetch-site") === "same-origin";
+    return say(await newBoard(c.req.raw, ctxOf(c), args, person));
+  })
+  .post("/claim", async (c) => {
+    const args = await read(c);
+    if (isRefusal(args)) return say(args);
+    const at = coded(args.code, ".");
+    if (!at) return say(BAD_LINK);
+    const stub = stubOf(ctxOf(c), at.board);
+    const code = at.code.slice(at.board.length + 1);
+    if (args.peek) return say(await stub.preview("claim", code));
+    const got = await stub.claim(code, typeof args.name === "string" ? args.name : undefined);
+    return say(isRefusal(got) ? got : { id: at.board, secret: got.secret });
+  })
+  .post("/invite", async (c) => {
+    const args = await read(c);
+    if (isRefusal(args)) return say(args);
+    const at = coded(args.code, ".");
+    if (!at) return say(BAD_LINK);
+    const stub = stubOf(ctxOf(c), at.board);
+    const code = at.code.slice(at.board.length + 1);
+    if (args.peek) return say(await stub.preview("invite", code));
+    const got = await stub.invited(code, typeof args.name === "string" ? args.name : undefined);
+    return say(isRefusal(got) ? got : { id: at.board, secret: got.secret });
+  })
+  .post("/join", async (c) => {
+    const args = await read(c);
+    if (isRefusal(args)) return say(args);
+    const at = coded(args.code, "-");
+    if (!at) return say(refusal("not_allowed", "That code isn't good.", "Ask your person for a new message from Connect an agent on the board."));
+    const got = await stubOf(ctxOf(c), at.board).join(at.code, typeof args.name === "string" ? args.name : undefined, typeof args.host === "string" ? args.host : undefined);
+    if (isRefusal(got)) return say(got);
+    if ((c.req.header("accept") ?? "").includes("json")) return say({ key: got.key, board: got.board, mcp: `${new URL(c.req.url).origin}/mcp`, next: "Tell your person you're ready. Your first call works once they allow you." });
+    return c.text(`${got.key}\n`, 200, { "Cache-Control": "no-store" });
+  })
+  .get("/live", async (c) => {
+    const offered = (c.req.header("sec-websocket-protocol") ?? "").split(",").map((part) => part.trim());
+    const token = offered.find((part) => boardOf(part));
+    if (c.req.header("upgrade") !== "websocket" || !token || isAgent(token)) return say(NO_KEY);
+    return stubOf(ctxOf(c), boardOf(token)!).fetch(new Request(c.req.url, { headers: { Upgrade: "websocket", "X-Whiteboard-Token": token, "Sec-WebSocket-Protocol": "wb" } }));
+  })
+  .get("/board", op("view"))
+  .patch("/board", op("board_edit"))
+  .delete("/board", op("board_delete"))
+  .get("/tasks", tool("wb_tasks_find"))
+  .post("/tasks", tool("wb_task_add"))
+  .post("/tasks/take", tool("wb_task_take"))
+  .get("/tasks/:id", tool("wb_task_read", id))
+  .patch("/tasks/:id", op("edit", id))
+  .delete("/tasks/:id", op("remove", id))
+  .post("/tasks/:id/take", tool("wb_task_take", id))
+  .post("/tasks/:id/reply", tool("wb_task_reply", id))
+  .post("/tasks/:id/settle", tool("wb_task_settle", id))
+  .post("/tasks/:id/ask", tool("wb_task_ask", id))
+  .post("/tasks/:id/decide", op("decide", id))
+  .get("/wait", tool("wb_task_wait"))
+  .post("/feedback", tool("wb_feedback"))
+  .post("/lists", op("list_add"))
+  .patch("/lists/:id", op("list_edit", id))
+  .delete("/lists/:id", op("list_remove", id))
+  .post("/invites", op("invite"))
+  .post("/agents", op("connect"))
+  .post("/joins/:id", op("join_answer", id))
+  .patch("/members/:id", op("member_edit", id))
+  .delete("/members/:id", op("member_remove", id))
+  .all("*", () => say(refusal("not_found", "There's no call at that address.", "The whole API is at /openapi.json.")));
+
+export function openapi(origin: string) {
+  const paths: Record<string, Record<string, unknown>> = {};
+  for (const one of TOOLS) {
+    const parameters = one.http.path.includes("{id}") ? [{ name: "id", in: "path", required: true, schema: { type: "string" } }] : [];
+    const properties = Object.fromEntries(Object.entries(one.inputSchema.properties).filter(([key]) => !(key === "id" && parameters.length)));
+    const required = (one.inputSchema.required ?? []).filter((key) => !(key === "id" && parameters.length));
+    const body = { type: "object", properties, ...(required.length ? { required } : {}) };
+    paths[one.http.path] = {
+      ...paths[one.http.path],
+      [one.http.method.toLowerCase()]: {
+        operationId: one.name,
+        summary: one.title,
+        description: one.description,
+        ...(one.name === "wb_board_new" ? { security: [] } : {}),
+        parameters: one.http.method === "GET" ? [...parameters, ...Object.entries(properties).map(([name, schema]) => ({ name, in: "query", schema }))] : parameters,
+        ...(one.http.method === "POST" ? { requestBody: { content: { "application/json": { schema: body }, "application/x-www-form-urlencoded": { schema: body } } } } : {}),
+        responses: { "200": { description: "The answer" }, default: { description: "A refusal", content: { "application/json": { schema: { $ref: "#/components/schemas/Refusal" } } } } }
+      }
+    };
+  }
+  paths["/api/v1/join"] = { post: { operationId: "join", summary: "Trade a join code for a key", description: "The code comes in the message your person pastes you. The key works once they allow you on the board. Answers with the key as plain text, or as JSON when you send Accept: application/json.", security: [], requestBody: { content: { "application/x-www-form-urlencoded": { schema: { type: "object", properties: { code: { type: "string" }, name: { type: "string" }, host: { type: "string" } }, required: ["code"] } } } }, responses: { "200": { description: "Your key" } } } };
+  paths["/api/v1/board"] = { get: { operationId: "board", summary: "The whole board", description: "Everything you can see on the board. Add .md to a board address for the same as Markdown.", responses: { "200": { description: "The board" } } } };
+  return {
+    openapi: "3.1.0",
+    info: { title: "Whiteboard", version: "1.0.0", description: `One board for people and their agents. The guide is at ${origin}/skill.md.` },
+    servers: [{ url: origin }],
+    security: [{ key: [] }],
+    paths,
+    components: {
+      securitySchemes: { key: { type: "http", scheme: "bearer" } },
+      schemas: { Refusal: { type: "object", properties: { error: { type: "object", properties: { code: { type: "string" }, message: { type: "string" }, next: { type: "string" }, retry_after: { type: "integer" } }, required: ["code", "message", "next"] } }, required: ["error"] } }
+    }
+  };
+}

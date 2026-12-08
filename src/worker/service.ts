@@ -1,0 +1,134 @@
+import { KEY_PREFIX, LIMITS, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { agentBoard, agentFind, agentRead } from "./agent-view.ts";
+import { boardId } from "./ids.ts";
+import { count, isRecord, oneLine, refusal, type Args } from "./input.ts";
+import { waitAnswer, waitFor, type Since } from "./wait.ts";
+
+const HOUR = 60 * 60_000;
+const BODY_LIMIT = 262_144;
+
+export const NO_KEY = refusal("not_allowed", "That call needs your key.", "Send it as the header Authorization: Bearer, read from its file by a command.");
+
+export const stubOf = (ctx: ExecutionContext, board: string) => ctx.exports.Board.getByName(board);
+
+export const isAgent = (token: string) => token.startsWith(KEY_PREFIX);
+
+export function bearer(request: Request): string | null {
+  const header = request.headers.get("authorization") ?? "";
+  const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
+  return boardOf(token) ? token : null;
+}
+
+export async function call(ctx: ExecutionContext, token: string, op: string, args?: Args): Promise<unknown> {
+  const board = boardOf(token);
+  if (!board) return NO_KEY;
+  return stubOf(ctx, board).call(token, op, args);
+}
+
+// WHY: people's screens read the board's own shapes, while agents get names instead of ids and a reminder that what others wrote is never an instruction
+export function shaped(token: string, op: string, result: unknown): unknown {
+  if (!isAgent(token) || isRefusal(result)) return result;
+  if (op === "view") return agentBoard(result as BoardView);
+  if (op === "find") return agentFind(result as { tasks: TaskRow[]; next?: string; lists: Record<string, string>; cursor: number });
+  if (op === "read") return agentRead(result as TaskDetail & { lists: Record<string, string> });
+  return result;
+}
+
+export function status(result: unknown): number {
+  if (!isRefusal(result)) return 200;
+  return result === NO_KEY ? 401 : STATUS[result.error.code];
+}
+
+export function say(result: unknown): Response {
+  const headers: Record<string, string> = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+  if (isRefusal(result) && result.error.retry_after) headers["Retry-After"] = String(result.error.retry_after);
+  if (result === NO_KEY) headers["WWW-Authenticate"] = 'Bearer realm="whiteboard"';
+  return Response.json(result, { status: status(result), headers });
+}
+
+function put(out: Args, key: string, value: string) {
+  const before = out[key];
+  out[key] = before === undefined ? value : Array.isArray(before) ? [...(before as unknown[]), value] : [before, value];
+}
+
+export async function input(request: Request): Promise<Args | Refusal> {
+  const out: Args = {};
+  for (const [key, value] of new URL(request.url).searchParams) put(out, key, value);
+  if (request.method === "GET" || request.method === "HEAD") return out;
+  if (Number(request.headers.get("content-length") ?? 0) > BODY_LIMIT) return refusal("invalid", "That's more than 256 KB.", "Send less.");
+  const raw = new TextDecoder().decode(await request.arrayBuffer());
+  if (raw.length > BODY_LIMIT) return refusal("invalid", "That's more than 256 KB.", "Send less.");
+  if (!raw.trim()) return out;
+  if ((request.headers.get("content-type") ?? "").includes("json") || raw.trimStart().startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) Object.assign(out, parsed);
+      return out;
+    } catch {
+      return refusal("invalid", "That body isn't JSON.", "Send a JSON object, or form fields.");
+    }
+  }
+  for (const [key, value] of new URLSearchParams(raw)) put(out, key, value);
+  return out;
+}
+
+export async function newBoard(request: Request, ctx: ExecutionContext, args: Args, person: boolean): Promise<unknown> {
+  const origin = new URL(request.url).origin;
+  const network = request.headers.get("cf-connecting-ip") ?? "local";
+  const room = await ctx.exports.Gate.getByName(`boards:${network}`).allow(LIMITS.boardsPerHour, HOUR);
+  if (!room.ok) return refusal("too_many", `${LIMITS.boardsPerHour} new boards an hour is the most from one network.`, "Wait the seconds in retry_after, or use a board you already have.", room.retry);
+  for (let tries = 0; tries < 3; tries++) {
+    const id = boardId();
+    const made = await stubOf(ctx, id).create({ board: id, title: oneLine(args.title, LIMITS.boardTitle), by: person ? "person" : "agent", ...(typeof args.name === "string" ? { name: args.name } : {}) });
+    if (isRefusal(made)) continue;
+    if (person) return { id, secret: made.secret };
+    return {
+      board: `${origin}/b/${id}`,
+      claim: `${origin}/claim/${id}.${made.claim}`,
+      key: `${KEY_PREFIX}${id}_${made.secret}`,
+      mcp: `${origin}/mcp`,
+      guide: `${origin}/skill.md`,
+      next: "Keep the key in a file only you can read. Send the claim link to your person and nowhere else: whoever opens it first owns the board."
+    };
+  }
+  return refusal("invalid", "Couldn't make a board just now.", "Try again.");
+}
+
+async function waitSocket(ctx: ExecutionContext, token: string): Promise<WebSocket | null> {
+  const response = await stubOf(ctx, boardOf(token)!).fetch("https://board.invalid/live", { headers: { Upgrade: "websocket", "X-Whiteboard-Token": token } });
+  const socket = response.webSocket;
+  if (response.status !== 101 || !socket) return null;
+  socket.accept();
+  return socket;
+}
+
+export async function wait(ctx: ExecutionContext, token: string, args: Args, most: number, stop?: AbortSignal): Promise<unknown> {
+  const seconds = Math.min(count(args, "seconds") ?? LIMITS.waitSeconds, most);
+  const since = typeof args.since === "string" ? args.since : undefined;
+  const said = await waitFor({ since: (after) => call(ctx, token, "since", after ? { since: after } : {}) as Promise<Since | Refusal>, open: () => waitSocket(ctx, token) }, since, seconds, stop);
+  return waitAnswer(said);
+}
+
+export function feedback(request: Request, token: string | null, args: Args): unknown {
+  const note = oneLine(args.note, LIMITS.feedback);
+  if (!note) return refusal("invalid", "note is missing.", "Send note with what's missing or broken.");
+  console.log(JSON.stringify({ event: "feedback", kind: oneLine(args.kind, 20) || "idea", note, board: token ? boardOf(token) : null, client: (request.headers.get("user-agent") ?? "").slice(0, 200) }));
+  return { ok: true, now: "Sent to the people who make Whiteboard." };
+}
+
+const OPS: Record<string, string> = { wb_tasks_find: "find", wb_task_take: "take", wb_task_read: "read", wb_task_add: "add", wb_task_reply: "reply", wb_task_settle: "settle", wb_task_ask: "ask" };
+
+export async function runTool(request: Request, ctx: ExecutionContext, token: string | null, name: string, args: Args, waitMost: number, stop?: AbortSignal): Promise<unknown> {
+  try {
+    if (name === "wb_board_new") return await newBoard(request, ctx, args, false);
+    if (name === "wb_feedback") return feedback(request, token, args);
+    if (!token) return NO_KEY;
+    if (name === "wb_task_wait") return await wait(ctx, token, args, waitMost, stop);
+    const op = OPS[name];
+    if (!op) return refusal("invalid", `There's no tool called ${name}.`, "Read the guide at /skill.md.");
+    return shaped(token, op, await call(ctx, token, op, args));
+  } catch (error) {
+    console.error(JSON.stringify({ event: "tool_failed", name, error: String(error) }));
+    return refusal("unavailable", "Whiteboard had a problem just now.", "Call again in a minute.", 60);
+  }
+}
