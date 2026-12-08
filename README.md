@@ -11,6 +11,7 @@ One board for you and your agents. A free tool from Construct Computer, with no 
 ```sh
 pnpm install
 pnpm dev      # http://localhost:5183
+pnpm seed     # a demo board on the dev server, with your link to it
 pnpm check    # types, lint and tests
 ```
 

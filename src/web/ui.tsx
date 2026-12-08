@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { initials, type Need, type State, type Tint, type Who } from "../shared/contract.ts";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import type { MarkId } from "../shared/agents.ts";
+import type { Kind, Need, State, Tint } from "../shared/contract.ts";
+import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS, randomLook, type Look } from "../shared/look.ts";
 import { onToasts } from "./api.ts";
+import { FaceArt, MarkArt, TINT_FILL } from "./face.tsx";
+
+export { Face } from "./face.tsx";
 
 export function Mark({ className = "", small = false }: { className?: string; small?: boolean }) {
   return (
@@ -25,50 +30,27 @@ export function Mark({ className = "", small = false }: { className?: string; sm
 }
 
 const PATHS = {
-  plus: "M12 5v14M5 12h14",
-  down: "M6 9l6 6 6-6",
-  right: "M9 6l6 6-6 6",
-  left: "M15 6l-6 6 6 6",
-  close: "M6 6l12 12M18 6L6 18",
-  check: "M5 12.5l4.5 4.5L19 7.5"
+  plus: ["M12 5v14M5 12h14"],
+  down: ["M6 9l6 6 6-6"],
+  right: ["M9 6l6 6-6 6"],
+  left: ["M15 6l-6 6 6 6"],
+  close: ["M6 6l12 12M18 6L6 18"],
+  check: ["M5 12.5l4.5 4.5L19 7.5"],
+  search: ["M17.5 11a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0Z", "M20 20l-4.2-4.2"],
+  link: ["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
+  dots: ["M5 12h.01M12 12h.01M19 12h.01"],
+  shuffle: ["M4 7h3.5c5 0 5 10 10 10H20", "M4 17h3.5c1.6 0 2.7-1 3.6-2.4M20 7h-2.5c-1.6 0-2.7 1-3.6 2.4", "M17.5 4.5L20 7l-2.5 2.5M17.5 14.5L20 17l-2.5 2.5"],
+  send: ["M12 19V5M6 11l6-6 6 6"],
+  pause: ["M9 6v12M15 6v12"]
 } as const;
 
-export function Icon({ name, size = 18 }: { name: keyof typeof PATHS | "dots" | "search" | "link"; size?: number }) {
-  const style = size === 18 ? undefined : { width: size, height: size };
-  if (name === "dots")
-    return (
-      <svg className="w-i" viewBox="0 0 24 24" aria-hidden="true" style={style}>
-        <circle cx="5" cy="12" r="1" />
-        <circle cx="12" cy="12" r="1" />
-        <circle cx="19" cy="12" r="1" />
-      </svg>
-    );
-  if (name === "search")
-    return (
-      <svg className="w-i" viewBox="0 0 24 24" aria-hidden="true" style={style}>
-        <circle cx="11" cy="11" r="6.5" />
-        <path d="M20 20l-4.2-4.2" />
-      </svg>
-    );
-  if (name === "link")
-    return (
-      <svg className="w-i" viewBox="0 0 24 24" aria-hidden="true" style={style}>
-        <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" />
-        <path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" />
-      </svg>
-    );
+export function Icon({ name, size = 18 }: { name: keyof typeof PATHS; size?: number }) {
   return (
-    <svg className="w-i" viewBox="0 0 24 24" aria-hidden="true" style={style}>
-      <path d={PATHS[name]} />
+    <svg className={`w-i${name === "dots" ? " is-dots" : ""}`} viewBox="0 0 24 24" aria-hidden="true" style={size === 18 ? undefined : { width: size, height: size }}>
+      {PATHS[name].map((d) => (
+        <path key={d} d={d} />
+      ))}
     </svg>
-  );
-}
-
-export function Face({ who, size, live }: { who: Who; size?: "sm" | "lg"; live?: boolean }) {
-  return (
-    <span className={`w-face${who.kind === "agent" ? " is-agent" : ""}${size ? ` is-${size}` : ""}${live ? " is-live" : ""}`} title={who.name}>
-      {initials(who.name)}
-    </span>
   );
 }
 
@@ -105,59 +87,112 @@ export function Segmented<T extends string>({ label, name, value, options, onCha
 export interface MenuItem {
   label: string;
   hint?: string;
+  lead?: ReactNode;
   on?: boolean;
   danger?: boolean;
+  keep?: boolean;
   run: () => void;
 }
 
-export function Menu({ button, items, align = "left", label, className = "" }: { button: ReactNode; items: (MenuItem | "line")[]; align?: "left" | "right"; label: string; className?: string }) {
+// WHY: one popover for every menu, so they all open the same way, close on a click outside or Escape, and can be walked with the arrow keys. It is placed on the window, not in its parent, so no sheet or scrolling list can cut it off, and it opens upward when there is no room below.
+export function Popover({ button, label, className = "", align = "left", up = false, tip, children }: { button: ReactNode; label: string; className?: string; align?: "left" | "right"; up?: boolean; tip?: string; children: (close: () => void) => ReactNode }) {
   const [open, setOpen] = useState(false);
+  const [closed, setClosed] = useState(0);
   const root = useRef<HTMLSpanElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    setClosed((count) => count + 1);
+  }, []);
+  useEffect(() => {
+    if (closed) trigger.current?.focus();
+  }, [closed]);
+  useLayoutEffect(() => {
+    const box = pop.current;
+    const from = trigger.current?.getBoundingClientRect();
+    if (!open || !box || !from) return;
+    const size = box.getBoundingClientRect();
+    const below = innerHeight - from.bottom - 12;
+    const above = up || (size.height > below && from.top > below);
+    box.style.top = above ? "auto" : `${from.bottom + 6}px`;
+    box.style.bottom = above ? `${innerHeight - from.top + 6}px` : "auto";
+    box.style.left = align === "right" ? "auto" : `${Math.max(8, Math.min(from.left, innerWidth - size.width - 8))}px`;
+    box.style.right = align === "right" ? `${Math.max(8, innerWidth - from.right)}px` : "auto";
+    box.style.maxHeight = `${Math.max(160, (above ? from.top : below) - 12)}px`;
+    box.classList.toggle("is-up", above);
+    box.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+  }, [open, align, up]);
   useEffect(() => {
     if (!open) return;
-    const away = (event: MouseEvent) => {
+    const away = (event: Event) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
-    const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
     document.addEventListener("mousedown", away);
-    document.addEventListener("keydown", key);
+    document.addEventListener("scroll", away, true);
+    window.addEventListener("resize", away);
     return () => {
       document.removeEventListener("mousedown", away);
-      document.removeEventListener("keydown", key);
+      document.removeEventListener("scroll", away, true);
+      window.removeEventListener("resize", away);
     };
   }, [open]);
+  const keys = (event: KeyboardEvent<HTMLSpanElement>) => {
+    if (!open) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      return close();
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+    const items = [...(root.current?.querySelectorAll<HTMLElement>(".w-pop button:not(:disabled)") ?? [])];
+    if (!items.length) return;
+    event.preventDefault();
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    items[next]?.focus();
+  };
   return (
-    <span className="w-menu" ref={root}>
-      <button type="button" className={className} aria-label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <span className="w-menu" ref={root} onKeyDown={keys}>
+      <button ref={trigger} type="button" className={className} aria-label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} {...(tip && !open ? { "data-tip": tip } : {})}>
         {button}
       </button>
       {open && (
-        <div className={`w-pop is-${align}`} role="menu">
-          {items.map((item, index) =>
-            item === "line" ? (
-              <hr key={index} />
-            ) : (
-              <button
-                type="button"
-                key={item.label}
-                role="menuitem"
-                className={item.danger ? "is-danger" : ""}
-                onClick={() => {
-                  setOpen(false);
-                  item.run();
-                }}
-              >
-                <span className="w-grow">{item.label}</span>
-                {item.hint && <span className="w-dim">{item.hint}</span>}
-                {item.on && <Icon name="check" size={16} />}
-              </button>
-            )
-          )}
+        <div className={`w-pop is-${align}`} role="menu" ref={pop}>
+          {children(close)}
         </div>
       )}
     </span>
+  );
+}
+
+export function Menu({ items, ...rest }: { button: ReactNode; items: (MenuItem | "line")[]; align?: "left" | "right"; up?: boolean; label: string; className?: string; tip?: string }) {
+  return (
+    <Popover {...rest}>
+      {(close) =>
+        items.map((item, index) =>
+          item === "line" ? (
+            <hr key={index} />
+          ) : (
+            <button
+              type="button"
+              key={item.label}
+              role="menuitem"
+              className={item.danger ? "is-danger" : ""}
+              onClick={() => {
+                if (!item.keep) close();
+                item.run();
+              }}
+            >
+              {item.lead}
+              <span className="w-grow">{item.label}</span>
+              {item.hint && <span className="w-dim">{item.hint}</span>}
+              {item.on !== undefined && <span className="w-tick">{item.on && <Icon name="check" size={16} />}</span>}
+            </button>
+          )
+        )
+      }
+    </Popover>
   );
 }
 
@@ -195,6 +230,40 @@ export function SheetHead({ title, onClose }: { title: string; onClose: () => vo
   );
 }
 
+export interface Asking {
+  title: string;
+  text: string;
+  yes: string;
+  run: () => void;
+}
+
+// WHY: nothing is removed on one press; the question is asked in the product's own sheet, saying exactly what goes
+export function Confirm({ asking, onClose }: { asking: Asking; onClose: () => void }) {
+  return (
+    <Sheet label={asking.title} onClose={onClose} narrow>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <h2>{asking.title}</h2>
+        <p className="w-dim">{asking.text}</p>
+      </div>
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <button type="button" onClick={onClose} autoFocus>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="primary is-danger"
+          onClick={() => {
+            onClose();
+            asking.run();
+          }}
+        >
+          {asking.yes}
+        </button>
+      </div>
+    </Sheet>
+  );
+}
+
 export function useCopied(): [boolean, (text: string) => void] {
   const [copied, setCopied] = useState(false);
   const copy = useCallback((text: string) => {
@@ -215,6 +284,66 @@ export function Toasts() {
       {list.map((one) => (
         <p key={one.id}>{one.text}</p>
       ))}
+    </div>
+  );
+}
+
+export const Skeleton = ({ lines = 3 }: { lines?: number }) => (
+  <div className="w-skeleton" aria-hidden="true">
+    {Array.from({ length: lines }, (_, index) => (
+      <i key={index} style={{ width: `${[92, 78, 56, 84, 64][index % 5]}%` }} />
+    ))}
+  </div>
+);
+
+// WHY: a face is three choices; picking one is three rows of the faces themselves, with a shuffle for people who don't want to choose
+export function LookPicker({ look, kind, onChange, logo }: { look: Look; kind: Kind; onChange: (look: Look) => void; logo?: { mark: MarkId; name: string; on: boolean; set: (on: boolean) => void } }) {
+  if (logo?.on)
+    return (
+      <div className="w-looks">
+        <div className="w-logo">
+          <span className="w-face is-agent is-lg">
+            <MarkArt mark={logo.mark} />
+          </span>
+          <span>
+            It says it's {logo.name}, so it wears that mark.
+          </span>
+        </div>
+        <button type="button" className="small ghost" onClick={() => logo.set(false)}>
+          Give it a face instead
+        </button>
+      </div>
+    );
+  return (
+    <div className="w-looks">
+      {logo && (
+        <button type="button" className="small ghost" onClick={() => logo.set(true)}>
+          Use {logo.name}'s mark
+        </button>
+      )}
+      <div role="radiogroup" aria-label="Colour">
+        {LOOK_TINTS.map((tint) => (
+          <button type="button" key={tint} role="radio" aria-checked={look.tint === tint} aria-label={tint} className="w-swatch" style={{ background: TINT_FILL[tint] }} onClick={() => onChange({ ...look, tint })} />
+        ))}
+      </div>
+      <div role="radiogroup" aria-label="Eyes">
+        {LOOK_EYES.map((eyes) => (
+          <button type="button" key={eyes} role="radio" aria-checked={look.eyes === eyes} aria-label={`${eyes} eyes`} className={`w-face is-pick${kind === "agent" ? " is-agent" : ""}`} onClick={() => onChange({ ...look, eyes })}>
+            <FaceArt look={{ ...look, eyes }} kind={kind} />
+          </button>
+        ))}
+      </div>
+      <div role="radiogroup" aria-label="Mouth">
+        {LOOK_MOUTHS.map((mouth) => (
+          <button type="button" key={mouth} role="radio" aria-checked={look.mouth === mouth} aria-label={`${mouth} mouth`} className={`w-face is-pick${kind === "agent" ? " is-agent" : ""}`} onClick={() => onChange({ ...look, mouth })}>
+            <FaceArt look={{ ...look, mouth }} kind={kind} />
+          </button>
+        ))}
+      </div>
+      <button type="button" className="small ghost" onClick={() => onChange(randomLook())}>
+        <Icon name="shuffle" size={16} />
+        Shuffle
+      </button>
     </div>
   );
 }

@@ -34,7 +34,7 @@ export function Nav({ on }: { on?: "agents" }) {
         </a>
         <a href="/#questions">Questions</a>
       </nav>
-      <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <span style={{ display: "flex", alignItems: "center", gap: 8, justifySelf: "end" }}>
         {mine.length > 0 && <Menu label="Your boards" className="ghost small" align="right" items={mine.slice(0, 8).map((board) => ({ label: board.title || "Untitled board", run: () => navigate(`/b/${board.id}`) }))} button="Your boards" />}
         <button type="button" className="small" onClick={() => void newBoard(navigate)}>
           New board
@@ -98,6 +98,7 @@ export function Landing() {
   const [, navigate] = useLocation();
   const origin = location.origin;
   const [scheme, host] = origin.split("//");
+  const labels = (host ?? "").split(".");
 
   useEffect(() => {
     document.title = "Whiteboard";
@@ -119,15 +120,12 @@ export function Landing() {
         {tab === "agents" ? (
           <div className="w-panel">
             <p className="w-prompt">
-              Use Whiteboard to track this project. The guide is at {`${scheme}//`}
+              Use Whiteboard to track this project. The guide is at{" "}
+              <span style={{ whiteSpace: "nowrap" }}>
+                {`${scheme}//${labels[0]}${labels.length > 1 ? "." : ""}`}
+              </span>
               <wbr />
-              {host!.split(".").map((part, index, parts) => (
-                <span key={index}>
-                  {part}
-                  {index < parts.length - 1 ? "." : ""}
-                  {index === 0 && parts.length > 1 ? <wbr /> : null}
-                </span>
-              ))}
+              {labels.slice(1).join(".")}
               <wbr />
               /skill.md. Make a board, add your plan as tasks, and send me the claim link.
             </p>
@@ -165,7 +163,7 @@ export function Landing() {
 
       <section className="w-wrap">
         <div className="w-shot" aria-hidden="true">
-          <BoardScreen view={DEMO_VIEW} detail={DEMO_DETAIL} selected="tsk_2c9d1" mode="list" embed act={noop} go={() => undefined} />
+          <BoardScreen view={DEMO_VIEW} detail={DEMO_DETAIL} selected="tsk_2c9d1" mode="list" embed act={noop} ask={() => undefined} go={() => undefined} />
         </div>
       </section>
 

@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { LIMITS } from "../shared/contract.ts";
+import { randomLook } from "../shared/look.ts";
 import { Refused, api, myName, remember } from "./api.ts";
-import { Mark } from "./ui.tsx";
+import { Face, Mark } from "./ui.tsx";
 
 export function Stage({ children }: { children: ReactNode }) {
   return (
@@ -36,6 +37,7 @@ export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: str
   const [title, setTitle] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState(myName.get());
+  const [look, setLook] = useState(() => randomLook());
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -60,7 +62,7 @@ export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: str
           setBusy(true);
           const who = name.trim();
           if (who) myName.set(who);
-          api<{ id: string; secret: string }>("POST", `/${kind}`, { code, ...(who ? { name: who } : {}) })
+          api<{ id: string; secret: string }>("POST", `/${kind}`, { code, look, ...(who ? { name: who } : {}) })
             .then((got) => {
               remember(got.id, got.secret, title);
               onIn(got.id);
@@ -68,10 +70,14 @@ export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: str
             .catch((caught: unknown) => setError(caught instanceof Refused ? `${caught.message} ${caught.next}` : "That didn't work. Try again."));
         }}
       >
-        <label className="w-field" style={{ paddingRight: 16 }}>
-          <span className="w-dim">Your name</span>
-          <input className="w-bare" value={name} maxLength={LIMITS.name} autoFocus aria-label="Your name" onChange={(event) => setName(event.target.value)} />
-        </label>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <button type="button" className="w-face-button" aria-label="Shuffle your face" data-tip="Shuffle" onClick={() => setLook(randomLook())}>
+            <Face who={{ kind: "person", name: name || "You", look }} size="lg" tip={false} />
+          </button>
+          <label className="w-field w-grow" style={{ paddingRight: 16 }}>
+            <input className="w-bare" value={name} maxLength={LIMITS.name} placeholder="Your name" autoFocus aria-label="Your name" onChange={(event) => setName(event.target.value)} />
+          </label>
+        </div>
         <button type="submit" className="primary block" disabled={busy}>
           {kind === "claim" ? "Open my board" : "Join the board"}
         </button>

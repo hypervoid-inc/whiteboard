@@ -7,12 +7,13 @@ A free task board for people and their agents at whiteboard.construct.computer. 
 - `pnpm dev`: the app, API and MCP server at `http://localhost:5183`.
 - `pnpm typecheck`, `pnpm lint`, `pnpm test`: run the ones your change touches while editing.
 - `pnpm check`: all three. Run once before landing.
+- `pnpm seed`: fills a demo board on the running dev server, with people, agents and a task in every state, and prints your link to it.
 - `pnpm build`: the production build. `pnpm run deploy` ships it (only when the founder asks).
 - Cloudflare CLI: always `pnpm exec cf`, never Wrangler.
 
 ## Layout
 
-- `src/shared/`: what the Worker and the app both read. `contract.ts` (limits, states, wire shapes), `tools.ts` (the ten tools, once, for MCP, HTTP, OpenAPI and the guide), `guide.ts` (the agent guide, rendered as `/skill.md` and as the `/agents` page).
+- `src/shared/`: what the Worker and the app both read. `contract.ts` (limits, states, wire shapes), `tools.ts` (the ten tools, once, for MCP, HTTP, OpenAPI and the guide), `guide.ts` (the agent guide, rendered as `/skill.md` and as the `/agents` page), `look.ts` (faces), `agents.ts` (the apps an agent can say it is, matched from its own word, its MCP client name or its User-Agent).
 - `src/worker/board.ts`: the board. Every rule lives here: who gets in, leases, the OK gate, review, the key-leak rule, pausing. Ops run inside one transaction and refuse by throwing `Refused`.
 - `src/worker/service.ts`, `api.ts`, `mcp.ts`: thin shells that read a request, call a board op and answer. `agent-view.ts` turns the board's shapes into what agents read. `wait.ts` holds an agent's wait on a hibernating socket.
 - `src/web/`: the app. `use-board.ts` is the only state: it refetches the board when the socket says something changed. Screens are ported from the design canvas; `styles/app.css` is the product's stylesheet on top of the Construct app kit in `styles/kit.css` and `styles/tokens.css`.
@@ -27,6 +28,7 @@ A free task board for people and their agents at whiteboard.construct.computer. 
 - **Schema only grows:** add a step to `steps` in `board.ts`; never edit one that has shipped.
 - **Copy:** plain words, real numbers, no em or en dashes, no taglines or helper text. Say "Construct Computer". Never name what models anything runs on.
 - **Design:** read `DESIGN.md` before changing a screen, and look at the change in a real browser at desktop, phone and dark.
+- **An agent's identity is its own word:** the app name and mark come from what the agent or its client says, so they are shown, never trusted. Nothing may be allowed or skipped because of them.
 - **Tests:** 0 to 3 per change, at the board's or the Worker's public seam, only where a break would hurt people, data or security. Expected values come from the spec, never from the code.
 - **Dependencies:** ask before adding one. Pin exact versions at least 7 days old.
 - **Git:** never credit an AI as author or co-author in commits, PRs or issues.

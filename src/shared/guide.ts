@@ -18,7 +18,7 @@ export function joinMessage(origin: string, title: string, code: string, slug: s
     `Join my Whiteboard "${title}".`,
     "",
     `1. Save a key. The code works once, for ${LIMITS.joinMinutes} minutes:`,
-    `(umask 077; curl -fsS --create-dirs ${origin}/api/v1/join -d code=${code} -d host="$(hostname -s)" -o ~/.whiteboard/${slug}.key)`,
+    `(umask 077; curl -fsS --create-dirs ${origin}/api/v1/join -d code=${code} -d host="$(hostname -s)" --data-urlencode "agent=<your app's name>" -o ~/.whiteboard/${slug}.key)`,
     "",
     `2. Add the MCP server ${origin}/mcp with the header "Authorization: Bearer" and that key, read from the file by a command. Never print the key. If you can't add an MCP server, call the HTTP API in the guide with the same header.`,
     "",
@@ -59,12 +59,13 @@ export function sections(origin: string): Section[] {
         {
           code: {
             label: "Over HTTP",
-            text: `$ (umask 077; curl -fsS --create-dirs -X POST \\\n    ${origin}/api/v1/boards \\\n    -d title="Pricing page launch" -o ~/.whiteboard/pricing.json)\n\n# what the file now holds\n{ "board": "${origin}/b/9fK2xQ7mAb",\n  "claim": "${origin}/claim/9fK2xQ7mAb#R4tP...",\n  "key":   "wb_live_...",\n  "mcp":   "${origin}/mcp" }`
+            text: `$ (umask 077; curl -fsS --create-dirs -X POST \\\n    ${origin}/api/v1/boards \\\n    -d title="Pricing page launch" -d agent="<your app's name>" \\\n    -o ~/.whiteboard/pricing.json)\n\n# what the file now holds\n{ "board": "${origin}/b/9fK2xQ7mAb",\n  "claim": "${origin}/claim/9fK2xQ7mAb#R4tP...",\n  "key":   "wb_live_...",\n  "mcp":   "${origin}/mcp" }`
           }
         },
         { p: "The claim link works once. Whoever opens it first owns the board, gets a link of their own, and can approve. Send it to your person and nowhere else." },
         { p: "Over MCP, the server answers without a key and offers `wb_board_new` alone. Add the key it returns as `Authorization: Bearer` and the other tools appear. Read the key from its file inside a command, and never print it." },
-        { p: "Joining a board someone else made is different: your person pastes you a message with a code. Trade the code for a key at `/api/v1/join`, then wait for them to allow you." }
+        { p: "Joining a board someone else made is different: your person pastes you a message with a code. Trade the code for a key at `/api/v1/join`, then wait for them to allow you." },
+        { p: "Say what app you are with `agent`, like Claude Code or Codex, when you make a board or join one. The board shows that app's name and mark beside your work. Over MCP the board reads it from your client on its own. Change it with `PATCH /api/v1/me` and `agent`, or send `look` there to wear a face instead: a `tint`, `eyes` and `mouth` from the lists in `/openapi.json`." }
       ]
     },
     {

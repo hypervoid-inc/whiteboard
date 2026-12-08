@@ -5,8 +5,8 @@ import { BoardScreen, type BoardProps } from "./board.tsx";
 import { Door, Notice } from "./doors.tsx";
 import { Guide } from "./guide.tsx";
 import { Landing, newBoard } from "./landing.tsx";
-import { ConnectSheet, Joins, ShareSheet } from "./sheets.tsx";
-import { Toasts } from "./ui.tsx";
+import { ConnectSheet, ShareSheet } from "./sheets.tsx";
+import { Confirm, Toasts, type Asking } from "./ui.tsx";
 import { useBoard } from "./use-board.ts";
 
 const SECRET = /^#([1-9A-HJ-NP-Za-km-z]{32})$/;
@@ -27,6 +27,7 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
   const [, navigate] = useLocation();
   const [door, setDoor] = useState(() => arrive(id));
   const [sheet, setSheet] = useState<"share" | "connect" | null>(null);
+  const [asking, setAsking] = useState<Asking | null>(null);
   const [mode, setMode] = useState<"list" | "columns">(() => (localStorage.getItem(MODE) === "columns" ? "columns" : "list"));
   const { view, detail, gone, act, secret } = useBoard(id, door.invite ? null : door.secret, door.spare, task);
 
@@ -55,15 +56,15 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
 
   return (
     <>
-      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={secret ?? undefined} act={act} go={go} />
-      {view.members.some((member) => member.status === "pending") && !sheet && (
-        <div className="wb w-float">
-          <Joins view={view} act={act} />
-        </div>
-      )}
+      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={secret ?? undefined} act={act} ask={setAsking} go={go} />
       {sheet === "share" && (
         <div className="wb">
-          <ShareSheet view={view} act={act} onClose={() => setSheet(null)} connect={() => setSheet("connect")} />
+          <ShareSheet view={view} act={act} ask={setAsking} onClose={() => setSheet(null)} connect={() => setSheet("connect")} />
+        </div>
+      )}
+      {asking && (
+        <div className="wb">
+          <Confirm asking={asking} onClose={() => setAsking(null)} />
         </div>
       )}
       {sheet === "connect" && (

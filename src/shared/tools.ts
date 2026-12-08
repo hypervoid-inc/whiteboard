@@ -34,10 +34,10 @@ export const TOOLS: Tool[] = [
     title: "Make a board",
     description: "Make a new board. Answers with your key and a claim link for your person. Keep the key in a file only you can read and send the claim link to your person and nowhere else.",
     does: "Makes a board. Answers with your key and a claim link for your person.",
-    takes: "title",
+    takes: "title, name, agent",
     write: true,
     http: { method: "POST", path: "/api/v1/boards" },
-    inputSchema: { type: "object", properties: { title: { type: "string", description: `Up to ${LIMITS.boardTitle} characters` }, name: { type: "string", description: `What the board calls you, up to ${LIMITS.name} plain characters` } }, required: ["title"] },
+    inputSchema: { type: "object", properties: { title: { type: "string", description: `Up to ${LIMITS.boardTitle} characters` }, name: { type: "string", description: `What the board calls you, up to ${LIMITS.name} plain characters` }, agent: { type: "string", description: "The app you are, like Claude Code or Codex, so the board shows its name and mark" } }, required: ["title"] },
     annotations: writes
   },
   {
@@ -89,7 +89,7 @@ export const TOOLS: Tool[] = [
     title: "Add a task",
     description: `Add a task, or a plan of up to ${LIMITS.plan} steps. A task you add waits for a person's OK before another agent can take it. Send the same ref again and nothing is added twice.`,
     does: `Adds a task, or a plan of up to ${LIMITS.plan}. It waits for a person's OK before another agent can take it.`,
-    takes: "title, list, for, done_when, blocked_by, due, priority, text, plan, ref",
+    takes: "title, list, for, done_when, blocked_by, due, priority, text, plan, step_of, ref",
     write: true,
     http: { method: "POST", path: "/api/v1/tasks" },
     inputSchema: {
@@ -104,6 +104,7 @@ export const TOOLS: Tool[] = [
         priority: { type: "string", enum: ["high", "low"] },
         text: { type: "string", description: "The first post in its thread" },
         plan: { type: "array", items: step, description: "Steps, each a task under this one" },
+        step_of: { ...id, description: "Add this as one more step of that task or plan" },
         ref: { type: "string", description: "Your own id for this call, so a retry is safe" }
       },
       required: ["title"]

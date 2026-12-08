@@ -44,6 +44,18 @@ export function lineOf(task: TaskRow, view: BoardView): string {
   return view.lists.length > 1 ? `Anyone on ${listName(view, task.list)} can take it` : "Anyone can take it";
 }
 
+export function stateLine(task: TaskRow): string {
+  if (task.need === "review") return "Needs your review";
+  if (task.need === "answer") return "Needs your answer";
+  if (task.need === "ok") return "Needs your OK";
+  if (task.plan) return task.state === "done" ? "Plan, done" : `Plan, ${task.plan.done} of ${task.plan.total} done`;
+  if (task.state === "working") return "Working";
+  if (task.state === "blocked") return "Waiting";
+  if (task.state === "open") return "Open";
+  const word = task.state === "done" ? "Done" : task.state === "failed" ? "Failed" : "Stopped";
+  return task.closedAt ? `${word}, ${when(task.closedAt)}` : word;
+}
+
 export const actionOf = (task: TaskRow): string | null => (task.need === "review" ? "Review" : task.need === "answer" ? "Answer" : task.need === "ok" ? "OK" : null);
 
 const PLACES = { terminal: "Agent in a terminal", chat: "Agent in a chat app", server: "Agent on a server" } as const;
@@ -54,7 +66,8 @@ export function memberLine(member: MemberRow, view: BoardView): string {
   const lists = member.lists ? member.lists.map((id) => listName(view, id)) : null;
   const works = !lists ? "Works on all lists" : !lists.length ? "Works on no list" : `Works on ${lists.length > 1 ? `${lists.slice(0, -1).join(", ")} and ${lists.at(-1)}` : lists[0]}`;
   const away = !member.live && member.seenAt ? `. Away since ${when(member.seenAt)}` : !member.live ? ". Hasn't called yet" : "";
-  return `${PLACES[member.where ?? "terminal"]}. ${works}${away}`;
+  const named = member.client && member.client !== member.name ? member.client : null;
+  return `${named ? `${named}, ${PLACES[member.where ?? "terminal"].replace("Agent ", "")}` : PLACES[member.where ?? "terminal"]}. ${works}${away}`;
 }
 
 export const slug = (title: string) =>

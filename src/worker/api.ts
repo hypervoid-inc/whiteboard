@@ -1,8 +1,9 @@
 import { Hono, type Context } from "hono";
 import { boardOf, isRefusal, personToken, type Refusal } from "../shared/contract.ts";
+import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS } from "../shared/look.ts";
 import { TOOLS } from "../shared/tools.ts";
 import { type Args, refusal } from "./input.ts";
-import { NO_KEY, bearer, call, input, isAgent, newBoard, runTool, say, shaped, stubOf } from "./service.ts";
+import { NO_KEY, bearer, call, input, isAgent, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
 
 type C = Context<{ Bindings: Env }>;
 
@@ -56,7 +57,7 @@ export const api = new Hono<{ Bindings: Env }>()
     const stub = stubOf(ctxOf(c), at.board);
     const code = at.code.slice(at.board.length + 1);
     if (args.peek) return say(await stub.preview("claim", code));
-    const got = await stub.claim(code, typeof args.name === "string" ? args.name : undefined);
+    const got = await stub.claim(code, typeof args.name === "string" ? args.name : undefined, args.look);
     return say(isRefusal(got) ? got : { id: at.board, secret: got.secret });
   })
   .post("/invite", async (c) => {
@@ -67,7 +68,7 @@ export const api = new Hono<{ Bindings: Env }>()
     const stub = stubOf(ctxOf(c), at.board);
     const code = at.code.slice(at.board.length + 1);
     if (args.peek) return say(await stub.preview("invite", code));
-    const got = await stub.invited(code, typeof args.name === "string" ? args.name : undefined);
+    const got = await stub.invited(code, typeof args.name === "string" ? args.name : undefined, args.look);
     return say(isRefusal(got) ? got : { id: at.board, secret: got.secret });
   })
   .post("/join", async (c) => {
@@ -75,7 +76,7 @@ export const api = new Hono<{ Bindings: Env }>()
     if (isRefusal(args)) return say(args);
     const at = coded(args.code, "-");
     if (!at) return say(refusal("not_allowed", "That code isn't good.", "Ask your person for a new message from Connect an agent on the board."));
-    const got = await stubOf(ctxOf(c), at.board).join(at.code, typeof args.name === "string" ? args.name : undefined, typeof args.host === "string" ? args.host : undefined);
+    const got = await stubOf(ctxOf(c), at.board).join(at.code, typeof args.name === "string" ? args.name : undefined, typeof args.host === "string" ? args.host : undefined, saidApp(c.req.raw, args));
     if (isRefusal(got)) return say(got);
     if ((c.req.header("accept") ?? "").includes("json")) return say({ key: got.key, board: got.board, mcp: `${new URL(c.req.url).origin}/mcp`, next: "Tell your person you're ready. Your first call works once they allow you." });
     return c.text(`${got.key}\n`, 200, { "Cache-Control": "no-store" });
@@ -90,6 +91,7 @@ export const api = new Hono<{ Bindings: Env }>()
     if (c.req.header("upgrade") !== "websocket" || !boardOf(personToken(board, "x"))) return say(NO_KEY);
     return stubOf(ctxOf(c), board).fetch(new Request(c.req.url, { headers: { Upgrade: "websocket" } }));
   })
+  .patch("/me", op("me"))
   .get("/board", op("view"))
   .patch("/board", op("board_edit"))
   .delete("/board", op("board_delete"))
@@ -138,6 +140,15 @@ export function openapi(origin: string) {
     };
   }
   paths["/api/v1/join"] = { post: { operationId: "join", summary: "Trade a join code for a key", description: "The code comes in the message your person pastes you. The key works once they allow you on the board. Answers with the key as plain text, or as JSON when you send Accept: application/json.", security: [], requestBody: { content: { "application/x-www-form-urlencoded": { schema: { type: "object", properties: { code: { type: "string" }, name: { type: "string" }, host: { type: "string" } }, required: ["code"] } } } }, responses: { "200": { description: "Your key" } } } };
+  paths["/api/v1/me"] = {
+    patch: {
+      operationId: "me",
+      summary: "Say what app you are, or pick your face",
+      description: "agent is your app's name, like Claude Code or Codex; a known app's own mark is shown beside your work. look is a face to wear instead.",
+      requestBody: { content: { "application/json": { schema: { type: "object", properties: { agent: { type: "string" }, look: { type: "object", properties: { tint: { type: "string", enum: LOOK_TINTS }, eyes: { type: "string", enum: LOOK_EYES }, mouth: { type: "string", enum: LOOK_MOUTHS } }, required: ["tint", "eyes", "mouth"] } } } } } },
+      responses: { "200": { description: "Done" } }
+    }
+  };
   paths["/api/v1/board"] = { get: { operationId: "board", summary: "The whole board", description: "Everything you can see on the board. Add .md to a board address for the same as Markdown.", responses: { "200": { description: "The board" } } } };
   return {
     openapi: "3.1.0",

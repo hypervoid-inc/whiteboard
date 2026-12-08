@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { KEY_PREFIX, KEY_SHAPE, LIMITS, TINTS, headline, isClosed, personToken, type BoardView, type Decision, type Kind, type ListRow, type MemberRow, type Need, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
+import { appOf, isMark } from "../shared/agents.ts";
+import { LOOK_TINTS, lookFor, randomLook, validLook, type Look } from "../shared/look.ts";
 import { hash, joinCode, memberId, secret, shortId, taskId } from "./ids.ts";
 import { Refused, count, flag, isRecord, oneLine, plain, refusal, refuse, strings, text, type Args } from "./input.ts";
 import { migrate, type MigrationStep } from "./migrate.ts";
@@ -28,13 +30,15 @@ const steps: MigrationStep[] = [
       CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, task TEXT, kind TEXT NOT NULL, to_ TEXT, list TEXT, text TEXT NOT NULL);
       CREATE TABLE seen (member TEXT NOT NULL, task TEXT NOT NULL, post INTEGER NOT NULL, PRIMARY KEY (member, task));
       CREATE TABLE invites (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, role TEXT, lists TEXT, place TEXT, expires_at INTEGER, used_by TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
-    `)
+    `),
+  (sql) => void sql.exec("ALTER TABLE members ADD COLUMN look TEXT; ALTER TABLE members ADD COLUMN client TEXT;"),
+  (sql) => void sql.exec("ALTER TABLE members ADD COLUMN mark TEXT;")
 ];
 
 type Stored = Exclude<State, "blocked">;
 
 type Meta = { board: string; title: string; created_at: number; opened_at: number | null; active_at: number; paused: number; review: number; claim_hash: string | null; task_seq: number };
-type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null };
+type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null; look: string | null; client: string | null; mark: string | null };
 type Member = Omit<MemberDb, "lists"> & { lists: string[] | null };
 type ListDb = { id: string; name: string; tint: Tint; pos: number };
 type TaskDb = { id: string; n: number; title: string; list: string; state: Stored; for_: string | null; holder: string | null; epoch: number; lease_until: number | null; parent: string | null; done_when: string | null; due: string | null; priority: Priority | null; added_by: string; ok_by: string | null; need: "review" | "answer" | null; ask: string | null; asked_by: string | null; asked_at: number | null; result: string | null; checked: string | null; version: number; result_by: string | null; result_at: number | null; why: string | null; approved_by: string | null; approved_version: number | null; approved_at: number | null; note: string | null; created_at: number; updated_at: number; closed_at: number | null };
@@ -65,6 +69,7 @@ const NO_SPARE: Spare = { code: "", codeHash: "", join: "", joinHash: "", key: "
 
 const ROLES: readonly Role[] = ["view", "do", "manage"];
 const atLeast = (role: Role, least: Role) => ROLES.indexOf(role) >= ROLES.indexOf(least);
+const NOBODY: Look = { tint: "stone", eyes: "dot", mouth: "flat" };
 const quote = (title: string) => `"${title.replaceAll('"', "'")}"`;
 const parse = (lists: string | null): string[] | null => (lists ? (JSON.parse(lists) as string[]) : null);
 
@@ -133,7 +138,7 @@ export class Board extends DurableObject<Env> {
     this.#pointers.clear();
   }
 
-  async create(input: { board: string; title: string; by: Kind; name?: string }): Promise<{ secret: string; claim?: string } | Refusal> {
+  async create(input: { board: string; title: string; by: Kind; name?: string; look?: unknown; agent?: unknown }): Promise<{ secret: string; claim?: string } | Refusal> {
     const now = Date.now();
     const own = secret();
     const claim = input.by === "agent" ? secret() : undefined;
@@ -144,7 +149,9 @@ export class Board extends DurableObject<Env> {
       if (this.meta()) refuse("invalid", "That board id is taken.", "Try again.");
       this.exec("INSERT INTO meta (id, board, title, created_at, opened_at, active_at, claim_hash) VALUES (1, ?, ?, ?, ?, ?, ?)", input.board, oneLine(input.title, LIMITS.boardTitle) || "Untitled board", now, input.by === "person" ? now : null, now, claimHash);
       this.exec("INSERT INTO lists (id, name, tint, pos) VALUES (?, 'General', 'sea', 0)", GENERAL);
-      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, place, created_at, seen_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)", memberId(input.by), input.by, plain(input.name, LIMITS.name) || (input.by === "agent" ? "Agent" : "Owner"), input.by === "agent" ? "do" : "manage", tokenHash, input.by === "agent" ? "terminal" : null, now, now);
+      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, place, created_at, seen_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)", memberId(input.by), input.by, plain(input.name, LIMITS.name) || (input.by === "agent" ? (appOf(input.agent)?.name ?? "Agent") : "Owner"), input.by === "agent" ? "do" : "manage", tokenHash, input.by === "agent" ? "terminal" : null, now, now);
+      this.dress(input.look);
+      if (input.by === "agent") this.identify(this.one<{ id: string }>("SELECT id FROM members")!.id, input.agent);
       return { secret: own, ...(claim ? { claim } : {}) };
     });
     if (!("error" in made)) await this.ctx.storage.setAlarm(now + (input.by === "agent" ? LIMITS.unopenedDays : LIMITS.idleDays) * DAY);
@@ -159,7 +166,7 @@ export class Board extends DurableObject<Env> {
     return good ? { title: meta.title } : refusal("not_allowed", "That link was already used, or it ran out.", "Ask whoever sent it for a new one.");
   }
 
-  async claim(code: string, name?: string): Promise<{ secret: string } | Refusal> {
+  async claim(code: string, name?: string, look?: unknown): Promise<{ secret: string } | Refusal> {
     const board = this.meta()?.board;
     if (!board) return refusal("board_gone", "This board was deleted.", "Stop.");
     const own = secret();
@@ -168,13 +175,14 @@ export class Board extends DurableObject<Env> {
       if (this.meta()?.claim_hash !== codeHash) refuse("not_allowed", "That claim link was already used.", "Whoever opened it first owns the board. Ask them to share it with you.");
       const now = Date.now();
       this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, created_at, seen_at) VALUES (?, 'person', ?, 'manage', 'active', ?, ?, ?)", memberId("person"), this.unique(plain(name, LIMITS.name) || "Owner"), tokenHash, now, now);
+      this.dress(look);
       this.exec("UPDATE meta SET claim_hash = NULL, opened_at = ?, active_at = ? WHERE id = 1", now, now);
       this.#changed = true;
       return { secret: own };
     });
   }
 
-  async join(code: string, name?: string, host?: string): Promise<{ key: string; board: string } | Refusal> {
+  async join(code: string, name?: string, host?: string, agent?: unknown): Promise<{ key: string; board: string } | Refusal> {
     const meta = this.meta();
     if (!meta) return refusal("board_gone", "This board was deleted.", "Stop.");
     const key = `${KEY_PREFIX}${meta.board}_${secret()}`;
@@ -192,14 +200,16 @@ export class Board extends DurableObject<Env> {
       if (!invite) refuse("not_allowed", "That code was just used.", "Ask your person for a new message from Connect an agent on the board.");
       this.room("agent");
       const id = memberId("agent");
-      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, host, created_at) VALUES (?, 'agent', ?, 'do', 'pending', ?, ?, ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || "Agent"), keyHash, invite.lists, invite.place ?? "terminal", oneLine(host, 40) || null, now);
+      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, host, created_at) VALUES (?, 'agent', ?, 'do', 'pending', ?, ?, ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || appOf(agent)?.name || "Agent"), keyHash, invite.lists, invite.place ?? "terminal", oneLine(host, 40) || null, now);
       this.exec("UPDATE invites SET used_by = ? WHERE id = ?", id, invite.id);
+      this.dress();
+      this.identify(id, agent);
       this.#changed = true;
       return { key, board: meta.title };
     });
   }
 
-  async invited(code: string, name?: string): Promise<{ secret: string } | Refusal> {
+  async invited(code: string, name?: string, look?: unknown): Promise<{ secret: string } | Refusal> {
     const board = this.meta()?.board;
     if (!board) return refusal("board_gone", "This board was deleted.", "Stop.");
     const own = secret();
@@ -212,6 +222,7 @@ export class Board extends DurableObject<Env> {
       const id = memberId("person");
       this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, created_at, seen_at) VALUES (?, 'person', ?, ?, 'active', ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || "Guest"), invite.role, tokenHash, now, now);
       this.exec("UPDATE invites SET used_by = ? WHERE id = ?", id, invite.id);
+      this.dress(look);
       this.#changed = true;
       return { secret: own };
     });
@@ -332,13 +343,34 @@ export class Board extends DurableObject<Env> {
   }
 
   private who(id: string | null): Who {
-    if (!id) return { id: "", kind: "person", name: "Someone" };
+    if (!id) return { id: "", kind: "person", name: "Someone", look: NOBODY };
     const known = this.#whos.get(id);
     if (known) return known;
-    const row = this.one<{ id: string; kind: Kind; name: string }>("SELECT id, kind, name FROM members WHERE id = ?", id);
-    const who: Who = row ?? { id, kind: "person", name: "Someone" };
+    const row = this.one<{ id: string; kind: Kind; name: string; look: string | null; mark: string | null }>("SELECT id, kind, name, look, mark FROM members WHERE id = ?", id);
+    const who: Who = row ? { id: row.id, kind: row.kind, name: row.name, look: this.lookOf(row), ...(isMark(row.mark) ? { mark: row.mark } : {}) } : { id, kind: "person", name: "Someone", look: NOBODY };
     this.#whos.set(id, who);
     return who;
+  }
+
+  private lookOf(row: { id: string; look: string | null }): Look {
+    return (row.look ? validLook(JSON.parse(row.look)) : null) ?? lookFor(row.id);
+  }
+
+  // WHY: whoever just arrived gets a face, in the tint the board has used least, so the people and agents on one board are easy to tell apart
+  private dress(wanted?: unknown) {
+    for (const row of this.all<{ id: string }>("SELECT id FROM members WHERE look IS NULL AND status != 'removed'")) {
+      const used = this.all<{ look: string }>("SELECT look FROM members WHERE look IS NOT NULL AND status != 'removed'").map((one) => validLook(JSON.parse(one.look))?.tint);
+      const tint = [...LOOK_TINTS].sort((a, b) => used.filter((one) => one === a).length - used.filter((one) => one === b).length)[0]!;
+      this.exec("UPDATE members SET look = ? WHERE id = ?", JSON.stringify(validLook(wanted) ?? randomLook(tint)), row.id);
+    }
+  }
+
+  // WHY: what an agent says it is picks its name on the board and its app's mark, unless a person chose a face for it instead
+  private identify(id: string, said: unknown) {
+    const app = appOf(said);
+    if (!app) return;
+    this.exec("UPDATE members SET client = ?, mark = CASE WHEN mark = 'off' THEN 'off' ELSE ? END WHERE id = ? AND kind = 'agent'", app.name, app.mark ?? null, id);
+    this.#changed = true;
   }
 
   private unique(name: string): string {
@@ -403,12 +435,13 @@ export class Board extends DurableObject<Env> {
     const open = new Map<string, string[]>();
     for (const dep of this.all<{ task: string; on_: string }>("SELECT d.task, d.on_ FROM deps d JOIN tasks t ON t.id = d.on_ WHERE t.state != 'done'")) open.set(dep.task, [...(open.get(dep.task) ?? []), dep.on_]);
     const plans = new Map(this.all<{ parent: string; total: number; done: number }>("SELECT parent, COUNT(*) AS total, SUM(state = 'done') AS done FROM tasks WHERE parent IS NOT NULL GROUP BY parent").map((plan) => [plan.parent, { done: plan.done, total: plan.total }]));
-    return tasks.map((task) => ({ ...this.shape(me, task, [...(open.get(task.id) ?? []), ...(task.parent ? (open.get(task.parent) ?? []) : [])], plans.get(task.id)), ...(task.note ? { note: task.note } : {}) }));
+    const settled = new Set(this.all<TaskDb>("SELECT * FROM tasks WHERE id IN (SELECT DISTINCT parent FROM tasks WHERE parent IS NOT NULL)").filter((plan) => this.okd(plan)).map((plan) => plan.id));
+    return tasks.map((task) => ({ ...this.shape(me, task, [...(open.get(task.id) ?? []), ...(task.parent ? (open.get(task.parent) ?? []) : [])], plans.get(task.id), !task.parent || settled.has(task.parent)), ...(task.note ? { note: task.note } : {}) }));
   }
 
-  private shape(me: Member, task: TaskDb, blockedBy: string[], plan?: { done: number; total: number }): TaskRow {
+  private shape(me: Member, task: TaskDb, blockedBy: string[], plan: { done: number; total: number } | undefined, planOkd: boolean): TaskRow {
     const closed = isClosed(task.state);
-    const waitsOk = !closed && !task.parent && !task.ok_by && this.who(task.added_by).kind === "agent" && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
+    const waitsOk = !closed && planOkd && !task.ok_by && this.who(task.added_by).kind === "agent" && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
     const need: Need | undefined = task.state === "needs-person" ? (task.need ?? "review") : waitsOk ? "ok" : undefined;
     const ask = task.ask ? (JSON.parse(task.ask) as { question: string }) : undefined;
     return {
@@ -445,10 +478,10 @@ export class Board extends DurableObject<Env> {
 
   private member(me: Member, name: string): Who {
     if (name.toLowerCase() === "me") return this.who(me.id);
-    const active = this.all<{ id: string; kind: Kind; name: string }>("SELECT id, kind, name FROM members WHERE status = 'active'");
+    const active = this.all<{ id: string; name: string }>("SELECT id, name FROM members WHERE status = 'active'");
     const found = active.find((row) => row.id === name) ?? active.find((row) => row.name.toLowerCase() === name.toLowerCase());
     if (!found) refuse("invalid", `No one on this board is called ${quote(name)}.`, `Use one of: ${active.map((row) => row.name).join(", ")}.`);
-    return found;
+    return this.who(found.id);
   }
 
   private list(name: string | undefined): ListDb {
@@ -464,11 +497,14 @@ export class Board extends DurableObject<Env> {
       id: row.id,
       kind: row.kind,
       name: row.name,
+      look: this.lookOf(row),
+      ...(isMark(row.mark) ? { mark: row.mark } : {}),
       role: row.role,
       status: row.status === "pending" ? "pending" : "active",
       lists: parse(row.lists),
       ...(row.place ? { where: row.place } : {}),
       ...(row.host ? { host: row.host } : {}),
+      ...(row.client ? { client: row.client } : {}),
       live: live.has(row.id) || (row.kind === "agent" && row.seen_at !== null && now - row.seen_at < LIVE_MS),
       ...(row.seen_at ? { seenAt: row.seen_at } : {}),
       ...(row.status === "pending" ? { askedAt: row.created_at } : {}),
@@ -587,10 +623,17 @@ export class Board extends DurableObject<Env> {
     const open = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE closed_at IS NULL")!.n;
     if (open + 1 + plan.length > LIMITS.openTasks) refuse("full", `This board holds ${LIMITS.openTasks} open tasks and has ${open}.`, "Settle something first.");
     if (this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks")!.n + 1 + plan.length > LIMITS.tasks) refuse("full", `This board holds ${LIMITS.tasks} tasks, counting closed ones.`, "Ask a person to remove old ones.");
-    const list = this.list(text(args, "list", LIMITS.listName));
+    const under = typeof args.step_of === "string" && args.step_of ? this.task(me, args.step_of) : null;
+    if (under) {
+      if (plan.length) refuse("invalid", "A step can't carry a plan of its own.", "Send step_of or plan, not both.");
+      if (under.parent) refuse("invalid", "That task is already a step, and steps don't have steps.", `Add it to the plan instead: step_of ${under.parent}.`);
+      if (isClosed(under.state)) refuse("not_allowed", `That task is ${under.state}.`, "A person can reopen it first.");
+      if (!this.kids(under.id) && under.state !== "open") refuse("not_allowed", "Someone holds that task, so it can't be split into steps now.", "Post in it, or add a task of its own.");
+    }
+    const list = under ? this.list(under.list) : this.list(text(args, "list", LIMITS.listName));
     if (me.kind === "agent" && me.lists && !me.lists.includes(list.id)) refuse("not_allowed", `You don't work on ${list.name}.`, `Add it to one of your lists: ${me.lists.map((id) => this.list(id).name).join(", ")}.`);
     const blockedBy = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
-    const id = this.insert(me, args, list.id, null);
+    const id = this.insert(me, args, list.id, under?.id ?? null);
     for (const on of blockedBy) this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", id, on);
     const first = text(args, "text", LIMITS.post);
     if (first) this.line(id, first, me.id, "post");
@@ -608,6 +651,7 @@ export class Board extends DurableObject<Env> {
       }
     }
     if (ref) this.exec("INSERT INTO refs (member, ref, task) VALUES (?, ?, ?)", me.id, ref, id);
+    this.parent(under?.id ?? null);
     for (const one of [id, ...kids]) this.ready(this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", one)!);
     const task = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
     const waits = me.kind === "agent" && !this.okd(task) && (plan.length > 0 || task.for_ !== me.id);
@@ -948,6 +992,7 @@ export class Board extends DurableObject<Env> {
     }
     const id = memberId("agent");
     this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at) VALUES (?, 'agent', ?, 'do', 'active', ?, ?, 'chat', ?)", id, this.unique(plain(args.name, LIMITS.name) || "Agent"), spare.keyHash, lists, now);
+    this.dress();
     this.#changed = true;
     return { key: spare.key, id };
   }
@@ -977,6 +1022,9 @@ export class Board extends DurableObject<Env> {
       if (name.toLowerCase() !== member.name.toLowerCase()) this.exec("UPDATE members SET name = ? WHERE id = ?", this.unique(name), member.id);
       else this.exec("UPDATE members SET name = ? WHERE id = ?", name, member.id);
     }
+    const look = validLook(args.look);
+    if (look) this.exec("UPDATE members SET look = ? WHERE id = ?", JSON.stringify(look), member.id);
+    if (member.kind === "agent" && (args.mark === "off" || args.mark === "auto")) this.exec("UPDATE members SET mark = ? WHERE id = ?", args.mark === "off" ? "off" : (appOf(member.client)?.mark ?? null), member.id);
     if ("lists" in args && member.kind === "agent" && me.role === "manage") this.exec("UPDATE members SET lists = ? WHERE id = ?", this.scope(args), member.id);
     if ((args.role === "manage" || args.role === "do" || args.role === "view") && member.kind === "person" && me.role === "manage" && member.id !== me.id) {
       this.exec("UPDATE members SET role = ? WHERE id = ?", args.role, member.id);
@@ -1010,6 +1058,24 @@ export class Board extends DurableObject<Env> {
 
   boardDelete() {
     this.#erase = true;
+    return { ok: true };
+  }
+
+  // WHY: the board shows what an agent runs in, so two agents both called Agent can be told apart before anyone renames them
+  hello(me: Member, args: Args) {
+    const app = appOf(args.client);
+    if (me.kind !== "agent" || !app || app.name === me.client) return { ok: true };
+    this.identify(me.id, args.client);
+    if (/^Agent( \d+)?$/.test(me.name)) this.exec("UPDATE members SET name = ? WHERE id = ?", this.unique(app.name), me.id);
+    return { ok: true };
+  }
+
+  // WHY: an agent may say what app it is and pick its own face; its name stays what it joined with, so it can't take someone else's
+  me(me: Member, args: Args) {
+    if ("agent" in args) this.identify(me.id, args.agent);
+    const look = validLook(args.look);
+    if (look) this.exec("UPDATE members SET look = ? WHERE id = ?", JSON.stringify(look), me.id);
+    this.#changed = true;
     return { ok: true };
   }
 
@@ -1055,6 +1121,8 @@ const OPS: Record<string, Op> = {
   read: { run: (board, me, args) => board.read(me, args) },
   since: { run: (board, me, args) => board.since(me, args) },
   ticket: { run: (board, me) => board.ticket(me) },
+  hello: { run: (board, me, args) => board.hello(me, args) },
+  me: { write: true, run: (board, me, args) => board.me(me, args) },
   take: { write: true, starts: true, role: "do", run: (board, me, args) => board.take(me, args) },
   add: { write: true, starts: true, grows: true, role: "do", run: (board, me, args) => board.add(me, args) },
   reply: { write: true, grows: true, role: "do", run: (board, me, args) => board.reply(me, args) },

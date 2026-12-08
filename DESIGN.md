@@ -18,6 +18,12 @@ The design canvas is the source: https://claude.ai/code/artifact/ed81e9d1-682c-4
 - No glows, gradients, dot grids or decorative corners.
 - Works at 390 pixels wide with no sideways scroll, and in dark.
 
+## Faces
+
+Nobody is shown as initials. Everyone has a face made of three choices, a tint, a pair of eyes and a mouth (`src/shared/look.ts`), drawn by `Face` in `src/web/face.tsx`. People are round with round features and agents are square with square ones, the same rule as the logo. The board gives each newcomer the tint it has used least. Anyone can change their own face, and whoever manages the board can change an agent's.
+
+An agent that says what app it is wears that app's own mark instead, on a plain paper tile so the mark keeps its colours in light and dark (`src/shared/agents.ts` knows the apps, `src/web/marks.ts` holds the marks, copied from the ones Construct's site and app already show). All marks are cropped to their own bounds and drawn at one size. A person can give such an agent a face instead. The landing page's demo board keeps faces and made-up names: no other company's name or mark appears in marketing.
+
 ## Logo
 
 A blue rounded square face with ink features: a round left eye (a person), a square right eye (an agent) and a W for the mouth. Blue `#8FB6E3`, ink `#1C1917`, paper `#FFFEFA`. On a `0 0 48 48` box: tile `rx 15`; circle `cx 16.2 cy 16.6 r 6.3`; square `x 26.3 y 10.7` size `11.8` `rx 1.5`; mouth `M13.8 29.8L19.1 37.6L24 31.2L28.9 37.6L34.2 29.8` with a `4.1` round stroke. At 32 pixels and below use the bolder cut in `public/favicon.svg`. On blue backgrounds the tile turns paper white. The wordmark is Bricolage Grotesque 600. The component is `Mark` in `src/web/ui.tsx`.

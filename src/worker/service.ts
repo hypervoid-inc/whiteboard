@@ -1,4 +1,5 @@
 import { KEY_PREFIX, KEY_SHAPE, LIMITS, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { appOfUserAgent } from "../shared/agents.ts";
 import { agentBoard, agentFind, agentRead } from "./agent-view.ts";
 import { boardId } from "./ids.ts";
 import { count, isRecord, oneLine, refusal, type Args } from "./input.ts";
@@ -86,6 +87,9 @@ export async function input(request: Request): Promise<Args | Refusal> {
   return out;
 }
 
+// WHY: what the agent says it is comes first; failing that, a User-Agent that names a known app
+export const saidApp = (request: Request, args: Args): unknown => args.agent ?? args.harness ?? args.client ?? args.app ?? appOfUserAgent(request.headers.get("user-agent"))?.name;
+
 export async function newBoard(request: Request, ctx: ExecutionContext, args: Args, person: boolean): Promise<unknown> {
   const origin = new URL(request.url).origin;
   if (revokeElsewhere(ctx, args, null)) return refusal("invalid", "That contains a key, so no board was made and the key no longer works.", "Never put a key in a title or a name.");
@@ -94,7 +98,7 @@ export async function newBoard(request: Request, ctx: ExecutionContext, args: Ar
   if (!room.ok) return refusal("too_many", `${LIMITS.boardsPerHour} new boards an hour is the most from one network.`, "Wait the seconds in retry_after, or use a board you already have.", room.retry);
   for (let tries = 0; tries < 3; tries++) {
     const id = boardId();
-    const made = await stubOf(ctx, id).create({ board: id, title: oneLine(args.title, LIMITS.boardTitle), by: person ? "person" : "agent", ...(typeof args.name === "string" ? { name: args.name } : {}) });
+    const made = await stubOf(ctx, id).create({ board: id, title: oneLine(args.title, LIMITS.boardTitle), by: person ? "person" : "agent", ...(typeof args.name === "string" ? { name: args.name } : {}), look: args.look, agent: saidApp(request, args) });
     if (isRefusal(made)) continue;
     if (person) return { id, secret: made.secret };
     return {

@@ -1,8 +1,9 @@
 import { LIMITS, boardOf, isRefusal } from "../shared/contract.ts";
 import { GUIDE_VERSION } from "../shared/contract.ts";
 import { FIRST_TOOL, TOOLS } from "../shared/tools.ts";
+import { appOf, appOfUserAgent } from "../shared/agents.ts";
 import { isRecord } from "./input.ts";
-import { bearer, runTool } from "./service.ts";
+import { bearer, call, runTool } from "./service.ts";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const SERVER = { name: "whiteboard", title: "Whiteboard", version: "1.0.0" };
@@ -52,6 +53,9 @@ export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: str
 
   if (message.method === "initialize") {
     const asked = typeof params.protocolVersion === "string" && VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS[0];
+    const info = isRecord(params.clientInfo) ? params.clientInfo : {};
+    const client = appOf(info.name) ?? appOf(info.title) ?? appOfUserAgent(request.headers.get("user-agent"));
+    if (token && client) ctx.waitUntil(call(ctx, token, "hello", { client: client.name }));
     return rpc(id, { result: { protocolVersion: asked, capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } }, serverInfo: SERVER, instructions: instructions(origin, Boolean(token)) } });
   }
   if (message.method === "ping") return rpc(id, { result: {} });

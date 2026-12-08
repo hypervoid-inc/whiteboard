@@ -1,3 +1,6 @@
+import type { MarkId } from "./agents.ts";
+import type { Look } from "./look.ts";
+
 export const LIMITS = {
   title: 80,
   boardTitle: 60,
@@ -72,6 +75,8 @@ export interface Who {
   id: string;
   kind: Kind;
   name: string;
+  look: Look;
+  mark?: MarkId;
 }
 
 export interface MemberRow extends Who {
@@ -80,6 +85,7 @@ export interface MemberRow extends Who {
   lists: string[] | null;
   where?: Where;
   host?: string;
+  client?: string;
   live: boolean;
   seenAt?: number;
   askedAt?: number;

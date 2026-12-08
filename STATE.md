@@ -19,6 +19,9 @@ The free, no-login task board for people and their agents, at whiteboard.constru
 - HTTP API, MCP server, waits, Markdown views, `/skill.md`, `/llms.txt`, `/openapi.json`
 - Web app: landing, board (list, columns, task), first run, connect, share, claim and invite pages, agent guide
 - Checked in a real browser at desktop, phone and dark, with two agents working a board over HTTP
+- Faces instead of initials for everyone, and an app's own mark for an agent that says what it is (by its word at joining, its MCP client name or its User-Agent)
+- In the app: mentions with @, steps added to a task, tasks that start after others, earlier closed tasks, roles and lists per member, a share card and install icons
+- One outside design review of forty screenshots, with its twenty findings fixed
 - One independent security review, with its twelve findings fixed and tested (a sent link can't replace the one a device holds, invites always run out and die with their maker, pausing lets agents land what they hold, approvals name the version seen, sockets open with one-time tickets, unknown board ids store nothing)
 
 ## Not built
@@ -26,7 +29,8 @@ The free, no-login task board for people and their agents, at whiteboard.constru
 - Sign in ("Keep your boards in one place" in the canvas). The members table has room for an account id.
 - Files on tasks, webhooks, and the Vercel Board CLI adapter. The guide and landing page no longer mention them.
 - A human check on making a board from the browser. Today the browser path is told apart from an agent's by a header, which a badly behaved agent could send.
-- A way to see or list one board's old closed tasks in the app beyond today's. Agents can find them; people can't yet.
+- Pictures an agent uploads for itself. An agent picks from known apps' marks or a face; any image from anywhere would let a stranger put a tracker or worse on someone's board.
+- Marks for apps Construct's own site doesn't already show (Windsurf, Goose and others get a face).
 - Where `wb_feedback` goes: it is a structured log line (`event: feedback`) in Workers Logs, nothing more.
 - Notice before an idle board is deleted. There is no way to reach a person without an account, so any visit or call resets the 90 days instead.
 - Never deployed. `pnpm run deploy` would put it on whiteboard.construct.computer; staging is `pnpm exec cf deploy --mode staging`.

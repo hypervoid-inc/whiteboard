@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { appOf } from "../shared/agents.ts";
 import { LIMITS, type BoardView, type MemberRow, type Role, type Where } from "../shared/contract.ts";
 import { joinMessage } from "../shared/guide.ts";
-import { Face, Icon, Menu, Segmented, Sheet, SheetHead, useCopied } from "./ui.tsx";
+import { Face, Icon, LookPicker, Menu, Popover, Segmented, Sheet, SheetHead, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
 import { listName, memberLine, slug, when } from "./words.ts";
 
@@ -13,50 +14,37 @@ export function Joins({ view, act }: { view: BoardView; act: Act }) {
   return (
     <>
       {pending.map((member) => (
-        <div className="w-task" key={member.id} style={{ padding: "12px 16px", background: "var(--warn-soft)" }}>
-          <span className="w-ring is-need" role="img" aria-label="Needs you" />
+        <div className="w-task w-join" key={member.id}>
+          <Face who={member} tip={false} />
           <div className="w-t is-wrap">
-            <strong>{PLACE[member.where ?? "terminal"]} wants to join</strong>
+            <strong>{member.client ? `${member.client} wants to join` : `${PLACE[member.where ?? "terminal"]} wants to join`}</strong>
             <span>
-              {member.name === "Agent" ? "Asked" : `Calls itself ${member.name}. Asked`}
+              {member.name === "Agent" || member.name === member.client ? "Asked" : `Calls itself ${member.name}. Asked`}
               {member.askedAt ? ` at ${when(member.askedAt)}` : ""}
               {member.host ? ` from ${member.host}` : ""}. It will work on {member.lists ? member.lists.map((id) => listName(view, id)).join(", ") : "all lists"}
             </span>
           </div>
-          <button type="button" className="small" onClick={() => void act("POST", `/joins/${member.id}`, { allow: false })}>
-            Refuse
-          </button>
-          <button type="button" className="small primary" onClick={() => void act("POST", `/joins/${member.id}`, { allow: true })}>
-            Allow
-          </button>
+          <span className="w-pair">
+            <button type="button" className="small" onClick={() => void act("POST", `/joins/${member.id}`, { allow: false })}>
+              Refuse
+            </button>
+            <button type="button" className="small primary" onClick={() => void act("POST", `/joins/${member.id}`, { allow: true })}>
+              Allow
+            </button>
+          </span>
         </div>
       ))}
     </>
   );
 }
 
-function ListsMenu({ view, lists, onChange, short = false }: { view: BoardView; lists: string[] | null; onChange: (lists: string[] | null) => void; short?: boolean }) {
-  if (view.lists.length < 2) return null;
-  const label = short ? "Lists" : !lists ? "Works on all lists" : lists.length ? `Works on ${lists.map((id) => listName(view, id)).join(", ")}` : "Works on no list";
+const listItems = (view: BoardView, lists: string[] | null, onChange: (lists: string[] | null) => void): (MenuItem | "line")[] => {
   const toggle = (id: string) => {
     const next = lists?.includes(id) ? lists.filter((one) => one !== id) : [...(lists ?? []), id];
     onChange(next.length && next.length < view.lists.length ? next : null);
   };
-  return (
-    <Menu
-      label="Lists this agent works on"
-      className={short ? "small ghost" : "w-tag"}
-      align="right"
-      items={[{ label: "All lists", on: !lists, run: () => onChange(null) }, "line", ...view.lists.map((list) => ({ label: list.name, on: Boolean(lists?.includes(list.id)), run: () => toggle(list.id) }))]}
-      button={
-        <>
-          {label}
-          <Icon name="down" size={16} />
-        </>
-      }
-    />
-  );
-}
+  return [{ label: "All lists", on: !lists, keep: true, run: () => onChange(null) }, "line", ...view.lists.map((list) => ({ label: list.name, on: Boolean(lists?.includes(list.id)), keep: true, run: () => toggle(list.id) }))];
+};
 
 export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; act: Act; onClose: () => void; guide: () => void }) {
   const [where, setWhere] = useState<"terminal" | "chat">("terminal");
@@ -78,6 +66,7 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
   }, [where, scope, act]);
 
   const message = code ? joinMessage(location.origin, view.title, code, slug(view.title)) : "";
+  const works = !lists ? "Works on all lists" : `Works on ${lists.map((id) => listName(view, id)).join(", ")}`;
 
   return (
     <Sheet label="Connect an agent" onClose={onClose}>
@@ -85,7 +74,20 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
         <Segmented label="Where your agent runs" name="where" value={where} options={[["terminal", "In a terminal"], ["chat", "In Claude or ChatGPT"]]} onChange={setWhere} />
         <span className="w-grow" />
-        <ListsMenu view={view} lists={lists} onChange={setLists} />
+        {view.lists.length > 1 && !address && (
+          <Menu
+            label="Lists this agent works on"
+            className="w-tag"
+            align="right"
+            items={listItems(view, lists, setLists)}
+            button={
+              <>
+                {works}
+                <Icon name="down" size={16} />
+              </>
+            }
+          />
+        )}
       </div>
 
       {where === "terminal" ? (
@@ -96,13 +98,25 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
               {copied ? "Copied" : "Copy"}
             </button>
           </header>
-          <pre className="is-prose">{code ? message : "Making a code…"}</pre>
+          <pre className="is-prose">
+            {code
+              ? message.split("\n").map((line, index) =>
+                  line.startsWith("(umask") ? (
+                    <code className="w-cmd" key={index}>
+                      {line}
+                    </code>
+                  ) : (
+                    `${line}\n`
+                  )
+                )
+              : "Making a code…"}
+          </pre>
         </div>
       ) : address ? (
         <>
           <div className="w-code is-sunk">
             <header>
-              <span>Add this as a connector or MCP server address, with no sign-in</span>
+              <span>Add this as a connector address, with no sign-in</span>
               <button type="button" className="small" onClick={() => copy(address)}>
                 {copied ? "Copied" : "Copy"}
               </button>
@@ -121,7 +135,7 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
         >
           <p className="w-dim">Chat apps take a connector address and nothing else, so the address carries the key. You're adding the agent yourself, so it's allowed straight away.</p>
           <label className="w-field">
-            <input className="w-bare" value={name} maxLength={LIMITS.name} placeholder="What to call it, like Reviewer" aria-label="Agent name" onChange={(event) => setName(event.target.value)} />
+            <input className="w-bare" value={name} maxLength={LIMITS.name} placeholder="What to call it, like Reviewer" aria-label="Agent name" autoFocus onChange={(event) => setName(event.target.value)} />
             <button type="submit" className="small primary">
               Make an address
             </button>
@@ -132,9 +146,8 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
       <Joins view={view} act={act} />
 
       <a
-        className="w-row"
+        className="w-row is-link"
         href="/agents"
-        style={{ padding: "16px 0 0", borderTop: "1px solid var(--line)" }}
         onClick={(event) => {
           event.preventDefault();
           guide();
@@ -153,19 +166,43 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
 }
 
 const ROLE: Record<Role, string> = { manage: "Can manage", do: "Can do tasks", view: "Can view" };
+const ROLES: Role[] = ["manage", "do", "view"];
 const LASTS: [number, string][] = [
   [1, "Link lasts 1 day"],
   [7, "Link lasts 7 days"],
   [30, "Link lasts 30 days"]
 ];
 
-function Member({ member, view, act }: { member: MemberRow; view: BoardView; act: Act }) {
+function Member({ member, view, act, ask }: { member: MemberRow; view: BoardView; act: Act; ask: (asking: Asking) => void }) {
   const [naming, setNaming] = useState(false);
   const manage = view.me.role === "manage";
   const mine = Boolean(member.you) || manage;
+  const path = `/members/${member.id}`;
+  const known = member.kind === "agent" ? appOf(member.client)?.mark : undefined;
+  const items: (MenuItem | "line")[] = [
+    { label: "Rename", run: () => setNaming(true) },
+    ...(manage && member.kind === "person" && !member.you ? (["line", ...ROLES.map((role) => ({ label: ROLE[role], on: member.role === role, run: () => void act("PATCH", path, { role }) }))] as (MenuItem | "line")[]) : []),
+    ...(manage && member.kind === "agent" && view.lists.length > 1 ? (["line", ...listItems(view, member.lists, (lists) => void act("PATCH", path, { lists: lists ?? [] }))] as (MenuItem | "line")[]) : []),
+    ...(manage && !member.you
+      ? ([
+          "line",
+          {
+            label: "Remove",
+            danger: true,
+            run: () => ask({ title: `Remove ${member.name}?`, text: member.kind === "agent" ? "Its key stops working at once, and what it holds goes back to Up next." : "Their link stops working at once, and so do links they made that nobody has used.", yes: "Remove", run: () => void act("DELETE", path) })
+          }
+        ] as (MenuItem | "line")[])
+      : [])
+  ];
   return (
     <div className="w-row">
-      <Face who={member} size="lg" live={member.kind === "agent" && member.live} />
+      {mine ? (
+        <Popover label={`Change ${member.you ? "your" : `${member.name}'s`} face`} className="w-face-button" tip="Change face" button={<Face who={member} size="lg" live={member.kind === "agent" && member.live} tip={false} />}>
+          {() => <LookPicker look={member.look} kind={member.kind} onChange={(look) => void act("PATCH", path, { look })} {...(known ? { logo: { mark: known, name: member.client ?? "its app", on: Boolean(member.mark), set: (on: boolean) => void act("PATCH", path, { mark: on ? "auto" : "off" }) } } : {})} />}
+        </Popover>
+      ) : (
+        <Face who={member} size="lg" live={member.kind === "agent" && member.live} tip={false} />
+      )}
       <span className="w-t">
         {naming ? (
           <input
@@ -174,33 +211,25 @@ function Member({ member, view, act }: { member: MemberRow; view: BoardView; act
             maxLength={LIMITS.name}
             aria-label="Name"
             autoFocus
+            onFocus={(event) => event.currentTarget.select()}
             onKeyDown={(event) => (event.key === "Enter" ? event.currentTarget.blur() : event.key === "Escape" ? setNaming(false) : undefined)}
             onBlur={(event) => {
               const name = event.target.value.trim();
               setNaming(false);
-              if (name && name !== member.name) void act("PATCH", `/members/${member.id}`, { name });
+              if (name && name !== member.name) void act("PATCH", path, { name });
             }}
           />
-        ) : mine ? (
-          <button type="button" className="w-edit" title="Rename" onClick={() => setNaming(true)}>
-            <strong>{member.name}</strong>
-          </button>
         ) : (
           <strong>{member.name}</strong>
         )}
         <span>{memberLine(member, view)}</span>
       </span>
-      {manage && member.kind === "agent" && <ListsMenu view={view} lists={member.lists} onChange={(lists) => void act("PATCH", `/members/${member.id}`, { lists: lists ?? [] })} short />}
-      {manage && !member.you && (
-        <button type="button" className="small ghost" onClick={() => confirm(`Remove ${member.name}? ${member.kind === "agent" ? "Its key stops working and what it holds goes back to Up next." : "Their link stops working."}`) && void act("DELETE", `/members/${member.id}`)}>
-          Remove
-        </button>
-      )}
+      {mine && !naming && <Menu label={`More for ${member.name}`} className="icon ghost" align="right" items={items} button={<Icon name="dots" />} />}
     </div>
   );
 }
 
-export function ShareSheet({ view, act, onClose, connect }: { view: BoardView; act: Act; onClose: () => void; connect: () => void }) {
+export function ShareSheet({ view, act, ask, onClose, connect }: { view: BoardView; act: Act; ask: (asking: Asking) => void; onClose: () => void; connect: () => void }) {
   const [role, setRole] = useState<Role>("do");
   const [days, setDays] = useState(7);
   const [copied, copy] = useCopied();
@@ -213,11 +242,11 @@ export function ShareSheet({ view, act, onClose, connect }: { view: BoardView; a
 
       {manage && (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <div className="w-invite">
             <Menu
               label="What the link lets someone do"
               className="w-tag is-big"
-              items={(["manage", "do", "view"] as Role[]).map((one) => ({ label: ROLE[one], on: role === one, run: () => setRole(one) }))}
+              items={ROLES.map((one) => ({ label: ROLE[one], on: role === one, run: () => setRole(one) }))}
               button={
                 <>
                   {ROLE[role]}
@@ -237,7 +266,7 @@ export function ShareSheet({ view, act, onClose, connect }: { view: BoardView; a
               }
             />
             <span className="w-grow" />
-            <button type="button" className="primary" onClick={() => void act<{ code: string }>("POST", "/invites", { role, days }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`))}>
+            <button type="button" className={view.members.some((member) => member.status === "pending") ? "w-copy" : "primary w-copy"} onClick={() => void act<{ code: string }>("POST", "/invites", { role, days }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`))}>
               {copied ? "Copied" : "Copy a new link"}
             </button>
           </div>
@@ -256,20 +285,22 @@ export function ShareSheet({ view, act, onClose, connect }: { view: BoardView; a
         </div>
       )}
 
-      <div>
+      <div className="w-people">
         <h3 className="w-group" style={{ padding: "0 0 4px" }}>
           <b>On this board</b>
           {active.length}
         </h3>
-        {active.map((member) => (
-          <Member key={member.id} member={member} view={view} act={act} />
-        ))}
+        <div>
+          {active.map((member) => (
+            <Member key={member.id} member={member} view={view} act={act} ask={ask} />
+          ))}
+        </div>
       </div>
 
       <Joins view={view} act={act} />
 
       {view.me.role !== "view" && (
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 24, borderTop: "1px solid var(--line)" }}>
+        <div className="w-sheet-foot">
           <button type="button" onClick={connect}>
             Connect an agent
           </button>

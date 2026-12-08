@@ -73,6 +73,32 @@ describe("over HTTP", () => {
   });
 });
 
+describe("who an agent says it is", () => {
+  it("shows the app an agent names when it joins, and ignores a placeholder left unfilled", async () => {
+    const { person } = await agentBoard();
+    const join = async (agent: string) => {
+      const { body } = await http("/api/v1/agents", { token: person, json: { where: "terminal" } });
+      await http("/api/v1/join", { form: { code: body.code, agent } });
+    };
+    await join("Claude Code");
+    await join("<your app's name>");
+    const board = await http("/api/v1/board", { token: person });
+    const pending = board.body.members.filter((member: Said) => member.status === "pending");
+    expect(pending.map((member: Said) => [member.name, member.client, member.mark])).toEqual([
+      ["Claude Code", "Claude Code", "claude"],
+      ["Agent", undefined, undefined]
+    ]);
+  });
+
+  it("learns the app from an MCP client's own introduction", async () => {
+    const { key, person } = await agentBoard();
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "codex-mcp-client", version: "0.44.0" } }, key);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const board = await http("/api/v1/board", { token: person });
+    expect(board.body.members.find((member: Said) => member.kind === "agent")).toMatchObject({ client: "Codex", mark: "codex", name: "Builder" });
+  });
+});
+
 describe("over MCP", () => {
   it("offers one tool without a key and all ten with one", async () => {
     const { key } = await agentBoard();

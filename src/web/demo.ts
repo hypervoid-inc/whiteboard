@@ -1,18 +1,21 @@
 import type { BoardView, MemberRow, TaskDetail, TaskRow, Who } from "../shared/contract.ts";
+import type { Look } from "../shared/look.ts";
 
 const at = (hour: number, minute: number) => new Date(2026, 11, 8, hour, minute).getTime();
-const person = (id: string, name: string, extra: Partial<MemberRow> = {}): MemberRow => ({ id, kind: "person", name, role: "do", status: "active", lists: null, live: true, ...extra });
-const agent = (id: string, name: string, lists: string[], extra: Partial<MemberRow> = {}): MemberRow => ({ id, kind: "agent", name, role: "do", status: "active", lists, where: "terminal", live: true, ...extra });
+const person = (id: string, name: string, look: Look, extra: Partial<MemberRow> = {}): MemberRow => ({ id, kind: "person", name, look, role: "do", status: "active", lists: null, live: true, ...extra });
+const agent = (id: string, name: string, look: Look, lists: string[], extra: Partial<MemberRow> = {}): MemberRow => ({ id, kind: "agent", name, look, role: "do", status: "active", lists, where: "terminal", live: true, ...extra });
 
-const ines = person("p_ines", "Ines Okafor", { role: "manage", you: true });
-const kofi = person("p_kofi", "Kofi Brandt");
-const builder = agent("a_builder", "Builder", ["site", "billing"]);
-const reviewer = agent("a_reviewer", "Reviewer", ["copy"], { where: "chat" });
-const scout = agent("a_scout", "Scout", ["billing"], { where: "server", live: false, seenAt: at(13, 52) });
-const who = (member: MemberRow): Who => ({ id: member.id, kind: member.kind, name: member.name });
+const ines = person("p_ines", "Ines Okafor", { tint: "blue", eyes: "dot", mouth: "smile" }, { role: "manage", you: true });
+const kofi = person("p_kofi", "Kofi Brandt", { tint: "lemon", eyes: "smile", mouth: "grin" });
+const builder = agent("a_builder", "Builder", { tint: "mint", eyes: "tall", mouth: "w" }, ["site", "billing"]);
+const reviewer = agent("a_reviewer", "Reviewer", { tint: "peach", eyes: "dot", mouth: "flat" }, ["copy"], { where: "chat" });
+const scout = agent("a_scout", "Scout", { tint: "rose", eyes: "wide", mouth: "smile" }, ["billing"], { where: "server", live: false, seenAt: at(13, 52) });
+const who = (member: MemberRow): Who => ({ id: member.id, kind: member.kind, name: member.name, look: member.look });
 
 let n = 0;
 const task = (id: string, title: string, list: string, extra: Partial<TaskRow>): TaskRow => ({ id, n: ++n, title, list, state: "open", addedBy: who(ines), blockedBy: [], updatedAt: at(13, 0), ...extra });
+
+const steps: TaskRow[] = Array.from({ length: 9 }, (_, index) => task(`tsk_step${index}`, `Step ${index + 1}`, "site", { parent: "tsk_plan1", state: index < 4 ? "done" : index < 7 ? "working" : "open", ...(index === 4 ? { holder: who(builder) } : index === 5 ? { holder: who(ines) } : {}) }));
 
 const tasks: TaskRow[] = [
   task("tsk_2c9d1", "Approve the new pricing copy", "copy", { state: "needs-person", need: "review", holder: who(reviewer), result: "Reviewer checked all three plans against the billing sheet", version: 2, due: "2026-12-11", priority: "high" }),
@@ -20,7 +23,7 @@ const tasks: TaskRow[] = [
   task("tsk_4h2m9", "Build the pricing table", "site", { state: "working", holder: who(builder), note: "3 of 4 checks pass", priority: "high" }),
   task("tsk_6m3q8", "Write the plan comparison for docs", "copy", { state: "working", holder: who(kofi), due: "2026-12-14" }),
   task("tsk_plan1", "Launch checklist", "site", { state: "working", plan: { done: 4, total: 9 } }),
-  ...Array.from({ length: 9 }, (_, index) => task(`tsk_step${index}`, `Step ${index + 1}`, "site", { parent: "tsk_plan1", state: index < 4 ? "done" : index < 6 ? "working" : index === 6 ? "needs-person" : "open", ...(index === 4 ? { holder: who(builder) } : index === 5 ? { holder: who(ines) } : {}) })).map((step) => (step.state === "needs-person" ? { ...step, parent: "tsk_plan1", need: undefined, state: "working" as const } : step)),
+  ...steps,
   task("tsk_8f3k2", "Write the FAQ section", "copy", {}),
   task("tsk_7k1p3", "Set up redirects from /plans", "site", { state: "blocked", blockedBy: ["tsk_4h2m9"], for: who(builder) }),
   task("tsk_9d2c7", "Check invoices show the new plan names", "billing", { addedBy: who(scout), okBy: who(ines) }),
