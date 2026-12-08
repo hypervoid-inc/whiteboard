@@ -1,4 +1,4 @@
-import { GUIDE_VERSION, isClosed, type BoardView, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
+import { GUIDE_VERSION, PEOPLE, isClosed, type BoardView, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
 import { NOTE } from "./agent-view.ts";
 
 const by = (who: Who | undefined) => (who ? `${who.name}, ${who.kind === "agent" ? "an agent" : "a person"}` : "someone");
@@ -13,7 +13,8 @@ function row(task: TaskRow, lists: Record<string, string>): string[] {
   if (task.state === "blocked") facts.push(`Starts after ${task.blockedBy.join(", ")}`);
   if (task.need === "review") facts.push("Waits for a person's review");
   if (task.need === "answer") facts.push(`Waits for a person's answer${task.question ? `: ${quote(task.question)}` : ""}`);
-  if (task.for) facts.push(`For ${task.for.name}`);
+  if (task.for) facts.push(task.for.id === PEOPLE ? `For your person, ${task.for.name}` : `For ${task.for.name}`);
+  if (task.epoch !== undefined) facts.push(`Your lease is ${task.epoch}`);
   if (task.plan) facts.push(`Plan, ${task.plan.done} of ${task.plan.total} done`);
   if (task.due) facts.push(`Due ${task.due}`);
   if (task.priority) facts.push(`Priority ${task.priority}`);
@@ -63,7 +64,7 @@ export function taskMarkdown(detail: TaskDetail & { lists: Record<string, string
   if (detail.result) out.push(`## Result, version ${detail.result.version}`, detail.result.text, ...(detail.result.checked ? ["", `Checked: ${detail.result.checked}`] : []), "");
   if (detail.approval) out.push(`Approved by ${by(detail.approval.by)}, version ${detail.approval.version}, ${stamp(detail.approval.at)}`, "");
   out.push("## Thread");
-  for (const post of detail.posts) out.push(`${post.id}  ${post.by ? by(post.by) : "Whiteboard"}, ${stamp(post.at)}`, ...post.text.split("\n").map((line) => `  ${line}`));
-  out.push("", `Read newer posts with wb_task_read { "id": "${task.id}", "since": "${detail.cursor}" }`, "");
+  for (const post of detail.posts) out.push(`${post.id}  ${post.by ? by(post.by) : "Whiteboard"}, ${stamp(post.at)}`, ...(post.text ? post.text.split("\n").map((line) => `  ${line}`) : []), ...(post.files ?? []).map((file) => `  File ${file.id}: ${file.name}, ${file.size} bytes. Read it with wb_task_read { "id": "${task.id}", "file": "${file.id}" }`));
+  out.push("", `Read newer posts with wb_task_read { "id": "${task.id}", "posts_since": "${detail.cursor}" }`, "");
   return out.join("\n");
 }

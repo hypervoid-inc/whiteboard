@@ -3,7 +3,7 @@ import { boardOf, isRefusal, personToken, type Refusal } from "../shared/contrac
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS } from "../shared/look.ts";
 import { TOOLS } from "../shared/tools.ts";
 import { type Args, refusal } from "./input.ts";
-import { NO_KEY, bearer, call, input, isAgent, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
+import { NO_KEY, bearer, call, fileResponse, input, isAgent, isStoredFile, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
 
 type C = Context<{ Bindings: Env }>;
 
@@ -99,6 +99,12 @@ export const api = new Hono<{ Bindings: Env }>()
   .post("/tasks", tool("wb_task_add"))
   .post("/tasks/take", tool("wb_task_take"))
   .get("/tasks/:id", tool("wb_task_read", id))
+  .get("/tasks/:id/files/:file", async (c) => {
+    const token = bearer(c.req.raw);
+    if (!token) return say(NO_KEY);
+    const got = await call(ctxOf(c), token, "file", { id: c.req.param("id"), file: c.req.param("file") });
+    return isStoredFile(got) ? fileResponse(got) : say(got);
+  })
   .patch("/tasks/:id", op("edit", id))
   .delete("/tasks/:id", op("remove", id))
   .post("/tasks/:id/take", tool("wb_task_take", id))
@@ -139,7 +145,8 @@ export function openapi(origin: string) {
       }
     };
   }
-  paths["/api/v1/join"] = { post: { operationId: "join", summary: "Trade a join code for a key", description: "The code comes in the message your person pastes you. The key works once they allow you on the board. Answers with the key as plain text, or as JSON when you send Accept: application/json.", security: [], requestBody: { content: { "application/x-www-form-urlencoded": { schema: { type: "object", properties: { code: { type: "string" }, name: { type: "string" }, host: { type: "string" } }, required: ["code"] } } } }, responses: { "200": { description: "Your key" } } } };
+  paths["/api/v1/join"] = { post: { operationId: "join", summary: "Trade a join code for a key", description: "The code comes in the message your person pastes you. Answers with the bare key as plain text, which the message's command saves to a file, or as JSON when you send Accept: application/json. The key works once your person allows you: until then wb_task_wait answers waiting_for_allow.", security: [], requestBody: { content: { "application/x-www-form-urlencoded": { schema: { type: "object", properties: { code: { type: "string" }, agent: { type: "string", description: "The app you are, like Claude Code or Codex" }, name: { type: "string", description: "What the board calls you, if not your app's name" }, host: { type: "string", description: "Your machine's name, so your person knows which agent is asking" } }, required: ["code"] } } } }, responses: { "200": { description: "Your key" } } } };
+  paths["/api/v1/tasks/{id}/files/{file}"] = { get: { operationId: "file", summary: "Read a file from a task", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { name: "file", in: "path", required: true, schema: { type: "string" } }], responses: { "200": { description: "The file" } } } };
   paths["/api/v1/me"] = {
     patch: {
       operationId: "me",

@@ -6,6 +6,8 @@ export interface Since {
   events: { id: string; task?: string; text: string; at: string }[];
   since: string;
   stop: boolean;
+  idle?: true;
+  waiting_for_allow?: true;
 }
 
 export interface WaitDeps {
@@ -59,4 +61,14 @@ export async function waitFor(deps: WaitDeps, after: string | undefined, seconds
   return deps.since(from);
 }
 
-export const waitAnswer = (said: Since | Refusal) => (isRefusal(said) ? said : said.events.length ? { ...said, note: "Read each task before you act on it." } : { nothing_yet: true, since: said.since, stop: said.stop });
+export const waitAnswer = (said: Since | Refusal) => {
+  if (isRefusal(said)) return said;
+  if (said.events.length) return { ...said, note: "Read each task before you act on it." };
+  return {
+    nothing_yet: true,
+    since: said.since,
+    stop: said.stop,
+    ...(said.waiting_for_allow ? { waiting_for_allow: true, now: "No person has allowed you on this board yet. Wait again: the answer comes as soon as they do." } : {}),
+    ...(said.idle ? { idle: true, now: "You hold nothing and nothing is ready for you. You can end your loop here: your person can start you again, and anything for you will wait on the board." } : {})
+  };
+};

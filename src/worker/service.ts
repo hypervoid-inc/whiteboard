@@ -44,7 +44,7 @@ const network = (ip: string | null) => (!ip ? "local" : ip.includes(":") ? ip.sp
 export function shaped(token: string, op: string, result: unknown): unknown {
   if (!isAgent(token) || isRefusal(result)) return result;
   if (op === "view") return agentBoard(result as BoardView);
-  if (op === "find") return agentFind(result as { tasks: TaskRow[]; next?: string; lists: Record<string, string>; cursor: number });
+  if (op === "find") return agentFind(result as { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number });
   if (op === "read") return agentRead(result as TaskDetail & { lists: Record<string, string> });
   return result;
 }
@@ -145,6 +145,7 @@ export async function runTool(request: Request, ctx: ExecutionContext, token: st
     if (name === "wb_feedback") return feedback(request, token, args);
     if (!token) return NO_KEY;
     if (name === "wb_task_wait") return await wait(ctx, token, args, waitMost, stop);
+    if (name === "wb_task_read" && typeof args.file === "string") return await call(ctx, token, "file", args);
     const op = OPS[name];
     if (!op) return refusal("invalid", `There's no tool called ${name}.`, "Read the guide at /skill.md.");
     return shaped(token, op, await call(ctx, token, op, args));
@@ -152,4 +153,36 @@ export async function runTool(request: Request, ctx: ExecutionContext, token: st
     console.error(JSON.stringify({ event: "tool_failed", name, error: String(error) }));
     return refusal("unavailable", "Whiteboard had a problem just now.", "Call again in a minute.", 60);
   }
+}
+
+export interface StoredFile {
+  name: string;
+  type: string;
+  size: number;
+  data: ArrayBuffer;
+}
+
+export const isStoredFile = (value: unknown): value is StoredFile => typeof value === "object" && value !== null && "data" in value && "type" in value;
+
+export function base64(data: ArrayBuffer): string {
+  const bytes = new Uint8Array(data);
+  let out = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) out += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return btoa(out);
+}
+
+const SHOWN = /^(image\/(png|jpeg|gif|webp)|application\/pdf)$/;
+
+// WHY: a file is served only to someone holding this board's key or link, never runs as a page, and never says it is something else
+export function fileResponse(file: StoredFile): Response {
+  const text = file.type.startsWith("text/") || file.type === "application/json";
+  return new Response(file.data, {
+    headers: {
+      "Content-Type": text ? `${file.type}; charset=utf-8` : file.type,
+      "Content-Disposition": `${SHOWN.test(file.type) || text ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+      "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, no-store"
+    }
+  });
 }

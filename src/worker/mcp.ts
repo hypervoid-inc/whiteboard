@@ -3,7 +3,7 @@ import { GUIDE_VERSION } from "../shared/contract.ts";
 import { FIRST_TOOL, TOOLS } from "../shared/tools.ts";
 import { appOf, appOfUserAgent } from "../shared/agents.ts";
 import { isRecord } from "./input.ts";
-import { bearer, call, runTool } from "./service.ts";
+import { base64, bearer, call, isStoredFile, runTool } from "./service.ts";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const SERVER = { name: "whiteboard", title: "Whiteboard", version: "1.0.0" };
@@ -67,6 +67,13 @@ export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: str
   const name = typeof params.name === "string" ? params.name : "";
   const args = isRecord(params.arguments) ? params.arguments : {};
   if (!TOOLS.some((one) => one.name === name)) return fail(id, -32602, `There's no tool called ${name}.`);
+  if (name === "wb_task_read" && typeof args.file === "string") {
+    const got = await runTool(request, ctx, token, name, args, LIMITS.waitMost);
+    if (!isStoredFile(got)) return rpc(id, { result: toolResult(got) });
+    if (got.type.startsWith("image/")) return rpc(id, { result: { content: [{ type: "image", data: base64(got.data), mimeType: got.type }], isError: false } });
+    if (got.type === "application/pdf") return rpc(id, { result: toolResult({ name: got.name, type: got.type, bytes: got.size, now: `Fetch it over HTTP with your key: GET ${new URL(request.url).origin}/api/v1/tasks/${String(args.id)}/files/${args.file}` }) });
+    return rpc(id, { result: { content: [{ type: "text", text: new TextDecoder().decode(got.data) }], isError: false } });
+  }
   if (name !== "wb_task_wait") return rpc(id, { result: toolResult(await runTool(request, ctx, token, name, args, LIMITS.waitMost)) });
   return wait(request, ctx, id, token, args, params);
 }

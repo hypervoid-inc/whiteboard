@@ -1,6 +1,6 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { personToken } from "../src/shared/contract.ts";
+import { boardOf, personToken } from "../src/shared/contract.ts";
 
 const ORIGIN = "https://whiteboard.test";
 
@@ -30,7 +30,7 @@ async function rpc(method: string, params: object, token?: string, path = "/mcp"
 const said = (result: Said) => JSON.parse(result.content[0].text) as Said;
 
 async function agentBoard() {
-  const made = await http("/api/v1/boards", { form: { title: "Pricing page launch", name: "Builder" } });
+  const made = await http("/api/v1/boards", { form: { title: "Pricing page launch", name: "Builder" }, headers: { "CF-Connecting-IP": `10.0.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}` } });
   const key = made.body.key as string;
   const code = (made.body.claim as string).split("/claim/")[1]!.replace("#", ".");
   const claimed = await http("/api/v1/claim", { json: { code, name: "Ines" } });
@@ -96,6 +96,56 @@ describe("who an agent says it is", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     const board = await http("/api/v1/board", { token: person });
     expect(board.body.members.find((member: Said) => member.kind === "agent")).toMatchObject({ client: "Codex", mark: "codex", name: "Builder" });
+  });
+});
+
+describe("joining and leaving", () => {
+  it("lets a joining agent wait until it is allowed, and then tells it", async () => {
+    const { person } = await agentBoard();
+    const { body } = await http("/api/v1/agents", { token: person, json: { where: "terminal" } });
+    const key = (await http("/api/v1/join", { form: { code: body.code, agent: "Codex" } })).text.trim();
+    const first = await http("/api/v1/wait?seconds=0", { token: key });
+    expect(first.body).toMatchObject({ nothing_yet: true, waiting_for_allow: true });
+    const pending = (await http("/api/v1/board", { token: person })).body.members.find((member: Said) => member.status === "pending");
+    await http(`/api/v1/joins/${pending.id}`, { token: person, json: { allow: true } });
+    const next = await http(`/api/v1/wait?since=${first.body.since}&seconds=0`, { token: key });
+    expect(next.body.events[0].text).toContain("allowed you");
+  });
+
+  it("removes a person who has the board open without failing, and closes their screen's connection", async () => {
+    const { person } = await agentBoard();
+    const board = boardOf(person);
+    const invite = await http("/api/v1/invites", { token: person, json: { role: "do", days: 7 } });
+    const joined = await http("/api/v1/invite", { json: { code: `${board}.${invite.body.code}`, name: "Kofi" } });
+    const kofi = personToken(joined.body.id, joined.body.secret);
+    const { ticket } = (await http("/api/v1/live", { token: kofi, json: {} })).body;
+    const socket = (await exports.default.fetch(`${ORIGIN}/api/v1/live?board=${board}&ticket=${ticket}`, { headers: { Upgrade: "websocket" } })).webSocket!;
+    const closed = new Promise<number>((resolve) => socket.addEventListener("close", (event) => resolve(event.code)));
+    socket.accept();
+    const kofiId = (await http("/api/v1/board", { token: person })).body.members.find((member: Said) => member.name === "Kofi").id;
+    expect((await http(`/api/v1/members/${kofiId}`, { token: person, method: "DELETE" })).status).toBe(200);
+    expect(await closed).toBe(1000);
+  });
+});
+
+describe("files", () => {
+  it("keeps a file with the post that carried it and gives it back only to the board", async () => {
+    const { key, person } = await agentBoard();
+    const { id } = (await http("/api/v1/tasks", { token: person, json: { title: "Write the notes" } })).body;
+    await http(`/api/v1/tasks/${id}/take`, { token: key, json: {} });
+    const posted = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { text: "Notes attached", files: [{ name: "notes.md", text: "# Notes" }] } });
+    const file = posted.body.files[0];
+    expect(file).toMatchObject({ name: "notes.md", type: "text/markdown", size: 7 });
+    const got = await exports.default.fetch(`${ORIGIN}/api/v1/tasks/${id}/files/${file.id}`, { headers: { Authorization: `Bearer ${person}` } });
+    expect([got.headers.get("content-type"), await got.text()]).toEqual(["text/markdown; charset=utf-8", "# Notes"]);
+    expect((await exports.default.fetch(`${ORIGIN}/api/v1/tasks/${id}/files/${file.id}`)).status).toBe(401);
+    const svg = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: "x.svg", text: "<svg onload=alert(1)>" }] } });
+    expect(svg.body.error.code).toBe("invalid");
+  });
+
+  it("answers an empty search in the same shape as a full one", async () => {
+    const { key } = await agentBoard();
+    expect((await http("/api/v1/tasks", { token: key })).body.tasks).toEqual([]);
   });
 });
 

@@ -117,6 +117,36 @@ describe("what an agent may do", () => {
   });
 });
 
+describe("what an agent can count on", () => {
+  it("keeps an agent's hold while it reads, so reading before writing never loses the task", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { call, builder, ines } = await board();
+    const { id } = await call(ines, "add", { title: "Long job" });
+    const taken = await call(builder, "take", { id });
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await call(builder, "read", { id });
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    expect(await call(builder, "settle", { id, lease: taken.lease.epoch, state: "done", result: "Done", checked: "Ran it" })).toMatchObject({ ok: true });
+  });
+
+  it("keeps a task for the person out of every agent's hands", async () => {
+    const { call, builder, ines, agent } = await board();
+    const scout = await agent("Scout");
+    const { id } = await call(builder, "add", { title: "Pick the launch date", for: "person" });
+    expect((await call(scout, "find", { ready: true })).tasks).toEqual([]);
+    expect(await call(scout, "take", { id })).toMatchObject({ error: { code: "not_allowed" } });
+    expect(await call(builder, "take", { id })).toMatchObject({ error: { code: "not_allowed" } });
+    expect(await call(ines, "take", { id })).toMatchObject({ id });
+  });
+
+  it("tells an agent when it holds nothing and nothing is ready, and not before", async () => {
+    const { call, builder, ines } = await board();
+    expect(await call(builder, "since", { since: "evt_0" })).toMatchObject({ idle: true });
+    await call(ines, "add", { title: "Something to do" });
+    expect(await call(builder, "since", { since: "evt_99" })).not.toHaveProperty("idle");
+  });
+});
+
 describe("what stays shut", () => {
   it("kills the unused links of someone who is removed", async () => {
     const { stub, call, ines, id } = await board();

@@ -30,10 +30,43 @@ export const LIMITS = {
   inviteDays: 30,
   tasks: 5000,
   boardBytes: 100_000_000,
+  fileBytes: 1_000_000,
+  filesPerPost: 4,
+  boardFileBytes: 25_000_000,
   feedback: 2000
 } as const;
 
-export const GUIDE_VERSION = 1;
+export const GUIDE_VERSION = 2;
+
+// WHY: a task can be for "the person", meaning whoever claims or manages the board, so an agent can hand its person a decision before they have a name here
+export const PEOPLE = "people";
+export const PEOPLE_WORDS = ["person", "my person", "the person", "your person", "owner", "people"];
+
+// WHY: files are small and of kinds a browser shows safely; nothing that runs (HTML, SVG, scripts) is ever stored
+export const FILE_TYPES: Record<string, string> = {
+  "text/plain": "txt",
+  "text/markdown": "md",
+  "text/csv": "csv",
+  "application/json": "json",
+  "application/pdf": "pdf",
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp"
+};
+
+export const typeOfName = (name: string): string | null => {
+  const ext = name.toLowerCase().split(".").pop() ?? "";
+  const known = Object.entries(FILE_TYPES).find(([, one]) => one === ext || (ext === "jpeg" && one === "jpg") || (ext === "markdown" && one === "md"));
+  return known ? known[0] : null;
+};
+
+export interface FileRef {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
+}
 
 export type State = "open" | "blocked" | "working" | "needs-person" | "done" | "failed" | "stopped";
 export type Need = "review" | "answer" | "ok";
@@ -122,6 +155,7 @@ export interface TaskRow {
   version?: number;
   ready?: true;
   note?: string;
+  epoch?: number;
   updatedAt: number;
   closedAt?: number;
 }
@@ -135,6 +169,7 @@ export interface Post {
   text: string;
   at: number;
   mentions?: Who[];
+  files?: FileRef[];
 }
 
 export interface TaskDetail {
@@ -142,7 +177,7 @@ export interface TaskDetail {
   doneWhen?: string;
   children: TaskRow[];
   blockers: { id: string; title: string; state: State }[];
-  result?: { text: string; checked?: string; version: number; by?: Who; at: number };
+  result?: { text: string; checked?: string; version: number; by?: Who; at: number; files?: FileRef[] };
   ask?: { question: string; choices: string[]; recommend?: string; by?: Who; at: number };
   approval?: { by: Who; version: number; at: number };
   posts: Post[];

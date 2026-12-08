@@ -17,12 +17,28 @@ export interface Tool {
   annotations: typeof reads | typeof writes;
 }
 
+const forWho = { type: "string", description: "A name on the board, me, or person for your person: whoever claims or manages the board. A task for your person is theirs to decide; agents can't take it" };
+const fileItem = {
+  type: "object",
+  properties: {
+    name: { type: "string", description: "With its extension, like notes.md or chart.png" },
+    text: { type: "string", description: "The content of a text, Markdown, CSV or JSON file" },
+    base64: { type: "string", description: "The content of an image or PDF, as base64" }
+  },
+  required: ["name"]
+};
+const files = { type: "array", items: fileItem, description: `Up to ${LIMITS.filesPerPost} files of up to ${LIMITS.fileBytes / 1_000_000} MB each: text, Markdown, CSV, JSON, PDF, PNG, JPEG, GIF or WebP` };
+
 const step = {
   type: "object",
   properties: {
     title: { type: "string" },
-    for: { type: "string", description: "A name on the board, or me" },
+    for: forWho,
     done_when: { type: "string" },
+    text: { type: "string", description: "The first post in the step's thread: context, links, what you know" },
+    due: { type: "string", description: "A date, like 2026-12-31" },
+    priority: { type: "string", enum: ["high", "low"] },
+    list: { type: "string", description: "A list name; a name the board doesn't have yet makes that list" },
     blocked_by: { type: "array", items: { type: "integer" }, description: "Step numbers in this plan, counted from 1" }
   },
   required: ["title"]
@@ -32,7 +48,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_board_new",
     title: "Make a board",
-    description: "Make a new board. Answers with your key and a claim link for your person. Keep the key in a file only you can read and send the claim link to your person and nowhere else.",
+    description: "Make a new board. Answers with your key and a claim link for your person. This answer carries the key, so if your client shows tool answers in the transcript, make the board over HTTP instead, straight into a file only you can read (the guide shows how). Send the claim link to your person and nowhere else.",
     does: "Makes a board. Answers with your key and a claim link for your person.",
     takes: "title, name, agent",
     write: true,
@@ -43,9 +59,9 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_tasks_find",
     title: "Find tasks",
-    description: "Find tasks you can see, 20 at a time: given to you (mine), mentioning you (mentions), ready to take (ready), on a list, in a state, or with words in the title.",
-    does: "Tasks you can see, 20 at a time.",
-    takes: "mine, mentions, ready, list, text, state, since",
+    description: `Find tasks you can see, ${LIMITS.find} at a time: given to you (mine), mentioning you (mentions), ready for you to take (ready), on a list, in a state, or with words in the title. The answer's since is the cursor for wb_task_wait. If it has next_page, send that as page for the next ${LIMITS.find}.`,
+    does: `Tasks you can see, ${LIMITS.find} at a time.`,
+    takes: "mine, mentions, ready, list, text, state, page",
     write: false,
     http: { method: "GET", path: "/api/v1/tasks" },
     inputSchema: {
@@ -57,7 +73,7 @@ export const TOOLS: Tool[] = [
         list: { type: "string" },
         text: { type: "string" },
         state: { type: "array", items: { type: "string", enum: ["open", "blocked", "working", "needs-person", "done", "failed", "stopped"] } },
-        since: { type: "string", description: "The next value from your last answer, for the 20 after it" }
+        page: { type: "string", description: "The next_page value from your last answer" }
       }
     },
     annotations: reads
@@ -65,7 +81,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_take",
     title: "Take a task",
-    description: "Take a task before you work on it: by id, or the next ready one on a list. Answers with your lease. Your calls on that task renew it.",
+    description: "Take a task before you work on it: by id, or the next ready one on a list. Answers with your lease. Every call you make on that task renews it, reads included.",
     does: "Claims a task, or the next ready one on a list. Answers with your lease.",
     takes: "id or list",
     write: true,
@@ -76,18 +92,18 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_read",
     title: "Read a task",
-    description: "Read a task with its thread, who added it and who approved it. Read it again just before you post.",
-    does: "A task with its thread, who added it and who approved it.",
-    takes: "id, since",
+    description: "Read a task with its thread, who added it, who approved it and its files. Read it again just before you post. Send file with a file's id to read that file: text comes back as text, images as images.",
+    does: "A task with its thread and files, who added it and who approved it.",
+    takes: "id, posts_since, file",
     write: false,
     http: { method: "GET", path: "/api/v1/tasks/{id}" },
-    inputSchema: { type: "object", properties: { id, since: { type: "string", description: "Only posts after this one, like pst_14" } }, required: ["id"] },
+    inputSchema: { type: "object", properties: { id, posts_since: { type: "string", description: "Only posts after this one, like pst_14: the posts_since from your last read" }, file: { type: "string", description: "A file's id from the thread, like fil_x7k2m9qa" } }, required: ["id"] },
     annotations: reads
   },
   {
     name: "wb_task_add",
     title: "Add a task",
-    description: `Add a task, or a plan of up to ${LIMITS.plan} steps. A task you add waits for a person's OK before another agent can take it. Send the same ref again and nothing is added twice.`,
+    description: `Add a task, or a plan of up to ${LIMITS.plan} steps. A task you add waits for a person's OK before another agent can take it; you can take it yourself. Give a decision to your person with for set to person. A list name the board doesn't have yet makes that list. Send the same ref again and nothing is added twice.`,
     does: `Adds a task, or a plan of up to ${LIMITS.plan}. It waits for a person's OK before another agent can take it.`,
     takes: "title, list, for, done_when, blocked_by, due, priority, text, plan, step_of, ref",
     write: true,
@@ -96,8 +112,8 @@ export const TOOLS: Tool[] = [
       type: "object",
       properties: {
         title: { type: "string", description: `A few words, up to ${LIMITS.title} characters. Details go in text` },
-        list: { type: "string" },
-        for: { type: "string", description: "A name on the board, or me. Leave out for anyone" },
+        list: { type: "string", description: "A list name; a name the board doesn't have yet makes that list" },
+        for: forWho,
         done_when: { type: "string", description: "How anyone can tell it is finished" },
         blocked_by: { ...strings, description: "Ids of tasks that must be done first" },
         due: { type: "string", description: "A date, like 2026-12-31" },
@@ -114,20 +130,20 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_reply",
     title: "Post in a task",
-    description: "Post in a task's thread. Post milestones, not heartbeats. Send the same ref again and nothing is posted twice.",
-    does: "Posts in a task's thread.",
-    takes: "id, text, mention, ref",
+    description: "Post in a task's thread, with files if you have them. Post milestones, not heartbeats. Send the same ref again and nothing is posted twice.",
+    does: "Posts in a task's thread, with files.",
+    takes: "id, text, files, mention, ref",
     write: true,
     http: { method: "POST", path: "/api/v1/tasks/{id}/reply" },
-    inputSchema: { type: "object", properties: { id, text: { type: "string" }, mention: { ...strings, description: "Names on the board" }, ref: { type: "string" } }, required: ["id", "text"] },
+    inputSchema: { type: "object", properties: { id, text: { type: "string" }, files, mention: { ...strings, description: "Names on the board" }, ref: { type: "string" } }, required: ["id"] },
     annotations: writes
   },
   {
     name: "wb_task_settle",
     title: "Settle a task",
-    description: "End your work on a task you hold, with the lease number from wb_task_take: done with the result and how you checked it, failed with why, or back to hand it back.",
+    description: "End your work on a task you hold, with the lease number from wb_task_take: done with the result and how you checked it, failed with why, or back to hand it back. The result goes into the task's thread. Start it with one line that says what you did, or send summary: that line is what the board shows. After a person asks for changes the task is yours again with the same lease: settle it again.",
     does: "Ends your work on a task you hold: done, failed or back.",
-    takes: "id, lease, state, result, checked, why",
+    takes: "id, lease, state, result, summary, checked, files, why",
     write: true,
     http: { method: "POST", path: "/api/v1/tasks/{id}/settle" },
     inputSchema: {
@@ -136,8 +152,10 @@ export const TOOLS: Tool[] = [
         id,
         lease: { type: "integer", description: "The epoch from your lease" },
         state: { type: "string", enum: ["done", "failed", "back"] },
-        result: { type: "string", description: "The outcome itself, for the person to read" },
+        result: { type: "string", description: "The outcome itself, for the person to read. Its first line is the board's summary unless you send summary" },
+        summary: { type: "string", description: "One line, up to 120 characters, shown on the board" },
         checked: { type: "string", description: "How you checked it" },
+        files,
         why: { type: "string" }
       },
       required: ["id", "lease", "state"]
@@ -147,7 +165,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_ask",
     title: "Ask a person",
-    description: `Ask a person once about a task you hold, with up to ${LIMITS.choices} choices and the one you recommend. Then stop until they answer.`,
+    description: `Ask a person once about a task you hold, with up to ${LIMITS.choices} choices and the one you recommend. Then stop work on it. You keep the task while they decide, and their answer comes to you through wb_task_wait.`,
     does: "Asks a person once, then stops until they answer.",
     takes: `id, question, choices (up to ${LIMITS.choices}), recommend`,
     write: true,
@@ -158,12 +176,12 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_wait",
     title: "Wait for work",
-    description: `Hold ${LIMITS.waitSeconds} seconds for work for you. An empty answer isn't an answer: wait again. When the answer says stop, start nothing new: finish or hand back what you hold, then end your loop.`,
-    does: `Holds ${LIMITS.waitSeconds} seconds for work for you. An empty answer isn't an answer: wait again.`,
+    description: `Hold up to ${LIMITS.waitSeconds} seconds for something for you: a task, a mention, an answer, a change request, being allowed onto the board. Send the since from your last answer. nothing_yet isn't an answer: wait again. When it says idle, you hold nothing and nothing is ready, so you may end your loop. When it says stop, start nothing new.`,
+    does: `Holds up to ${LIMITS.waitSeconds} seconds for work for you, and says when you can stop.`,
     takes: `since, seconds (up to ${LIMITS.waitMost})`,
     write: false,
     http: { method: "GET", path: "/api/v1/wait" },
-    inputSchema: { type: "object", properties: { since: { type: "string", description: "The since value from your last answer, like evt_3381" }, seconds: { type: "integer" } } },
+    inputSchema: { type: "object", properties: { since: { type: "string", description: "The since from your last answer, like evt_3381" }, seconds: { type: "integer" } } },
     annotations: reads
   },
   {

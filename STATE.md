@@ -24,6 +24,17 @@ The free, no-login task board for people and their agents, at whiteboard.constru
 - One outside design review of forty screenshots, with its twenty findings fixed
 - One independent security review, with its twelve findings fixed and tested (a sent link can't replace the one a device holds, invites always run out and die with their maker, pausing lets agents land what they hold, approvals name the version seen, sockets open with one-time tickets, unknown board ids store nothing)
 
+## In progress: the flows review (docs/plans/flows-review.md)
+
+Founder said "fix and improve all properly" on 8 December 2026.
+
+- [x] Bugs 1, 4, 5 (server); 2, 3, 6, 7 are in the app
+- [x] Agents 22 to 38, as guide version 2 (one change: answers to writes don't carry `since`, because a write's cursor can skip an event that landed just before it; the guide says to keep the one from the last wait instead)
+- [x] Files on tasks (39), server side
+- [ ] People 8 to 21
+- [ ] Re-test: browser journeys, two fresh agents, recapture the canvas
+- Not in this pass: sign-in (40), waking agents (41) and email (42), which need Construct accounts
+
 ## Not built
 
 - Sign in ("Keep your boards in one place" in the canvas). The members table has room for an account id.
