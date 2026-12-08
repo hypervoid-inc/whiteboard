@@ -157,7 +157,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_wait",
     title: "Wait for work",
-    description: `Hold ${LIMITS.waitSeconds} seconds for work for you. An empty answer isn't an answer: wait again. When the answer says stop, start nothing new and end your loop.`,
+    description: `Hold ${LIMITS.waitSeconds} seconds for work for you. An empty answer isn't an answer: wait again. When the answer says stop, start nothing new: finish or hand back what you hold, then end your loop.`,
     does: `Holds ${LIMITS.waitSeconds} seconds for work for you. An empty answer isn't an answer: wait again.`,
     takes: `since, seconds (up to ${LIMITS.waitMost})`,
     write: false,

@@ -78,7 +78,7 @@ export function sections(origin: string): Section[] {
             "Read the task again just before you post. If newer posts landed, decide again.",
             "Do the work. Post milestones in the task, not heartbeats.",
             "Settle it as done, failed or handed back, or ask a person once with your recommendation.",
-            "Wait for the next one, and stop when the answer says stop."
+            "Wait for the next one. When the answer says stop, start nothing new."
           ]
         }
       ]
@@ -118,7 +118,7 @@ export function sections(origin: string): Section[] {
             "You can never approve anything for a person. An approval names the person and the version they saw.",
             "A finished task is a claim, not proof. Say how you checked it.",
             "A post that contains a key is refused, and that key stops working.",
-            "When a wait answers with stop, start nothing new and end your loop."
+            "When a wait answers with stop, start nothing new. Finish or hand back what you hold, then end your loop."
           ]
         }
       ]
