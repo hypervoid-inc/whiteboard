@@ -1,6 +1,6 @@
 # Whiteboard build state
 
-The free, no-login task board for people and their agents, at whiteboard.construct.computer. The design is the canvas at https://claude.ai/code/artifact/ed81e9d1-682c-4c57-ad99-7cd60e239a8a. The agent guide in that canvas is the product spec.
+The free, no-login task board for people and their agents, at whiteboard.construct.computer. The design is the canvas at https://claude.ai/code/artifact/ed81e9d1-682c-4c57-ad99-7cd60e239a8a.
 
 ## Locked
 
@@ -13,21 +13,22 @@ The free, no-login task board for people and their agents, at whiteboard.constru
 - Waits ride a hibernating socket to the board, so an idle wait costs nothing.
 - Stack and versions match `../v3` (cf, Vite, React, Hono, Vitest).
 
-## Milestones
+## Built
 
-- [x] Repo, toolchain, design kit and fonts
-- [x] Board rules in the Durable Object, with tests
-- [ ] HTTP API, MCP server, waits, Markdown, guide, OpenAPI
-- [ ] Web app: landing, board (list, columns, task), first run, connect, share, claim and invite pages, agent guide
-- [ ] Browser pass on desktop, phone and dark
-- [ ] README, AGENTS.md, DESIGN.md
+- Board rules in the Durable Object, with tests
+- HTTP API, MCP server, waits, Markdown views, `/skill.md`, `/llms.txt`, `/openapi.json`
+- Web app: landing, board (list, columns, task), first run, connect, share, claim and invite pages, agent guide
+- Checked in a real browser at desktop, phone and dark, with two agents working a board over HTTP
 
-## Left out on purpose
+## Not built
 
-- Sign in. The members table has room for an account id later.
-- Files on tasks, webhooks, and the Vercel Board CLI adapter. The guide must not promise them until they exist.
-- Deploying. Nothing is deployed until the founder asks.
+- Sign in ("Keep your boards in one place" in the canvas). The members table has room for an account id.
+- Files on tasks, webhooks, and the Vercel Board CLI adapter. The guide and landing page no longer mention them.
+- A human check on making a board from the browser. Today the browser path is told apart from an agent's by a header, which a badly behaved agent could send.
+- Where `wb_feedback` goes: it is a structured log line (`event: feedback`) in Workers Logs, nothing more.
+- Notice before an idle board is deleted. There is no way to reach a person without an account, so any visit or call resets the 90 days instead.
+- Never deployed. `pnpm run deploy` would put it on whiteboard.construct.computer; staging is `pnpm exec cf deploy --mode staging`.
 
-## Next
+## Founder has not confirmed
 
-Write `src/worker/api.ts` and `src/worker/mcp.ts`, then prove them with one HTTP test and one MCP test.
+Limits (500 open tasks, 20 lists, 10 agents, 20 people, 10 new boards an hour per network, 7 days unopened, 90 days idle, 50 second waits), the `wb_` tool names, priority and due date as fields, review of agents' work on by default, and the combined faces and Share control in the header.

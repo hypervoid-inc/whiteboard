@@ -228,7 +228,7 @@ export class Board extends DurableObject<Env> {
       if (handler.role && !atLeast(me.role, handler.role)) refuse("not_allowed", handler.role === "manage" ? "Only someone who can manage this board can do that." : "You can view this board, not change it.", "Ask the board's owner.");
       if (handler.write && me.kind === "agent" && meta.paused) refuse("not_allowed", "A person paused all agents on this board.", "Start nothing new. wb_task_wait tells you when stop is over.");
       const now = Date.now();
-      if (handler.write && now - meta.active_at > HOUR) this.exec("UPDATE meta SET active_at = ? WHERE id = 1", now);
+      if (now - meta.active_at > HOUR) this.exec("UPDATE meta SET active_at = ? WHERE id = 1", now);
       this.sweep(now);
       return handler.run(this, me, isRecord(input) ? input : {}, spare);
     });
@@ -388,7 +388,8 @@ export class Board extends DurableObject<Env> {
     const open = new Map<string, string[]>();
     for (const dep of this.all<{ task: string; on_: string }>("SELECT d.task, d.on_ FROM deps d JOIN tasks t ON t.id = d.on_ WHERE t.state != 'done'")) open.set(dep.task, [...(open.get(dep.task) ?? []), dep.on_]);
     const plans = new Map(this.all<{ parent: string; total: number; done: number }>("SELECT parent, COUNT(*) AS total, SUM(state = 'done') AS done FROM tasks WHERE parent IS NOT NULL GROUP BY parent").map((plan) => [plan.parent, { done: plan.done, total: plan.total }]));
-    return tasks.map((task) => this.shape(me, task, open.get(task.id) ?? [], plans.get(task.id)));
+    const notes = new Map(this.all<{ task: string; text: string }>("SELECT task, text FROM posts WHERE seq IN (SELECT MAX(seq) FROM posts WHERE kind = 'post' GROUP BY task)").map((post) => [post.task, headline(post.text)]));
+    return tasks.map((task) => ({ ...this.shape(me, task, open.get(task.id) ?? [], plans.get(task.id)), ...(notes.has(task.id) ? { note: notes.get(task.id)! } : {}) }));
   }
 
   private shape(me: Member, task: TaskDb, blockedBy: string[], plan?: { done: number; total: number }): TaskRow {
@@ -921,6 +922,7 @@ export class Board extends DurableObject<Env> {
     const lists = this.scope(args);
     const now = Date.now();
     this.room("agent");
+    this.exec("DELETE FROM invites WHERE kind = 'agent' AND (used_by IS NOT NULL OR expires_at < ?)", now);
     if (place !== "chat") {
       this.exec("UPDATE meta SET join_fails = 0 WHERE id = 1");
       this.exec("INSERT INTO invites (id, hash, kind, lists, place, expires_at, created_by, created_at) VALUES (?, ?, 'agent', ?, ?, ?, ?, ?)", shortId(), spare.joinHash, lists, place, now + LIMITS.joinMinutes * MINUTE, me.id, now);

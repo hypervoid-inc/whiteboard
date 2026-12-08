@@ -75,7 +75,8 @@ export async function input(request: Request): Promise<Args | Refusal> {
 export async function newBoard(request: Request, ctx: ExecutionContext, args: Args, person: boolean): Promise<unknown> {
   const origin = new URL(request.url).origin;
   const network = request.headers.get("cf-connecting-ip") ?? "local";
-  const room = await ctx.exports.Gate.getByName(`boards:${network}`).allow(LIMITS.boardsPerHour, HOUR);
+  const local = new URL(request.url).hostname === "localhost";
+  const room = local ? { ok: true, retry: 0 } : await ctx.exports.Gate.getByName(`boards:${network}`).allow(LIMITS.boardsPerHour, HOUR);
   if (!room.ok) return refusal("too_many", `${LIMITS.boardsPerHour} new boards an hour is the most from one network.`, "Wait the seconds in retry_after, or use a board you already have.", room.retry);
   for (let tries = 0; tries < 3; tries++) {
     const id = boardId();

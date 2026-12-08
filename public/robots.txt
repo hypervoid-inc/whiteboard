@@ -1,0 +1,5 @@
+User-agent: *
+Disallow: /b/
+Disallow: /claim/
+Disallow: /api/
+Disallow: /mcp

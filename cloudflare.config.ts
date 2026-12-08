@@ -1,7 +1,7 @@
 import { bindings, defineConfig, exports } from "cf/config";
 import * as entrypoint from "./src/worker/index.ts" with { type: "cf-worker" };
 
-const WORKER_FIRST = ["/api/*", "/mcp", "/mcp/*", "/b/*", "/skill.md", "/llms.txt", "/openapi.json"];
+const WORKER_FIRST = ["/api/*", "/mcp", "/mcp/*", "/b/*", "/claim/*", "/skill.md", "/llms.txt", "/openapi.json"];
 
 export default defineConfig(({ mode }) => {
   const production = (mode ?? "production") === "production";

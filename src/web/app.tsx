@@ -1,0 +1,100 @@
+import { useCallback, useEffect, useState } from "react";
+import { Route, Switch, useLocation } from "wouter";
+import { remember, secretOf } from "./api.ts";
+import { BoardScreen, type BoardProps } from "./board.tsx";
+import { Door, Notice } from "./doors.tsx";
+import { Guide } from "./guide.tsx";
+import { Landing, newBoard } from "./landing.tsx";
+import { ConnectSheet, Joins, ShareSheet } from "./sheets.tsx";
+import { Toasts } from "./ui.tsx";
+import { useBoard } from "./use-board.ts";
+
+const SECRET = /^#([1-9A-HJ-NP-Za-km-z]{32})$/;
+const INVITE = /^#i\.([1-9A-HJ-NP-Za-km-z]{32})$/;
+const MODE = "wb:mode";
+
+// WHY: a personal link carries its secret after the #, which browsers never send anywhere; it is kept on this device and taken out of the address bar at once
+function arrive(id: string): { secret: string | null; invite: string | null } {
+  const own = SECRET.exec(location.hash)?.[1];
+  const invite = INVITE.exec(location.hash)?.[1] ?? null;
+  if (own) remember(id, own);
+  if (own || invite) history.replaceState(null, "", location.pathname);
+  return { secret: secretOf(id), invite: invite ? `${id}.${invite}` : null };
+}
+
+function BoardRoute({ id, task }: { id: string; task: string | null }) {
+  const [, navigate] = useLocation();
+  const [door, setDoor] = useState(() => arrive(id));
+  const [sheet, setSheet] = useState<"share" | "connect" | null>(null);
+  const [mode, setMode] = useState<"list" | "columns">(() => (localStorage.getItem(MODE) === "columns" ? "columns" : "list"));
+  const { view, detail, gone, act } = useBoard(id, door.invite ? null : door.secret, task);
+
+  useEffect(() => {
+    document.title = view ? `${view.title} · Whiteboard` : "Whiteboard";
+  }, [view]);
+
+  const go = useCallback<BoardProps["go"]>(
+    (to) => {
+      if (to.home) navigate("/");
+      else if (to.fresh) void newBoard(navigate);
+      else if (to.board) navigate(`/b/${to.board}`);
+      else if (to.sheet) setSheet(to.sheet);
+      else if (to.mode) {
+        localStorage.setItem(MODE, to.mode);
+        setMode(to.mode);
+      } else if ("task" in to) navigate(to.task ? `/b/${id}/t/${to.task}` : `/b/${id}`);
+    },
+    [id, navigate]
+  );
+
+  if (door.invite) return <Door kind="invite" code={door.invite} onIn={() => setDoor({ secret: secretOf(id), invite: null })} />;
+  if (!door.secret) return <Notice title="You need your own link" text="A board opens only from a personal link, and this device doesn't have one for it. Ask whoever shared the board to send you a new link." />;
+  if (gone) return <Notice title={gone.code === "board_gone" ? "This board is gone" : "Your link was taken back"} text={gone.code === "board_gone" ? "It was deleted, or nobody used it for a long time." : "Someone who manages this board removed your access. Ask them for a new link."} />;
+  if (!view) return <div className="wb" style={{ minHeight: "100dvh" }} />;
+
+  return (
+    <>
+      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={door.secret} act={act} go={go} />
+      {view.members.some((member) => member.status === "pending") && !sheet && (
+        <div className="wb w-float">
+          <Joins view={view} act={act} />
+        </div>
+      )}
+      {sheet === "share" && (
+        <div className="wb">
+          <ShareSheet view={view} act={act} onClose={() => setSheet(null)} connect={() => setSheet("connect")} />
+        </div>
+      )}
+      {sheet === "connect" && (
+        <div className="wb">
+          <ConnectSheet view={view} act={act} onClose={() => setSheet(null)} guide={() => window.open("/agents", "_blank", "noopener")} />
+        </div>
+      )}
+    </>
+  );
+}
+
+function ClaimRoute({ code }: { code: string }) {
+  const [, navigate] = useLocation();
+  return <Door kind="claim" code={code} onIn={(id) => navigate(`/b/${id}`)} />;
+}
+
+export function App() {
+  return (
+    <>
+      <Switch>
+        <Route path="/" component={Landing} />
+        <Route path="/agents" component={Guide} />
+        <Route path="/claim/:code">{(params) => <ClaimRoute code={params.code} />}</Route>
+        <Route path="/b/:id/t/:task">{(params) => <BoardRoute key={params.id} id={params.id} task={params.task} />}</Route>
+        <Route path="/b/:id">{(params) => <BoardRoute key={params.id} id={params.id} task={null} />}</Route>
+        <Route>
+          <Notice title="Nothing here" text="That address doesn't lead anywhere." />
+        </Route>
+      </Switch>
+      <div className="wb">
+        <Toasts />
+      </div>
+    </>
+  );
+}

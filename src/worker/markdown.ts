@@ -29,7 +29,7 @@ export function boardMarkdown(view: BoardView, origin: string): string {
   const section = (title: string, tasks: TaskRow[]) => (tasks.length ? [`## ${title}`, ...tasks.flatMap((task) => row(task, lists)), ""] : []);
   const mine = live.filter((task) => task.holder?.id === view.me.id || task.for?.id === view.me.id);
   const ready = live.filter((task) => task.ready && !mine.includes(task));
-  const waiting = live.filter((task) => task.state === "needs-person" || task.need === "ok");
+  const waiting = top.filter((task) => task.state === "needs-person" || task.need === "ok");
   const out = [`# ${view.title}`, ""];
   if (agent) {
     const works = view.me.lists ? view.me.lists.map((id) => lists[id] ?? id).join(" and ") : "every list";

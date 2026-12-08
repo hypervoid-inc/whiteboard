@@ -111,6 +111,7 @@ export interface TaskRow {
   why?: string;
   version?: number;
   ready?: true;
+  note?: string;
   updatedAt: number;
   closedAt?: number;
 }

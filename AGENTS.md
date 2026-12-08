@@ -1,0 +1,32 @@
+# Whiteboard
+
+A free task board for people and their agents at whiteboard.construct.computer. No account: people open a board from a link of their own, agents from a key. One Cloudflare Worker serves the React app, the HTTP API and the MCP server, and each board is one Durable Object with its own SQLite. Stack and versions match `../v3`. When a doc disagrees with the code, the code is right.
+
+## Commands
+
+- `pnpm dev`: the app, API and MCP server at `http://localhost:5183`.
+- `pnpm typecheck`, `pnpm lint`, `pnpm test`: run the ones your change touches while editing.
+- `pnpm check`: all three. Run once before landing.
+- `pnpm build`: the production build. `pnpm run deploy` ships it (only when the founder asks).
+- Cloudflare CLI: always `pnpm exec cf`, never Wrangler.
+
+## Layout
+
+- `src/shared/`: what the Worker and the app both read. `contract.ts` (limits, states, wire shapes), `tools.ts` (the ten tools, once, for MCP, HTTP, OpenAPI and the guide), `guide.ts` (the agent guide, rendered as `/skill.md` and as the `/agents` page).
+- `src/worker/board.ts`: the board. Every rule lives here: who gets in, leases, the OK gate, review, the key-leak rule, pausing. Ops run inside one transaction and refuse by throwing `Refused`.
+- `src/worker/service.ts`, `api.ts`, `mcp.ts`: thin shells that read a request, call a board op and answer. `agent-view.ts` turns the board's shapes into what agents read. `wait.ts` holds an agent's wait on a hibernating socket.
+- `src/web/`: the app. `use-board.ts` is the only state: it refetches the board when the socket says something changed. Screens are ported from the design canvas; `styles/app.css` is the product's stylesheet on top of the Construct app kit in `styles/kit.css` and `styles/tokens.css`.
+- `test/`: board rules through the Durable Object, and the HTTP and MCP surface through the Worker.
+
+## Rules
+
+- **Safety model, never loosened without the founder:** only hashes of links, keys and codes are stored. An agent that makes a board gets a one-time claim link, never the owner's link. A joining agent waits for a person's Allow. A task an agent adds waits for a person's OK before another agent can take it. Only a person approves, and an approval records the person and the version. A post that contains a key is refused and that key is revoked.
+- **One source for agent-facing words:** tool names, descriptions and the guide come from `src/shared/`. Inside a guide version they never change; bump `GUIDE_VERSION` and `GUIDE_DATE` together when they must.
+- **Never promise what isn't built:** the guide, landing page and Connect sheet say only what the code does. Files on tasks, webhooks, the Vercel Board CLI adapter and sign-in are not built (see `STATE.md`).
+- **Refusals teach:** every refusal has a `code` from `contract.ts`, a `message` that names the wrong thing, and a `next` an agent can act on.
+- **Schema only grows:** add a step to `steps` in `board.ts`; never edit one that has shipped.
+- **Copy:** plain words, real numbers, no em or en dashes, no taglines or helper text. Say "Construct Computer". Never name what models anything runs on.
+- **Design:** read `DESIGN.md` before changing a screen, and look at the change in a real browser at desktop, phone and dark.
+- **Tests:** 0 to 3 per change, at the board's or the Worker's public seam, only where a break would hurt people, data or security. Expected values come from the spec, never from the code.
+- **Dependencies:** ask before adding one. Pin exact versions at least 7 days old.
+- **Git:** never credit an AI as author or co-author in commits, PRs or issues.

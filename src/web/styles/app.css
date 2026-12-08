@@ -6,7 +6,7 @@
    Every class starts with w- so nothing collides with the kit's own. */
 
 .wb { color-scheme: light; --w-good: var(--good); --w-warn: var(--warn); --w-bad: var(--bad); background: var(--paper); color: var(--ink); font-family: var(--font-text); font-size: 15px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
-.wb[data-theme$="-dark"] { color-scheme: dark; --w-good: color-mix(in oklab, var(--good) 70%, var(--surface)); --w-warn: color-mix(in oklab, var(--warn) 76%, var(--surface)); --w-bad: color-mix(in oklab, var(--bad) 80%, var(--surface)); }
+.wb[data-theme$="-dark"], [data-theme$="-dark"] .wb { color-scheme: dark; --w-good: color-mix(in oklab, var(--good) 70%, var(--surface)); --w-warn: color-mix(in oklab, var(--warn) 76%, var(--surface)); --w-bad: color-mix(in oklab, var(--bad) 80%, var(--surface)); }
 .wb *, .wb *::before, .wb *::after { box-sizing: border-box; }
 .wb :is(h1, h2, h3, h4, p, ul, ol, pre, figure) { margin: 0; max-width: none; }
 .wb :is(h1, h2) { text-wrap: balance; }
@@ -232,3 +232,72 @@
   .wb.w-stage { padding: 16px; }
   .wb .w-sheet { padding: 24px; }
 }
+
+/* Live app: what a real page needs on top of the drawn screens */
+html, body { margin: 0; background: var(--paper); }
+body { overflow-wrap: break-word; }
+.wb .w-list, .wb .w-scroll { overflow-y: auto; }
+.wb .w-list { padding-bottom: 48px; }
+.wb.w-app { height: 100dvh; }
+.wb.w-app.is-embed { height: 100%; min-height: 0; pointer-events: none; }
+.wb.w-app.is-embed .w-list, .wb.w-app.is-embed .w-scroll { overflow: hidden; }
+.wb .w-body { position: relative; }
+.wb .w-cols { overflow-x: auto; }
+.wb .w-stack { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; margin: -4px; padding: 4px 4px 24px; }
+.wb.w-app.is-columns .w-pane { position: absolute; top: 0; right: 0; bottom: 0; z-index: 10; box-shadow: var(--shadow-pop); }
+.wb a.w-task { cursor: pointer; }
+.wb a.w-task:hover:not(.is-sel) { background: var(--sunken); }
+.wb .w-ticket { cursor: pointer; }
+.wb .w-ticket.is-sel { box-shadow: var(--shadow-card), 0 0 0 2px var(--accent-ink); }
+.wb .w-task .button.small, .wb .w-ticket .button.small { pointer-events: none; }
+.wb .w-add:focus-within, .wb .w-field:focus-within { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
+.wb .w-decide.is-plain { background: var(--surface); }
+.wb .w-tag.is-big { height: 40px; padding: 0 16px; font-size: 15px; }
+.wb button.w-tag { cursor: pointer; }
+
+.wb .w-menu { position: relative; display: inline-flex; min-width: 0; }
+.wb .w-pop { position: absolute; top: calc(100% + 4px); z-index: 40; min-width: 208px; max-width: min(320px, calc(100vw - 32px)); max-height: 60vh; overflow-y: auto; display: flex; flex-direction: column; padding: 4px; border-radius: 12px; background: var(--surface); box-shadow: var(--shadow-pop); text-align: left; }
+.wb .w-pop.is-left { left: 0; }
+.wb .w-pop.is-right { right: 0; }
+.wb .w-pop button { display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%; min-height: 36px; height: auto; padding: 6px 12px; border-radius: 8px; background: none; box-shadow: none; color: var(--ink); font-size: 15px; font-weight: 400; text-align: left; white-space: normal; }
+.wb .w-pop button:hover, .wb .w-pop button:focus-visible { background: var(--sunken); }
+.wb .w-pop button.is-danger { color: var(--w-bad); }
+.wb .w-pop button .w-dim { font-size: 13px; }
+.wb .w-pop hr { width: auto; margin: 4px 8px; border: 0; border-top: 1px solid var(--line); }
+
+.wb dialog.w-dialog { width: 100%; max-width: 672px; max-height: 100dvh; margin: auto; padding: 16px; border: 0; background: none; box-shadow: none; overflow: auto; color: var(--ink); }
+.wb dialog.w-dialog::backdrop { background: rgb(28 25 23 / 0.4); }
+.wb dialog.w-dialog .w-sheet { width: 100%; margin-inline: auto; }
+.wb .w-float { position: fixed; right: 16px; bottom: 16px; z-index: 30; width: min(560px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 8px; background: none; }
+.wb .w-float .w-task { margin: 0; box-shadow: var(--shadow-pop); background: var(--surface); }
+.wb .w-toasts { position: fixed; left: 50%; bottom: 24px; z-index: 60; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; width: min(480px, calc(100vw - 32px)); }
+.wb .w-toasts p { padding: 12px 16px; border-radius: 12px; background: var(--ink); color: var(--paper); font-size: 15px; line-height: 1.4; box-shadow: var(--shadow-pop); }
+
+.wb button.w-edit { display: block; width: 100%; height: auto; padding: 0; border-radius: 8px; background: none; box-shadow: none; color: inherit; font: inherit; letter-spacing: inherit; text-align: left; white-space: normal; cursor: text; }
+.wb button.w-edit:hover { background: var(--sunken); box-shadow: 0 0 0 6px var(--sunken); }
+.wb .w-area { width: 100%; height: auto; min-height: 40px; padding: 8px 12px; border: 0; border-radius: 12px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--ink); font: 400 15px/1.5 var(--font-text); resize: vertical; }
+.wb .w-facts .w-menu > button.w-fact, .wb .w-facts > button.w-fact { position: relative; height: 28px; margin: 0 -8px; padding: 0 8px; gap: 8px; border-radius: 8px; background: none; box-shadow: none; color: var(--ink); font-size: 15px; font-weight: 400; }
+.wb .w-facts button.w-fact:hover { background: var(--sunken); }
+.wb .w-hidden { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; pointer-events: none; }
+.wb label.w-find { cursor: text; }
+.wb .w-find input { width: 136px; height: 28px; padding: 0; border: 0; background: none; box-shadow: none; outline: none; color: var(--ink); font-size: 13px; }
+.wb .w-find:focus-within { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.wb .w-rename { display: inline-flex; align-items: center; }
+.wb .w-rename input { width: 200px; height: 32px; padding: 0 8px; border: 0; border-radius: 8px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--ink); font: 600 15px var(--font-text); outline: none; }
+.wb .w-tag.w-rename { padding: 0 4px; }
+.wb .w-tag.w-rename input { width: 120px; height: 24px; font-weight: 500; font-size: 13px; box-shadow: none; }
+.wb .w-brand { cursor: pointer; }
+
+.wb .w-top .w-menu:has(> .w-name) { flex: 0 1 auto; }
+.wb .w-top button.w-name { min-width: 0; max-width: 100%; }
+
+@media (max-width: 720px) {
+  .wb .w-share .w-face:nth-child(n + 3) { display: none; }
+  .wb dialog.w-dialog { padding: 8px; }
+  .wb.w-app.is-columns .w-pane { position: static; box-shadow: none; }
+  .wb.w-app.is-columns.on-task .w-cols { display: none; }
+  .wb .w-float { right: 8px; bottom: 8px; width: calc(100vw - 16px); }
+}
+.wb .w-t.is-wrap span { white-space: normal; }
+.wb .w-row .w-t button.w-edit { width: auto; align-self: flex-start; }
+.wb [hidden] { display: none !important; }
