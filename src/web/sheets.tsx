@@ -37,7 +37,7 @@ export function Joins({ view, act }: { view: BoardView; act: Act }) {
 
 function ListsMenu({ view, lists, onChange, short = false }: { view: BoardView; lists: string[] | null; onChange: (lists: string[] | null) => void; short?: boolean }) {
   if (view.lists.length < 2) return null;
-  const label = short ? "Lists" : lists ? `Works on ${lists.map((id) => listName(view, id)).join(", ")}` : "Works on all lists";
+  const label = short ? "Lists" : !lists ? "Works on all lists" : lists.length ? `Works on ${lists.map((id) => listName(view, id)).join(", ")}` : "Works on no list";
   const toggle = (id: string) => {
     const next = lists?.includes(id) ? lists.filter((one) => one !== id) : [...(lists ?? []), id];
     onChange(next.length && next.length < view.lists.length ? next : null);
@@ -116,7 +116,7 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
           onSubmit={(event) => {
             event.preventDefault();
-            void act<{ key: string }>("POST", "/agents", { where: "chat", name: name.trim() || "Agent", ...(lists ? { lists } : {}) }).then((got) => got && setAddress(`${location.origin}/mcp/k/${got.key}`));
+            void act<{ key: string }>("POST", "/agents", { where: "chat", name: name.trim() || "Agent", ...(lists ? { lists } : {}) }).then((got) => got && setAddress(`${location.origin}/mcp?key=${got.key}`));
           }}
         >
           <p className="w-dim">Chat apps take a connector address and nothing else, so the address carries the key. You're adding the agent yourself, so it's allowed straight away.</p>
@@ -156,8 +156,7 @@ const ROLE: Record<Role, string> = { manage: "Can manage", do: "Can do tasks", v
 const LASTS: [number, string][] = [
   [1, "Link lasts 1 day"],
   [7, "Link lasts 7 days"],
-  [30, "Link lasts 30 days"],
-  [0, "Link doesn't run out"]
+  [30, "Link lasts 30 days"]
 ];
 
 function Member({ member, view, act }: { member: MemberRow; view: BoardView; act: Act }) {
@@ -238,11 +237,22 @@ export function ShareSheet({ view, act, onClose, connect }: { view: BoardView; a
               }
             />
             <span className="w-grow" />
-            <button type="button" className="primary" onClick={() => void act<{ code: string }>("POST", "/invites", { role, ...(days ? { days } : {}) }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`))}>
+            <button type="button" className="primary" onClick={() => void act<{ code: string }>("POST", "/invites", { role, days }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`))}>
               {copied ? "Copied" : "Copy a new link"}
             </button>
           </div>
-          <p className="w-meta">Each link works for one person, who then gets a link of their own.</p>
+          <p className="w-meta">
+            Each link works for one person, who then gets a link of their own.
+            {view.invites > 0 && (
+              <>
+                {" "}
+                {view.invites === 1 ? "1 link hasn't" : `${view.invites} links haven't`} been used yet.{" "}
+                <button type="button" className="w-inline" onClick={() => void act("POST", "/invites/clear")}>
+                  Take {view.invites === 1 ? "it" : "them"} back
+                </button>
+              </>
+            )}
+          </p>
         </div>
       )}
 

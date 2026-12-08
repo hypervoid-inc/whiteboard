@@ -14,12 +14,13 @@ const INVITE = /^#i\.([1-9A-HJ-NP-Za-km-z]{32})$/;
 const MODE = "wb:mode";
 
 // WHY: a personal link carries its secret after the #, which browsers never send anywhere; it is kept on this device and taken out of the address bar at once
-function arrive(id: string): { secret: string | null; invite: string | null } {
-  const own = SECRET.exec(location.hash)?.[1];
+function arrive(id: string): { secret: string | null; spare: string | null; invite: string | null } {
+  const own = SECRET.exec(location.hash)?.[1] ?? null;
   const invite = INVITE.exec(location.hash)?.[1] ?? null;
-  if (own) remember(id, own);
+  const held = secretOf(id);
+  if (own && !held) remember(id, own);
   if (own || invite) history.replaceState(null, "", location.pathname);
-  return { secret: secretOf(id), invite: invite ? `${id}.${invite}` : null };
+  return { secret: held ?? own, spare: held && own && own !== held ? own : null, invite: invite && !held ? `${id}.${invite}` : null };
 }
 
 function BoardRoute({ id, task }: { id: string; task: string | null }) {
@@ -27,7 +28,7 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
   const [door, setDoor] = useState(() => arrive(id));
   const [sheet, setSheet] = useState<"share" | "connect" | null>(null);
   const [mode, setMode] = useState<"list" | "columns">(() => (localStorage.getItem(MODE) === "columns" ? "columns" : "list"));
-  const { view, detail, gone, act } = useBoard(id, door.invite ? null : door.secret, task);
+  const { view, detail, gone, act, secret } = useBoard(id, door.invite ? null : door.secret, door.spare, task);
 
   useEffect(() => {
     document.title = view ? `${view.title} · Whiteboard` : "Whiteboard";
@@ -47,14 +48,14 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
     [id, navigate]
   );
 
-  if (door.invite) return <Door kind="invite" code={door.invite} onIn={() => setDoor({ secret: secretOf(id), invite: null })} />;
+  if (door.invite) return <Door kind="invite" code={door.invite} onIn={() => setDoor({ secret: secretOf(id), spare: null, invite: null })} />;
   if (!door.secret) return <Notice title="You need your own link" text="A board opens only from a personal link, and this device doesn't have one for it. Ask whoever shared the board to send you a new link." />;
   if (gone) return <Notice title={gone.code === "board_gone" ? "This board is gone" : "Your link was taken back"} text={gone.code === "board_gone" ? "It was deleted, or nobody used it for a long time." : "Someone who manages this board removed your access. Ask them for a new link."} />;
   if (!view) return <div className="wb" style={{ minHeight: "100dvh" }} />;
 
   return (
     <>
-      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={door.secret} act={act} go={go} />
+      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={secret ?? undefined} act={act} go={go} />
       {view.members.some((member) => member.status === "pending") && !sheet && (
         <div className="wb w-float">
           <Joins view={view} act={act} />
@@ -74,9 +75,15 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
   );
 }
 
-function ClaimRoute({ code }: { code: string }) {
+function ClaimRoute({ id }: { id: string }) {
   const [, navigate] = useLocation();
-  return <Door kind="claim" code={code} onIn={(id) => navigate(`/b/${id}`)} />;
+  const [code] = useState(() => {
+    const secret = SECRET.exec(location.hash)?.[1];
+    if (secret) history.replaceState(null, "", location.pathname);
+    return secret ? `${id}.${secret}` : null;
+  });
+  if (!code) return <Notice title="This link can't be used" text="It's missing its second half. Ask your agent to send the whole claim link again." />;
+  return <Door kind="claim" code={code} onIn={(board) => navigate(`/b/${board}`)} />;
 }
 
 export function App() {
@@ -85,7 +92,7 @@ export function App() {
       <Switch>
         <Route path="/" component={Landing} />
         <Route path="/agents" component={Guide} />
-        <Route path="/claim/:code">{(params) => <ClaimRoute code={params.code} />}</Route>
+        <Route path="/claim/:id">{(params) => <ClaimRoute id={params.id} />}</Route>
         <Route path="/b/:id/t/:task">{(params) => <BoardRoute key={params.id} id={params.id} task={params.task} />}</Route>
         <Route path="/b/:id">{(params) => <BoardRoute key={params.id} id={params.id} task={null} />}</Route>
         <Route>

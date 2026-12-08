@@ -1,7 +1,7 @@
 import { bindings, defineConfig, exports } from "cf/config";
 import * as entrypoint from "./src/worker/index.ts" with { type: "cf-worker" };
 
-const WORKER_FIRST = ["/api/*", "/mcp", "/mcp/*", "/b/*", "/claim/*", "/skill.md", "/llms.txt", "/openapi.json"];
+const WORKER_FIRST = ["/api/*", "/mcp", "/b/*", "/claim/*", "/skill.md", "/llms.txt", "/openapi.json"];
 
 export default defineConfig(({ mode }) => {
   const production = (mode ?? "production") === "production";
@@ -22,7 +22,7 @@ export default defineConfig(({ mode }) => {
         ASSETS: bindings.assets(),
         ENVIRONMENT: bindings.text(mode ?? "production")
       },
-      observability: { enabled: true, logs: { enabled: true, invocationLogs: true } }
+      observability: { enabled: true, redactQueryString: true, logs: { enabled: true, invocationLogs: true } }
     }
   };
 });

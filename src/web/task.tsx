@@ -98,15 +98,16 @@ export function TaskPane({ view, detail, id, act, close, open }: { view: BoardVi
       </aside>
     );
 
-  const canDo = view.me.role !== "view";
   const closed = isClosed(row.state);
+  const canDo = view.me.role !== "view";
+  const canEdit = canDo && !closed;
   const list = view.lists.find((one) => one.id === row.list);
   const who = row.holder ?? row.for;
   const path = `/tasks/${row.id}`;
   const edit = (body: object) => void act("PATCH", path, body);
   const run = async (answer: string, text?: string) => {
     setBusy(true);
-    const ok = await act("POST", `${path}/decide`, { answer, ...(text ? { text } : {}) });
+    const ok = await act("POST", `${path}/decide`, { answer, ...(text ? { text } : {}), ...(answer === "approve" ? { version: row.version ?? 0 } : {}) });
     setBusy(false);
     if (ok) setReply("");
   };
@@ -212,7 +213,7 @@ export function TaskPane({ view, detail, id, act, close, open }: { view: BoardVi
                 </span>
               )
             )}
-            {canDo ? (
+            {canEdit ? (
               <button type="button" className="w-fact" onClick={() => dateInput.current?.showPicker()}>
                 {row.due ? due(row.due, true) : <span className="w-dim">Due date</span>}
                 <input ref={dateInput} type="date" className="w-hidden" tabIndex={-1} aria-label="Due date" value={row.due ?? ""} onChange={(event) => edit({ due: event.target.value })} />
@@ -220,7 +221,7 @@ export function TaskPane({ view, detail, id, act, close, open }: { view: BoardVi
             ) : (
               row.due && <span>{due(row.due, true)}</span>
             )}
-            {canDo ? (
+            {canEdit ? (
               <Menu
                 label="Priority"
                 className="w-fact"
@@ -237,7 +238,7 @@ export function TaskPane({ view, detail, id, act, close, open }: { view: BoardVi
           </div>
         </div>
 
-        {canDo ? (
+        {canEdit ? (
           <Editable value={detail?.doneWhen ?? ""} placeholder="Say what done looks like" most={LIMITS.doneWhen} onSave={(done_when) => edit({ done_when })} multiline>
             <p style={{ fontSize: 16 }}>
               <span className="w-dim">Done when </span>

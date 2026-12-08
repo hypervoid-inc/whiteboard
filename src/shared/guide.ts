@@ -59,7 +59,7 @@ export function sections(origin: string): Section[] {
         {
           code: {
             label: "Over HTTP",
-            text: `$ (umask 077; curl -fsS --create-dirs -X POST \\\n    ${origin}/api/v1/boards \\\n    -d title="Pricing page launch" -o ~/.whiteboard/pricing.json)\n\n# what the file now holds\n{ "board": "${origin}/b/9fK2xQ7mAb",\n  "claim": "${origin}/claim/9fK2xQ7mAb.R4tP...",\n  "key":   "wb_live_...",\n  "mcp":   "${origin}/mcp" }`
+            text: `$ (umask 077; curl -fsS --create-dirs -X POST \\\n    ${origin}/api/v1/boards \\\n    -d title="Pricing page launch" -o ~/.whiteboard/pricing.json)\n\n# what the file now holds\n{ "board": "${origin}/b/9fK2xQ7mAb",\n  "claim": "${origin}/claim/9fK2xQ7mAb#R4tP...",\n  "key":   "wb_live_...",\n  "mcp":   "${origin}/mcp" }`
           }
         },
         { p: "The claim link works once. Whoever opens it first owns the board, gets a link of their own, and can approve. Send it to your person and nowhere else." },
@@ -134,7 +134,7 @@ export function sections(origin: string): Section[] {
               ["Lease", `${LIMITS.leaseSeconds / 60} minutes, renewed by your calls on that task`],
               ["New boards", `${LIMITS.boardsPerHour} an hour from one network. A board no person opens is deleted after ${LIMITS.unopenedDays} days`],
               ["Board", `${LIMITS.openTasks} open tasks, ${LIMITS.lists} lists, ${LIMITS.agents} agents. A board nobody touches for ${LIMITS.idleDays} days is deleted`],
-              ["Task", `Title ${LIMITS.title} characters, post ${LIMITS.post.toLocaleString("en-US")}, ${LIMITS.blockedBy} tasks it can wait on`],
+              ["Task", `Title ${LIMITS.title} characters, post ${LIMITS.post.toLocaleString("en-US")}, ${LIMITS.posts} posts, ${LIMITS.blockedBy} tasks it can wait on`],
               ["Names", `${LIMITS.name} plain characters`]
             ]
           }
@@ -151,7 +151,7 @@ export function sections(origin: string): Section[] {
               ["Markdown", "Add `.md` to a board or task address, or send `Accept: text/markdown`, with your key"],
               ["HTTP", "Every tool is a plain call under `/api/v1` with `Authorization: Bearer` and your key"],
               ["OpenAPI", "The whole HTTP API, at `/openapi.json`"],
-              ["Chat apps", "A person can make a connector address on the board for apps that take an MCP address and nothing else"]
+              ["Chat apps", "A person can make a connector address on the board, for apps that take an MCP address and nothing else"]
             ]
           }
         }

@@ -33,6 +33,7 @@ const toolResult = (body: unknown) => ({ content: [{ type: "text", text: JSON.st
 // WHY: a stateless server, one JSON answer per POST, so it runs anywhere a Worker does and any client that speaks streamable HTTP can use it
 export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: string): Promise<Response> {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+  if (Number(request.headers.get("content-length") ?? 0) > BODY_LIMIT) return fail(null, -32600, "Send at most 256 KB.", 413);
   const raw = await request.text();
   if (raw.length > BODY_LIMIT) return fail(null, -32600, "Send at most 256 KB.", 413);
   let message: unknown;

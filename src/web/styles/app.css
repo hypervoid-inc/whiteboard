@@ -301,3 +301,4 @@ body { overflow-wrap: break-word; }
 .wb .w-t.is-wrap span { white-space: normal; }
 .wb .w-row .w-t button.w-edit { width: auto; align-self: flex-start; }
 .wb [hidden] { display: none !important; }
+.wb button.w-inline { display: inline; height: auto; padding: 0; border-radius: 0; background: none; box-shadow: none; color: var(--accent-ink); font: inherit; text-decoration: underline; text-underline-offset: 3px; }

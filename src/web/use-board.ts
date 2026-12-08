@@ -20,12 +20,18 @@ export class BoardStore {
   #retry = 1000;
   #alive = false;
   #task: string | null = null;
-  readonly token: string | null;
+  #spare: string | null;
+  secret: string | null;
+  token: string | null;
 
+  // WHY: a link someone sends you never replaces the one this device already holds; it is only tried when yours has stopped working
   constructor(
     readonly id: string,
-    readonly secret: string | null
+    secret: string | null,
+    spare: string | null = null
   ) {
+    this.secret = secret;
+    this.#spare = spare;
     this.token = secret ? personToken(id, secret) : null;
   }
 
@@ -44,7 +50,7 @@ export class BoardStore {
   start() {
     if (!this.token || this.#alive) return;
     this.#alive = true;
-    this.#connect();
+    void this.#connect();
     this.#beat = setInterval(() => this.#socket?.readyState === WebSocket.OPEN && this.#socket.send("ping"), 30_000);
     document.addEventListener("visibilitychange", this.#seen);
   }
@@ -61,8 +67,20 @@ export class BoardStore {
     if (document.visibilityState === "visible") void this.refresh();
   };
 
-  #connect() {
-    const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/v1/live`, ["wb", this.token!]);
+  #again() {
+    if (!this.#alive) return;
+    this.#timer = setTimeout(() => void this.#connect(), this.#retry);
+    this.#retry = Math.min(this.#retry * 2, 30_000);
+  }
+
+  async #connect() {
+    const ticket = await api<{ ticket: string }>("POST", "/live", undefined, this.token).catch(() => null);
+    if (!this.#alive) return;
+    if (!ticket) {
+      void this.refresh();
+      return this.#again();
+    }
+    const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/v1/live?board=${this.id}&ticket=${ticket.ticket}`);
     this.#socket = socket;
     socket.addEventListener("open", () => {
       this.#retry = 1000;
@@ -74,8 +92,7 @@ export class BoardStore {
     socket.addEventListener("close", () => {
       if (!this.#alive || this.#socket !== socket) return;
       void this.refresh();
-      this.#timer = setTimeout(() => this.#connect(), this.#retry);
-      this.#retry = Math.min(this.#retry * 2, 30_000);
+      this.#again();
     });
   }
 
@@ -93,7 +110,7 @@ export class BoardStore {
     if (this.#alive && this.#task === task) this.#set({ detail });
   }
 
-  refresh = async () => {
+  refresh = async (): Promise<void> => {
     if (!this.token || !this.secret) return;
     try {
       const view = await api<BoardView>("GET", "/board", undefined, this.token);
@@ -103,11 +120,16 @@ export class BoardStore {
       await this.#load();
     } catch (error) {
       if (!(error instanceof Refused) || !this.#alive) return;
-      if (error.code === "key_revoked" || error.code === "board_gone") {
-        forget(this.id);
-        this.stop();
-        this.#set({ gone: error });
+      if (error.code !== "key_revoked" && error.code !== "board_gone") return;
+      forget(this.id);
+      if (error.code === "key_revoked" && this.#spare) {
+        this.secret = this.#spare;
+        this.token = personToken(this.id, this.#spare);
+        this.#spare = null;
+        return this.refresh();
       }
+      this.stop();
+      this.#set({ gone: error });
     }
   };
 
@@ -123,12 +145,12 @@ export class BoardStore {
   };
 }
 
-export function useBoard(id: string, secret: string | null, task: string | null) {
-  const store = useMemo(() => new BoardStore(id, secret), [id, secret]);
+export function useBoard(id: string, secret: string | null, spare: string | null, task: string | null) {
+  const store = useMemo(() => new BoardStore(id, secret, spare), [id, secret, spare]);
   useEffect(() => {
     store.start();
     return () => store.stop();
   }, [store]);
   useEffect(() => store.select(task), [store, task]);
-  return { ...useSyncExternalStore(store.subscribe, store.snapshot), act: store.act, token: store.token };
+  return { ...useSyncExternalStore(store.subscribe, store.snapshot), act: store.act, secret: store.secret };
 }

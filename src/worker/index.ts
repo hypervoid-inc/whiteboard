@@ -22,8 +22,7 @@ function unlisted(response: Response): Response {
 
 const app = new Hono<{ Bindings: Env }>()
   .route("/api/v1", api)
-  .all("/mcp", (c) => mcp(c.req.raw, c.executionCtx as unknown as ExecutionContext))
-  .all("/mcp/k/:key", (c) => mcp(c.req.raw, c.executionCtx as unknown as ExecutionContext, c.req.param("key")))
+  .all("/mcp", (c) => mcp(c.req.raw, c.executionCtx as unknown as ExecutionContext, c.req.query("key")))
   .get("/skill.md", (c) => text(skillMarkdown(new URL(c.req.url).origin)))
   .get("/llms.txt", (c) => text(llmsText(new URL(c.req.url).origin), "text/plain; charset=utf-8"))
   .get("/openapi.json", (c) => c.json(openapi(new URL(c.req.url).origin), 200, { "Cache-Control": "public, max-age=300" }))

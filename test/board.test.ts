@@ -1,3 +1,4 @@
+import { runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KEY_PREFIX, personToken, type BoardView, type TaskDetail } from "../src/shared/contract.ts";
@@ -75,7 +76,8 @@ describe("what an agent may do", () => {
     await call(ines, "decide", { id, answer: "changes", text: "Add the refund question" });
     await call(builder, "read", { id });
     await call(builder, "settle", { id, lease: taken.lease.epoch, state: "done", result: "Ten questions answered", checked: "Read it through" });
-    await call(ines, "decide", { id, answer: "approve" });
+    expect(await call(ines, "decide", { id, answer: "approve", version: 1 })).toMatchObject({ error: { code: "moved_on" } });
+    await call(ines, "decide", { id, answer: "approve", version: 2 });
     const detail = (await call(ines, "read", { id })) as unknown as TaskDetail;
     expect(detail.task.state).toBe("done");
     expect(detail.approval).toMatchObject({ by: { name: "Ines", kind: "person" }, version: 2 });
@@ -115,6 +117,41 @@ describe("what an agent may do", () => {
   });
 });
 
+describe("what stays shut", () => {
+  it("kills the unused links of someone who is removed", async () => {
+    const { stub, call, ines, id } = await board();
+    const first = await call(ines, "invite", { role: "manage", days: 7 });
+    const kofi = personToken(id, ((await stub.invited(first.code, "Kofi")) as { secret: string }).secret);
+    const spare = await call(kofi, "invite", { role: "manage", days: 30 });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    await call(ines, "member_remove", { id: view.members.find((member) => member.name === "Kofi")!.id });
+    expect(await stub.invited(spare.code, "Kofi again")).toMatchObject({ error: { code: "not_allowed" } });
+  });
+
+  it("never widens what an agent sees when its last list is removed", async () => {
+    const { stub, call, ines } = await board();
+    const scratch = await call(ines, "list_add", { name: "Scratch" });
+    const secret = await call(ines, "add", { title: "Payroll numbers" });
+    const { code } = await call(ines, "connect", { where: "terminal", lists: [scratch.id] });
+    const { key } = (await stub.join(code, "Scout")) as { key: string };
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    await call(ines, "join_answer", { id: view.members.find((member) => member.name === "Scout")!.id, allow: true });
+    await call(ines, "list_remove", { id: scratch.id });
+    expect(await call(key, "find")).toMatchObject({ tasks: [] });
+    expect(await call(key, "read", { id: secret.id })).toMatchObject({ error: { code: "not_found" } });
+  });
+});
+
+describe("what a stranger costs", () => {
+  it("stores nothing for a board id nobody made a board at", async () => {
+    const stub = exports.Board.getByName(boardId());
+    expect(await stub.call(personToken("x".repeat(10), "y".repeat(32)), "view")).toMatchObject({ error: { code: "board_gone" } });
+    expect(await stub.claim("nope")).toMatchObject({ error: { code: "board_gone" } });
+    const tables = await runInDurableObject(stub, (_board, state) => state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray());
+    expect(tables).toEqual([]);
+  });
+});
+
 describe("how work moves", () => {
   it("keeps a task blocked until what it waits on is done, then tells the agents waiting", async () => {
     const { call, builder, ines } = await board();
@@ -129,12 +166,31 @@ describe("how work moves", () => {
     expect(await call(ines, "edit", { id: first.id, blocked_by: [second.id] })).toMatchObject({ error: { code: "cycle" } });
   });
 
-  it("stops agents when a person pauses the board", async () => {
+  it("stops agents starting anything when a person pauses the board, but lets them land what they hold", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const { call, builder, ines } = await board();
+    const held = await call(ines, "add", { title: "Half done" });
     const { id } = await call(ines, "add", { title: "Anything" });
+    const taken = await call(builder, "take", { id: held.id });
     await call(ines, "board_edit", { paused: true });
     expect(await call(builder, "take", { id })).toMatchObject({ error: { code: "not_allowed" } });
     expect(await call(builder, "since", { since: "evt_0" })).toMatchObject({ stop: true });
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    expect(await call(builder, "settle", { id: held.id, lease: taken.lease.epoch, state: "done", result: "Finished", checked: "Ran it" })).toMatchObject({ ok: true });
+  });
+
+  it("calls a plan done only when every step is, and holds its steps until what the plan waits on is done", async () => {
+    const { call, builder, ines } = await board();
+    const gate = await call(ines, "add", { title: "Legal sign-off" });
+    const plan = await call(ines, "add", { title: "Launch", blocked_by: [gate.id], plan: [{ title: "Freeze copy" }, { title: "Ship" }] });
+    const after = await call(ines, "add", { title: "Tell support", blocked_by: [plan.id] });
+    expect(await call(builder, "take", { id: plan.steps[0] })).toMatchObject({ error: { code: "not_allowed" } });
+    await call(ines, "decide", { id: gate.id, answer: "done" });
+    await call(ines, "decide", { id: plan.steps[0], answer: "done" });
+    await call(ines, "decide", { id: plan.id, answer: "stop" });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    expect(view.tasks.find((task) => task.id === plan.id)!.state).toBe("stopped");
+    expect(view.tasks.find((task) => task.id === after.id)!.state).toBe("blocked");
   });
 
   it("lets someone who can only view read but not change", async () => {

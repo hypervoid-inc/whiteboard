@@ -80,11 +80,15 @@ export const api = new Hono<{ Bindings: Env }>()
     if ((c.req.header("accept") ?? "").includes("json")) return say({ key: got.key, board: got.board, mcp: `${new URL(c.req.url).origin}/mcp`, next: "Tell your person you're ready. Your first call works once they allow you." });
     return c.text(`${got.key}\n`, 200, { "Cache-Control": "no-store" });
   })
+  .post("/live", async (c) => {
+    const token = bearer(c.req.raw);
+    if (!token || isAgent(token)) return say(NO_KEY);
+    return say(await call(ctxOf(c), token, "ticket"));
+  })
   .get("/live", async (c) => {
-    const offered = (c.req.header("sec-websocket-protocol") ?? "").split(",").map((part) => part.trim());
-    const token = offered.find((part) => boardOf(part));
-    if (c.req.header("upgrade") !== "websocket" || !token || isAgent(token)) return say(NO_KEY);
-    return stubOf(ctxOf(c), boardOf(token)!).fetch(new Request(c.req.url, { headers: { Upgrade: "websocket", "X-Whiteboard-Token": token, "Sec-WebSocket-Protocol": "wb" } }));
+    const board = c.req.query("board") ?? "";
+    if (c.req.header("upgrade") !== "websocket" || !boardOf(personToken(board, "x"))) return say(NO_KEY);
+    return stubOf(ctxOf(c), board).fetch(new Request(c.req.url, { headers: { Upgrade: "websocket" } }));
   })
   .get("/board", op("view"))
   .patch("/board", op("board_edit"))
@@ -106,6 +110,7 @@ export const api = new Hono<{ Bindings: Env }>()
   .patch("/lists/:id", op("list_edit", id))
   .delete("/lists/:id", op("list_remove", id))
   .post("/invites", op("invite"))
+  .post("/invites/clear", op("invites_clear"))
   .post("/agents", op("connect"))
   .post("/joins/:id", op("join_answer", id))
   .patch("/members/:id", op("member_edit", id))

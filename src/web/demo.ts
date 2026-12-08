@@ -45,6 +45,7 @@ export const DEMO_VIEW: BoardView = {
   ],
   tasks,
   closed: { done: 3, failed: 1, stopped: 0 },
+  invites: 0,
   cursor: 3381
 };
 

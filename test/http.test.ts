@@ -32,7 +32,7 @@ const said = (result: Said) => JSON.parse(result.content[0].text) as Said;
 async function agentBoard() {
   const made = await http("/api/v1/boards", { form: { title: "Pricing page launch", name: "Builder" } });
   const key = made.body.key as string;
-  const code = (made.body.claim as string).split("/claim/")[1]!;
+  const code = (made.body.claim as string).split("/claim/")[1]!.replace("#", ".");
   const claimed = await http("/api/v1/claim", { json: { code, name: "Ines" } });
   return { key, code, person: personToken(claimed.body.id, claimed.body.secret), made: made.body };
 }
@@ -94,7 +94,7 @@ describe("over MCP", () => {
   it("works from a connector address that carries the key, for apps that take nothing else", async () => {
     const { person } = await agentBoard();
     const connector = await http("/api/v1/agents", { token: person, json: { where: "chat", name: "Reviewer" } });
-    const tools = await rpc("tools/list", {}, undefined, `/mcp/k/${connector.body.key}`);
+    const tools = await rpc("tools/list", {}, undefined, `/mcp?key=${connector.body.key}`);
     expect(tools.tools).toHaveLength(10);
   });
 });

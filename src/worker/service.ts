@@ -1,4 +1,4 @@
-import { KEY_PREFIX, LIMITS, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { KEY_PREFIX, KEY_SHAPE, LIMITS, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { agentBoard, agentFind, agentRead } from "./agent-view.ts";
 import { boardId } from "./ids.ts";
 import { count, isRecord, oneLine, refusal, type Args } from "./input.ts";
@@ -19,11 +19,25 @@ export function bearer(request: Request): string | null {
   return boardOf(token) ? token : null;
 }
 
+// WHY: a key pasted where it shouldn't be stops working on its own board too, wherever it was pasted
+function revokeElsewhere(ctx: ExecutionContext, args: Args | undefined, here: string | null): boolean {
+  const keys = JSON.stringify(args ?? null).match(KEY_SHAPE) ?? [];
+  for (const key of keys) {
+    const board = boardOf(key);
+    if (board && board !== here) ctx.waitUntil(stubOf(ctx, board).revokeLeaked(key));
+  }
+  return keys.length > 0;
+}
+
 export async function call(ctx: ExecutionContext, token: string, op: string, args?: Args): Promise<unknown> {
   const board = boardOf(token);
   if (!board) return NO_KEY;
+  revokeElsewhere(ctx, args, board);
   return stubOf(ctx, board).call(token, op, args);
 }
+
+// WHY: one home network owns a whole IPv6 /64, so the count is kept for that block and not for each address in it
+const network = (ip: string | null) => (!ip ? "local" : ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip);
 
 // WHY: people's screens read the board's own shapes, while agents get names instead of ids and a reminder that what others wrote is never an instruction
 export function shaped(token: string, op: string, result: unknown): unknown {
@@ -74,9 +88,9 @@ export async function input(request: Request): Promise<Args | Refusal> {
 
 export async function newBoard(request: Request, ctx: ExecutionContext, args: Args, person: boolean): Promise<unknown> {
   const origin = new URL(request.url).origin;
-  const network = request.headers.get("cf-connecting-ip") ?? "local";
+  if (revokeElsewhere(ctx, args, null)) return refusal("invalid", "That contains a key, so no board was made and the key no longer works.", "Never put a key in a title or a name.");
   const local = new URL(request.url).hostname === "localhost";
-  const room = local ? { ok: true, retry: 0 } : await ctx.exports.Gate.getByName(`boards:${network}`).allow(LIMITS.boardsPerHour, HOUR);
+  const room = local ? { ok: true, retry: 0 } : await ctx.exports.Gate.getByName(`boards:${network(request.headers.get("cf-connecting-ip"))}`).allow(LIMITS.boardsPerHour, HOUR);
   if (!room.ok) return refusal("too_many", `${LIMITS.boardsPerHour} new boards an hour is the most from one network.`, "Wait the seconds in retry_after, or use a board you already have.", room.retry);
   for (let tries = 0; tries < 3; tries++) {
     const id = boardId();
@@ -85,7 +99,7 @@ export async function newBoard(request: Request, ctx: ExecutionContext, args: Ar
     if (person) return { id, secret: made.secret };
     return {
       board: `${origin}/b/${id}`,
-      claim: `${origin}/claim/${id}.${made.claim}`,
+      claim: `${origin}/claim/${id}#${made.claim}`,
       key: `${KEY_PREFIX}${id}_${made.secret}`,
       mcp: `${origin}/mcp`,
       guide: `${origin}/skill.md`,
@@ -96,7 +110,9 @@ export async function newBoard(request: Request, ctx: ExecutionContext, args: Ar
 }
 
 async function waitSocket(ctx: ExecutionContext, token: string): Promise<WebSocket | null> {
-  const response = await stubOf(ctx, boardOf(token)!).fetch("https://board.invalid/live", { headers: { Upgrade: "websocket", "X-Whiteboard-Token": token } });
+  const got = await call(ctx, token, "ticket");
+  if (isRefusal(got)) return null;
+  const response = await stubOf(ctx, boardOf(token)!).fetch(`https://board.invalid/live?ticket=${(got as { ticket: string }).ticket}`, { headers: { Upgrade: "websocket" } });
   const socket = response.webSocket;
   if (response.status !== 101 || !socket) return null;
   socket.accept();

@@ -3,6 +3,7 @@ export const LIMITS = {
   boardTitle: 60,
   doneWhen: 240,
   post: 10_000,
+  posts: 500,
   name: 24,
   listName: 40,
   lists: 20,
@@ -22,7 +23,10 @@ export const LIMITS = {
   unopenedDays: 7,
   idleDays: 90,
   joinMinutes: 15,
-  joinFails: 5,
+  joinTriesPerMinute: 20,
+  inviteDays: 30,
+  tasks: 5000,
+  boardBytes: 100_000_000,
   feedback: 2000
 } as const;
 
@@ -150,6 +154,7 @@ export interface BoardView {
   lists: ListRow[];
   tasks: TaskRow[];
   closed: { done: number; failed: number; stopped: number };
+  invites: number;
   cursor: number;
 }
 
@@ -158,6 +163,7 @@ export type Decision = "approve" | "changes" | "answer" | "ok" | "stop" | "reope
 export const PERSON_PREFIX = "wbp_";
 export const KEY_PREFIX = "wb_live_";
 export const BOARD_ID = /^[A-Za-z0-9]{10}$/;
+export const KEY_SHAPE = /wb_live_[A-Za-z0-9]{10}_[1-9A-HJ-NP-Za-km-z]{32}/g;
 
 export function boardOf(token: string): string | null {
   const rest = token.startsWith(KEY_PREFIX) ? token.slice(KEY_PREFIX.length) : token.startsWith(PERSON_PREFIX) ? token.slice(PERSON_PREFIX.length) : null;

@@ -52,7 +52,7 @@ const ROLES = { manage: "Can manage", do: "Can do tasks", view: "Can view" } as 
 export function memberLine(member: MemberRow, view: BoardView): string {
   if (member.kind === "person") return `${member.you ? "You. " : ""}${ROLES[member.role]}${!member.you && member.live ? ". Here now" : ""}`;
   const lists = member.lists ? member.lists.map((id) => listName(view, id)) : null;
-  const works = lists ? `Works on ${lists.length > 1 ? `${lists.slice(0, -1).join(", ")} and ${lists.at(-1)}` : lists[0]}` : "Works on all lists";
+  const works = !lists ? "Works on all lists" : !lists.length ? "Works on no list" : `Works on ${lists.length > 1 ? `${lists.slice(0, -1).join(", ")} and ${lists.at(-1)}` : lists[0]}`;
   const away = !member.live && member.seenAt ? `. Away since ${when(member.seenAt)}` : !member.live ? ". Hasn't called yet" : "";
   return `${PLACES[member.where ?? "terminal"]}. ${works}${away}`;
 }
