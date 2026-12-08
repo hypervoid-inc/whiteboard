@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { LIMITS, TINTS, personToken, type BoardView, type TaskDetail, type TaskRow } from "../shared/contract.ts";
-import { known, myName, toast } from "./api.ts";
+import { isSaved, known, markSaved, myName, once, toast } from "./api.ts";
+import { askToNotify, needing, notNow, notifyAsked } from "./notify.ts";
+import { qr } from "./qr.ts";
 import { Joins } from "./sheets.tsx";
-import { TaskPane } from "./task.tsx";
-import { Dot, Face, Icon, LookPicker, Mark, Menu, Popover, Ring, Segmented, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import { TaskPane, type Fetcher } from "./task.tsx";
+import { Dot, Face, Icon, LookPicker, Mark, Menu, Popover, Ring, Segmented, Sheet, SheetHead, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
-import { actionOf, clock, due, groupOf, lineOf, listName, when, type Group } from "./words.ts";
+import { actionOf, clock, due, groupOf, lineOf, listName, onList, when, type Group } from "./words.ts";
 
 export interface BoardProps {
   view: BoardView;
@@ -16,6 +18,7 @@ export interface BoardProps {
   demo?: boolean;
   act: Act;
   ask: (asking: Asking) => void;
+  fetcher?: Fetcher;
   go: (to: { task?: string | null; mode?: "list" | "columns"; home?: true; board?: string; sheet?: "share" | "connect"; fresh?: true }) => void;
 }
 
@@ -51,7 +54,29 @@ function faces(task: TaskRow, kids: TaskRow[]) {
   );
 }
 
-export function BoardScreen({ view, detail, selected, mode, secret, demo, act, ask, go }: BoardProps) {
+function QrCode({ text }: { text: string }) {
+  const grid = qr(text);
+  const size = grid.length + 8;
+  return (
+    <svg className="w-qr" viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges" role="img" aria-label="QR code of your link">
+      <rect width={size} height={size} fill="#fff" />
+      <path d={grid.flatMap((row, y) => row.map((dark, x) => (dark ? `M${x + 4} ${y + 4}h1v1h-1z` : ""))).join("")} fill="#1c1917" />
+    </svg>
+  );
+}
+
+const SHORTCUTS: [string, string][] = [
+  ["N", "Add a task"],
+  ["↑ ↓ or J K", "Move between tasks"],
+  ["Enter", "Move into the open task"],
+  ["Esc", "Close the task, or leave a box"],
+  ["⌘K", "Search"],
+  ["?", "These shortcuts"]
+];
+
+const QUIET_MS = 5 * 60_000;
+
+export function BoardScreen({ view, detail, selected, mode, secret, demo, act, ask, fetcher, go }: BoardProps) {
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [showClosed, setShowClosed] = useState(false);
@@ -62,6 +87,20 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
   const findInput = useRef<HTMLInputElement>(null);
   const [copied, copy] = useCopied();
   const canDo = view.me.role !== "view";
+  const [searching, setSearching] = useState(false);
+  const [sheet, setSheet] = useState<"phone" | "keys" | null>(null);
+  const [saved, setSaved] = useState(() => demo || isSaved(view.id));
+  const [asked, setAsked] = useState(() => demo || notifyAsked());
+  const [welcome, setWelcome] = useState(() => (demo ? null : once(`wb:welcome:${view.id}`).value));
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const beat = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(beat);
+  }, []);
+  const keepLink = () => {
+    markSaved(view.id);
+    setSaved(true);
+  };
 
   const kids = useMemo(() => {
     const map = new Map<string, TaskRow[]>();
@@ -71,7 +110,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
 
   const shown = useMemo(() => {
     const words = query.trim().toLowerCase();
-    return view.tasks.filter((task) => (!task.parent || task.state === "needs-person" || task.need === "ok") && (!tag || task.list === tag) && (!words || task.title.toLowerCase().includes(words)));
+    return view.tasks.filter((task) => onList(task) && (!tag || task.list === tag) && (!words || task.title.toLowerCase().includes(words)));
   }, [view.tasks, tag, query]);
 
   const groups = useMemo(() => {
@@ -98,7 +137,15 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         event.preventDefault();
         const at = selected ? order.indexOf(selected) : -1;
         const down = event.key === "ArrowDown" || event.key === "j";
-        go({ task: order[at < 0 ? 0 : (at + (down ? 1 : order.length - 1)) % order.length]! });
+        const next = order[at < 0 ? 0 : (at + (down ? 1 : order.length - 1)) % order.length]!;
+        go({ task: next });
+        requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-task="${next}"]`)?.focus({ preventScroll: false }));
+      } else if (event.key === "Enter" && selected && event.target instanceof HTMLElement && event.target.dataset.task === selected) {
+        event.preventDefault();
+        document.getElementById("task")?.focus();
+      } else if (plain && event.key === "?") {
+        event.preventDefault();
+        setSheet("keys");
       } else if (event.key === "Escape" && !document.querySelector("dialog[open], .w-pop")) {
         if (typing && event.target instanceof HTMLElement) event.target.blur();
         else if (query) setQuery("");
@@ -119,18 +166,19 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
     const text = title.trim();
     if (!text) return;
     setTitle("");
-    await act("POST", "/tasks", { title: text.slice(0, LIMITS.title), ...(tag ? { list: tag } : {}) });
+    const made = await act("POST", "/tasks", { title: text.slice(0, LIMITS.title), ...(tag ? { list: tag } : {}) });
+    if (!made) setTitle((current) => current || text);
   }
 
   async function loadEarlier() {
     const all: TaskRow[] = [];
-    let since: string | undefined;
-    for (let page = 0; page < 10; page++) {
-      const got = await act<{ tasks: TaskRow[]; next?: string }>("GET", `/tasks?state=done,failed,stopped${since ? `&since=${since}` : ""}`);
+    let page: string | undefined;
+    for (let turn = 0; turn < 10; turn++) {
+      const got = await act<{ tasks: TaskRow[]; next_page?: string }>("GET", `/tasks?state=done,failed,stopped${page ? `&page=${page}` : ""}`);
       if (!got) break;
       all.push(...got.tasks);
-      if (!got.next) break;
-      since = got.next;
+      if (!got.next_page) break;
+      page = got.next_page;
     }
     const today = new Set(view.tasks.map((task) => task.id));
     setEarlier(all.filter((task) => !today.has(task.id) && !task.parent).sort((a, b) => (b.closedAt ?? 0) - (a.closedAt ?? 0)));
@@ -144,7 +192,9 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
     { label: "New board", run: () => go({ fresh: true }) }
   ];
   const moreMenu: (MenuItem | "line")[] = [
-    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => (copy(link), toast("Your link is on your clipboard. Keep it somewhere safe.")) }]),
+    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe.")) }, { label: "Open on your phone", run: () => setSheet("phone") }]),
+    ...(canDo && view.lists.length < 2 ? [{ label: "New list", run: () => setNaming("list") }] : []),
+    { label: mode === "columns" ? "Show as a list" : "Show as columns", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) },
     ...(demo ? [] : [{
       label: "Copy board as Markdown",
       run: () =>
@@ -160,17 +210,25 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
           { label: "Review agents' work", on: view.review, run: () => void act("PATCH", "/board", { review: !view.review }) },
           { label: view.paused ? "Let agents work again" : "Pause all agents", run: () => void act("PATCH", "/board", { paused: !view.paused }) },
           ...(demo ? [] : ["line" as const]),
+          ...(demo ? [] : [{ label: "Keyboard shortcuts", hint: "?", run: () => setSheet("keys") }, "line" as const]),
           ...(demo ? [] : [{ label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it goes for good, for everyone. This can't be undone.`, yes: "Delete board", run: () => void act("DELETE", "/board").then(() => go({ home: true })) }) }])
         ] as (MenuItem | "line")[])
       : [])
   ];
 
+  async function tick(task: TaskRow) {
+    const ok = await act("POST", `/tasks/${task.id}/decide`, { answer: "done" });
+    if (ok) toast(`"${task.title}" is done.`, { label: "Undo", run: () => void act("POST", `/tasks/${task.id}/decide`, { answer: "reopen" }) });
+  }
+
   const row = (task: TaskRow) => {
     const action = actionOf(task);
     const children = kids.get(task.id) ?? [];
+    const tickable = canDo && !task.plan && !task.need && (task.state === "open" || (task.state === "working" && (!task.holder || task.holder.id === view.me.id)));
     return (
+      <div className="w-row-wrap" key={task.id}>
       <a
-        key={task.id}
+        data-task={task.id}
         className={`w-task${task.id === selected ? " is-sel" : ""}`}
         href={`/b/${view.id}/t/${task.id}`}
         aria-current={task.id === selected ? "true" : undefined}
@@ -204,6 +262,8 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         {action && canDo && <span className="button small">{action}</span>}
         {faces(task, children) ?? (action && canDo ? <span className="w-face is-empty" aria-hidden="true" /> : null)}
       </a>
+      {tickable && <button type="button" className="w-check" aria-label={`Mark "${task.title}" done`} data-tip="Done" onClick={() => void tick(task)} />}
+      </div>
     );
   };
 
@@ -247,6 +307,84 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
       </article>
     );
   };
+
+  const quiet = view.members
+    .filter((member) => member.kind === "agent" && member.status === "active" && !member.live && now - (member.seenAt ?? 0) > QUIET_MS)
+    .map((member) => ({ member, waiting: view.tasks.filter((task) => (task.holder?.id === member.id && task.state === "working") || (task.for?.id === member.id && task.state === "open")) }))
+    .filter((one) => one.waiting.length > 0);
+  const nudge = () => `Carry on with my Whiteboard tasks on "${view.title}". Find what's for you with wb_tasks_find, do it, and wait with wb_task_wait until it says idle. The guide: ${location.origin}/skill.md`;
+  const needs = needing(view).length;
+  const agents = view.members.filter((member) => member.kind === "agent" && member.status === "active");
+  const notices = [
+    ...(canDo && view.members.some((member) => member.status === "pending") ? [<Joins key="joins" view={view} act={act} />] : []),
+    ...(!demo && welcome && welcome !== "done"
+      ? [
+          <div className="w-task w-strip" key="welcome">
+            <span className="w-t is-wrap">
+              <strong>{welcome} made this board for you</strong>
+              <span>Tasks an agent adds wait for your OK before other agents can take them, and its questions wait for your answer.</span>
+            </span>
+            <span className="w-pair">
+              <button type="button" className="small" onClick={() => (once(`wb:welcome:${view.id}`).done(), setWelcome("done"))}>
+                Got it
+              </button>
+            </span>
+          </div>
+        ]
+      : []),
+    ...quiet.map(({ member, waiting }) => (
+      <div className="w-task w-strip" key={`quiet-${member.id}`}>
+        <Face who={member} tip={false} />
+        <span className="w-t is-wrap">
+          <strong>{member.name} isn't listening</strong>
+          <span>
+            {waiting.length === 1 ? `"${waiting[0]!.title}" waits for it.` : `${waiting.length} tasks wait for it.`} Paste it a prompt to carry on.
+          </span>
+        </span>
+        <span className="w-pair">
+          <button type="button" className="small" onClick={() => void navigator.clipboard.writeText(nudge()).then(() => toast(`Copied. Paste it to ${member.name}.`))}>
+            Copy a prompt
+          </button>
+        </span>
+      </div>
+    )),
+    ...(!asked && needs > 0 && "Notification" in window
+      ? [
+          <div className="w-task w-strip" key="notify">
+            <span className="w-t is-wrap">
+              <strong>Get a notification when something needs you</strong>
+              <span>Agents work while you're elsewhere. This browser can tell you when one asks for you.</span>
+            </span>
+            <span className="w-pair">
+              <button type="button" className="small ghost" onClick={() => (notNow(), setAsked(true))}>
+                Not now
+              </button>
+              <button type="button" className="small" onClick={() => void askToNotify().then(() => setAsked(true))}>
+                Turn on
+              </button>
+            </span>
+          </div>
+        ]
+      : []),
+    ...(!demo && secret && !fresh && !saved
+      ? [
+          <div className="w-task w-strip" key="save">
+            <span className="w-t is-wrap">
+              <strong>Save your link</strong>
+              <span>It's the only way back into this board, from this device or any other.</span>
+            </span>
+            <span className="w-pair">
+              <button type="button" className="small ghost" onClick={() => setSheet("phone")}>
+                Open on your phone
+              </button>
+              <button type="button" className="small" onClick={() => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe."))}>
+                Copy link
+              </button>
+            </span>
+          </div>
+        ]
+      : [])
+  ];
 
   return (
     <div className={`wb w-app${selected ? " on-task" : ""}${demo ? " is-embed" : ""}${mode === "columns" ? " is-columns" : ""}`}>
@@ -301,6 +439,9 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
               Agents are paused
             </span>
           ))}
+        <button type="button" className="icon ghost w-only-phone" aria-label="Search tasks" onClick={() => setSearching(!searching)}>
+          <Icon name="search" />
+        </button>
         <label className="w-find w-hide-phone">
           <Icon name="search" size={16} />
           <input ref={findInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or jump to" aria-label="Search tasks" onKeyDown={(event) => event.key === "Enter" && shown[0] && go({ task: shown[0].id })} />
@@ -317,11 +458,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         <Menu label="Board menu" className="icon ghost" align="right" items={moreMenu} button={<Icon name="dots" />} />
       </header>
 
-      {canDo && view.members.some((member) => member.status === "pending") && (
-        <div className="w-notice">
-          <Joins view={view} act={act} />
-        </div>
-      )}
+      {notices.length > 0 && <div className="w-notice">{notices}</div>}
 
       <div className="w-body">
         {mode === "columns" && !fresh ? (
@@ -340,18 +477,22 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
           <main className="w-list" style={fresh ? { paddingTop: 48 } : undefined}>
             {fresh && secret && (
               <section className="w-sheet w-ready">
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <h1>Your board is ready</h1>
-                  <p className="w-dim">This link is the only way back in. It's hidden here and already gone from the address bar.</p>
-                </div>
-                <div className="w-field">
-                  <span className="w-mono">
-                    {location.host}/b/{view.id}#{"•".repeat(22)}
-                  </span>
-                  <button type="button" className="small primary" onClick={() => copy(link)}>
-                    {copied ? "Copied" : "Copy link"}
-                  </button>
-                </div>
+                <h1>Your board is ready</h1>
+                <label className="w-field w-big">
+                  <input
+                    className="w-bare"
+                    defaultValue={view.title === "Untitled board" ? "" : view.title}
+                    maxLength={LIMITS.boardTitle}
+                    placeholder="Name this board"
+                    aria-label="Board name"
+                    autoFocus={!demo}
+                    onKeyDown={(event) => event.key === "Enter" && (event.currentTarget.closest("section")?.querySelector<HTMLInputElement>("input[aria-label='Your name']")?.focus(), event.preventDefault())}
+                    onBlur={(event) => {
+                      const next = event.target.value.trim();
+                      if (next && next !== view.title) void act("PATCH", "/board", { title: next });
+                    }}
+                  />
+                </label>
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                   <Popover label="Change your face" className="w-face-button" tip="Change your face" button={<Face who={view.me} size="lg" tip={false} />}>
                     {() => <LookPicker look={view.me.look} kind="person" onChange={(look) => void act("PATCH", "/members/me", { look })} />}
@@ -361,9 +502,9 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
                       className="w-bare"
                       defaultValue={view.me.name === "Owner" ? myName.get() : view.me.name}
                       maxLength={LIMITS.name}
-                      placeholder="Your name"
+                      placeholder="Your name, so agents know who's asking"
                       aria-label="Your name"
-                      onKeyDown={(event) => event.key === "Enter" && event.currentTarget.blur()}
+                      onKeyDown={(event) => event.key === "Enter" && (addInput.current?.focus(), event.preventDefault())}
                       onBlur={(event) => {
                         const name = event.target.value.trim();
                         if (!name || name === view.me.name) return;
@@ -373,10 +514,34 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
                     />
                   </label>
                 </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="w-field">
+                    <span className="w-mono">
+                      {location.host}/b/{view.id}#{"•".repeat(22)}
+                    </span>
+                    <button type="button" className="icon ghost" aria-label="Open on your phone" data-tip="Open on your phone" onClick={() => setSheet("phone")}>
+                      <Icon name="phone" />
+                    </button>
+                    <button type="button" className="small primary" onClick={() => (copy(link), keepLink())}>
+                      {copied ? "Copied" : "Copy link"}
+                    </button>
+                  </div>
+                  <p className="w-meta">This link is the only way back in. It's already gone from the address bar, so copy it or open it on your phone.</p>
+                </div>
               </section>
             )}
 
-            {!fresh && (
+            {searching && (
+              <label className="w-find is-open w-only-phone">
+                <Icon name="search" size={16} />
+                <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search tasks" aria-label="Search tasks" />
+                <button type="button" className="icon ghost" aria-label="Close search" onClick={() => (setQuery(""), setSearching(false))}>
+                  <Icon name="close" size={16} />
+                </button>
+              </label>
+            )}
+
+            {!fresh && (view.lists.length > 1 || naming === "list") && (
               <div className="w-tags">
                 <button type="button" className={`w-tag${tag ? "" : " is-on"}`} aria-pressed={!tag} onClick={() => setTag(null)}>
                   All <i>{total}</i>
@@ -423,7 +588,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
               <form onSubmit={add}>
                 <label className={`w-add${fresh ? " is-first" : ""}`}>
                   <Icon name="plus" />
-                  <input ref={addInput} className="w-bare" aria-label="Add a task" placeholder={fresh ? "What needs doing?" : tag ? `Add a task to ${listName(view, tag)}` : "Add a task"} value={title} maxLength={LIMITS.title} onChange={(event) => setTitle(event.target.value)} autoFocus={fresh && !demo} />
+                  <input ref={addInput} className="w-bare" aria-label="Add a task" placeholder={fresh ? "What needs doing?" : tag ? `Add a task to ${listName(view, tag)}` : "Add a task"} value={title} maxLength={LIMITS.title} onChange={(event) => setTitle(event.target.value)} autoFocus={false} />
                   <kbd className="w-hide-phone">{fresh || title ? "Enter" : "N"}</kbd>
                 </label>
               </form>
@@ -455,15 +620,29 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
                     </div>
                   </section>
                 )}
-                <div className="w-row" style={{ padding: "16px 12px", borderTop: "1px solid var(--line)" }}>
-                  <span className="w-t">
-                    <strong>Then connect an agent</strong>
-                    <span>It joins from one pasted message, once you allow it</span>
-                  </span>
-                  <button type="button" className="small" onClick={() => go({ sheet: "connect" })}>
-                    Connect an agent
-                  </button>
-                </div>
+                {agents.length > 0 ? (
+                  <div className="w-row w-next">
+                    <span className="w-faces">
+                      {agents.slice(0, 3).map((member) => (
+                        <Face key={member.id} who={member} live={member.live} tip={false} />
+                      ))}
+                    </span>
+                    <span className="w-t">
+                      <strong>{agents.length === 1 ? `${agents[0]!.name} is here` : `${agents.length} agents are here`}</strong>
+                      <span>Add a task above and {agents.length === 1 ? "it" : "they"} can start on it</span>
+                    </span>
+                  </div>
+                ) : (
+                  <div className="w-row w-next">
+                    <span className="w-t">
+                      <strong>Then connect an agent</strong>
+                      <span>It joins from one pasted message, once you allow it</span>
+                    </span>
+                    <button type="button" className="small" onClick={() => go({ sheet: "connect" })}>
+                      Connect an agent
+                    </button>
+                  </div>
+                )}
               </>
             ) : (
               <>
@@ -498,8 +677,32 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
           </main>
         )}
 
-        {selected && <TaskPane key={selected} view={view} detail={detail} id={selected} act={act} close={() => go({ task: null })} open={(task) => go({ task })} ask={ask} />}
+        {selected && <TaskPane key={selected} view={view} detail={detail} id={selected} act={act} close={() => go({ task: null })} open={(task) => go({ task })} ask={ask} fetcher={fetcher} />}
       </div>
+
+      {sheet === "phone" && (
+        <Sheet label="Open on your phone" onClose={() => (keepLink(), setSheet(null))} narrow>
+          <SheetHead title="Open on your phone" onClose={() => (keepLink(), setSheet(null))} />
+          <QrCode text={link} />
+          <p className="w-dim">Point your phone's camera at this. It opens the board as you, so keep it to yourself.</p>
+          <button type="button" onClick={() => (copy(link), keepLink())}>
+            {copied ? "Copied" : "Copy link instead"}
+          </button>
+        </Sheet>
+      )}
+      {sheet === "keys" && (
+        <Sheet label="Keyboard shortcuts" onClose={() => setSheet(null)} narrow>
+          <SheetHead title="Keyboard shortcuts" onClose={() => setSheet(null)} />
+          <div>
+            {SHORTCUTS.map(([keys, does]) => (
+              <div className="w-row" key={keys}>
+                <span className="w-grow">{does}</span>
+                <kbd>{keys}</kbd>
+              </div>
+            ))}
+          </div>
+        </Sheet>
+      )}
     </div>
   );
 }

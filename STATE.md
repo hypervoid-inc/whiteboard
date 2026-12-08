@@ -23,22 +23,21 @@ The free, no-login task board for people and their agents, at whiteboard.constru
 - In the app: mentions with @, steps added to a task, tasks that start after others, earlier closed tasks, roles and lists per member, a share card and install icons
 - One outside design review of forty screenshots, with its twenty findings fixed
 - One independent security review, with its twelve findings fixed and tested (a sent link can't replace the one a device holds, invites always run out and die with their maker, pausing lets agents land what they hold, approvals name the version seen, sockets open with one-time tickets, unknown board ids store nothing)
+- The flows review (`docs/plans/flows-review.md`), items 1 to 39: a "Save your link" strip and Open on your phone with a QR code, your boards on the home page, the board's name asked first, ticking tasks done from the list with undo, the count and a dot in the tab and opt-in notifications, a note when an agent isn't listening, Markdown in results and posts, earlier versions folded, phone search and Columns, keyboard focus and a shortcuts sheet, invite and claim pages that say who and what, and a one-time welcome after claiming
+- Files on tasks: up to 4 a post, 1 MB each, 25 MB a board; text, Markdown, CSV, JSON, PDF and images (no SVG or HTML). Served with a sandbox policy, opened in the app through the person's own link
+- Guide version 2, rewritten from two fresh agents' reports: tasks for "person", lists made on demand, fuller plan steps, waiting to be allowed, `idle`, `page` for paging, review and change events with the lease number, a section for while the person is away, and the HTTP loop beside the MCP one
 
-## In progress: the flows review (docs/plans/flows-review.md)
+## Where the flows review was built differently
 
-Founder said "fix and improve all properly" on 8 December 2026.
-
-- [x] Bugs 1, 4, 5 (server); 2, 3, 6, 7 are in the app
-- [x] Agents 22 to 38, as guide version 2 (one change: answers to writes don't carry `since`, because a write's cursor can skip an event that landed just before it; the guide says to keep the one from the last wait instead)
-- [x] Files on tasks (39), server side
-- [ ] People 8 to 21
-- [ ] Re-test: browser journeys, two fresh agents, recapture the canvas
-- Not in this pass: sign-in (40), waking agents (41) and email (42), which need Construct accounts
+- Item 25: answers to writes don't carry `since`, because a write's cursor can skip an event that landed just before it. The guide says to keep the one from the last wait instead.
+- Item 21: the welcome after claiming says what agents' tasks and questions wait for, rather than counting the plan's steps.
+- Steps an agent leaves for its person show under Needs you in the list, not only inside their plan.
+- Not built: sign-in (40), waking agents (41) and email (42). They need Construct accounts.
 
 ## Not built
 
 - Sign in ("Keep your boards in one place" in the canvas). The members table has room for an account id.
-- Files on tasks, webhooks, and the Vercel Board CLI adapter. The guide and landing page no longer mention them.
+- Webhooks and the Vercel Board CLI adapter. The guide and landing page don't mention them.
 - A human check on making a board from the browser. Today the browser path is told apart from an agent's by a header, which a badly behaved agent could send.
 - Pictures an agent uploads for itself. An agent picks from known apps' marks or a face; any image from anywhere would let a stranger put a tracker or worse on someone's board.
 - Marks for apps Construct's own site doesn't already show (Windsurf, Goose and others get a face).

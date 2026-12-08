@@ -1,10 +1,26 @@
 import type { MarkId } from "../shared/agents.ts";
-import { isClosed, type BoardView, type MemberRow, type Post, type TaskDetail, type TaskRow, type Tint, type Who } from "../shared/contract.ts";
+import { isClosed, type BoardView, type FileRef, type MemberRow, type Post, type TaskDetail, type TaskRow, type Tint, type Who } from "../shared/contract.ts";
 import type { Look } from "../shared/look.ts";
+import type { Fetcher } from "./task.tsx";
 
 // WHY: the landing page's board is a real board with no server behind it: every press changes it, and a few agents keep working on it while someone looks
 
 const MIN = 60_000;
+
+const COPY = "# Pricing copy\n\n## Lite\nFree for one person, with three boards.\n\n## Team\n$8 a seat a month, or $80 a year. Up to 50 seats.\n\n## Scale\n$15 a seat a month, or $150 a year. No seat limit.\n";
+
+// WHY: files on the landing page's board stay in this tab, like everything else on it
+const kept = new Map<string, Blob>([["fil_copy", new Blob([COPY], { type: "text/markdown" })]]);
+export const demoFile: Fetcher = async (_task, file) => kept.get(file.id) ?? null;
+
+function keep(demo: Demo, file: Record<string, unknown>): FileRef {
+  demo.seq += 1;
+  const id = `fil_${demo.seq}`;
+  const type = String(file.type ?? "text/plain");
+  const blob = new Blob([typeof file.text === "string" ? file.text : Uint8Array.from(atob(String(file.base64 ?? "")), (char) => char.charCodeAt(0))], { type });
+  kept.set(id, blob);
+  return { id, name: String(file.name ?? "file"), type, size: blob.size };
+}
 
 interface Extra {
   doneWhen?: string;
@@ -77,7 +93,7 @@ export function makeDemo(now = Date.now()): Demo {
     tsk_copy: {
       doneWhen: "Ines has approved the copy for Lite, Team and Scale.",
       posts: [post("p1", null, `${reviewer.name} took it`, 52, "line"), post("p2", reviewer, "Scale's yearly price was a month off in the draft. Fixed, with a note left in the sheet.", 40), post("p3", ines, "Keep the seat limits word for word from the billing page.", 31, "changes")],
-      result: { text: "All three plans match the billing sheet. I changed two lines on Team so the seat limit reads the same in both places.\n\npricing-copy.md", checked: "Compared every price and limit with Billing sheet v7.", version: 2, by: who(reviewer), at: ago(12) }
+      result: { text: "All three plans match the billing sheet. I changed two lines on Team so the seat limit reads the same in both places.", files: [{ id: "fil_copy", name: "pricing-copy.md", type: "text/markdown", size: COPY.length }], checked: "Compared every price and limit with Billing sheet v7.", version: 2, by: who(reviewer), at: ago(12) }
     },
     tsk_disc: { posts: [post("p4", null, `${scout.name} took it`, 25, "line")], ask: { question: "15% like most of the field, or 20%?", choices: ["15%", "20%"], recommend: "15%. Four of the five plans I compared give 15 to 17%.", by: who(scout), at: ago(8) } },
     tsk_table: { doneWhen: "The table shows all three plans, monthly and yearly.", posts: [post("p5", null, `${builder.name} took it`, 44, "line"), post("p6", builder, "3 of 4 checks pass. The yearly toggle still shows monthly prices.", 6)] },
@@ -212,7 +228,8 @@ export function demoAct(demo: Demo, method: string, path: string, body: Record<s
     if (verb === "take") return ok(patch(demo, task.id, { state: "working", holder: who(me) }, [line(demo, `${me.name} took it`)]));
     if (verb === "reply") {
       const text = String(body.text ?? "");
-      const next = patch(demo, task.id, {}, [line(demo, text, me, "post")]);
+      const files = Array.isArray(body.files) ? body.files.map((file: Record<string, unknown>) => keep(demo, file)) : [];
+      const next = patch(demo, task.id, {}, [{ ...line(demo, text, me, "post"), ...(files.length ? { files } : {}) }]);
       const holder = task.holder && member(demo, task.holder.id);
       if (holder?.kind === "agent") later(2200, (current) => patch(current, task.id, { note: "Folding in Ines's note" }, [line(current, "Got it. I'll fold that in and post here when it's done.", holder, "post")]));
       return ok(next);

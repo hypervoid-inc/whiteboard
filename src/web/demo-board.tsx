@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { toast } from "./api.ts";
 import { BoardScreen, type BoardProps } from "./board.tsx";
-import { SCRIPT, demoAct, detailOf, makeDemo, type Demo } from "./demo.ts";
+import { SCRIPT, demoAct, demoFile, detailOf, makeDemo, type Demo } from "./demo.ts";
 import { newBoard } from "./landing.tsx";
 import { ShareSheet } from "./sheets.tsx";
 import { Confirm, type Asking } from "./ui.tsx";
@@ -86,7 +86,7 @@ export function DemoBoard() {
 
   return (
     <div ref={box} style={{ height: "100%" }} aria-label="A sample board you can try">
-      <BoardScreen view={demo.view} detail={detailOf(demo, selected)} selected={selected} mode={mode} demo act={act} ask={setAsking} go={go} />
+      <BoardScreen view={demo.view} detail={detailOf(demo, selected)} selected={selected} mode={mode} demo act={act} ask={setAsking} fetcher={demoFile} go={go} />
       {sheet && <ShareSheet view={demo.view} act={act} ask={setAsking} onClose={() => setSheet(null)} connect={() => (setSheet(null), go({ sheet: "connect" }))} />}
       {asking && <Confirm asking={asking} onClose={() => setAsking(null)} />}
     </div>

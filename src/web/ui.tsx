@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Keyboar
 import type { MarkId } from "../shared/agents.ts";
 import type { Kind, Need, State, Tint } from "../shared/contract.ts";
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS, randomLook, type Look } from "../shared/look.ts";
-import { onToasts } from "./api.ts";
+import { dismiss, onToasts, type ToastAction } from "./api.ts";
 import { FaceArt, MarkArt, TINT_FILL } from "./face.tsx";
 
 export { Face } from "./face.tsx";
@@ -41,7 +41,10 @@ const PATHS = {
   dots: ["M5 12h.01M12 12h.01M19 12h.01"],
   shuffle: ["M4 7h3.5c5 0 5 10 10 10H20", "M4 17h3.5c1.6 0 2.7-1 3.6-2.4M20 7h-2.5c-1.6 0-2.7 1-3.6 2.4", "M17.5 4.5L20 7l-2.5 2.5M17.5 14.5L20 17l-2.5 2.5"],
   send: ["M12 19V5M6 11l6-6 6 6"],
-  pause: ["M9 6v12M15 6v12"]
+  pause: ["M9 6v12M15 6v12"],
+  clip: ["M20.5 11.5l-8.2 8.2a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"],
+  phone: ["M8 3h8a1.5 1.5 0 0 1 1.5 1.5v15A1.5 1.5 0 0 1 16 21H8a1.5 1.5 0 0 1-1.5-1.5v-15A1.5 1.5 0 0 1 8 3Z", "M11 18h2"],
+  keys: ["M4 7h16v10H4z", "M7 10h.01M10 10h.01M13 10h.01M16 10h.01M8 14h8"]
 } as const;
 
 export function Icon({ name, size = 18 }: { name: keyof typeof PATHS; size?: number }) {
@@ -91,6 +94,7 @@ export interface MenuItem {
   on?: boolean;
   danger?: boolean;
   keep?: boolean;
+  phone?: boolean;
   run: () => void;
 }
 
@@ -176,9 +180,9 @@ export function Menu({ items, ...rest }: { button: ReactNode; items: (MenuItem |
           ) : (
             <button
               type="button"
-              key={item.label}
+              key={`${index}-${item.label}`}
               role="menuitem"
-              className={item.danger ? "is-danger" : ""}
+              className={`${item.danger ? "is-danger" : ""}${item.phone ? " w-only-phone" : ""}`}
               onClick={() => {
                 if (!item.keep) close();
                 item.run();
@@ -276,13 +280,27 @@ export function useCopied(): [boolean, (text: string) => void] {
 }
 
 export function Toasts() {
-  const [list, setList] = useState<{ id: number; text: string }[]>([]);
+  const [list, setList] = useState<{ id: number; text: string; action?: ToastAction }[]>([]);
   useEffect(() => onToasts(setList), []);
   if (!list.length) return null;
   return (
     <div className="w-toasts" role="status">
       {list.map((one) => (
-        <p key={one.id}>{one.text}</p>
+        <p key={one.id}>
+          <span className="w-grow">{one.text}</span>
+          {one.action && (
+            <button
+              type="button"
+              className="w-toast-act"
+              onClick={() => {
+                dismiss(one.id);
+                one.action!.run();
+              }}
+            >
+              {one.action.label}
+            </button>
+          )}
+        </p>
       ))}
     </div>
   );

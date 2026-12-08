@@ -103,7 +103,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_add",
     title: "Add a task",
-    description: `Add a task, or a plan of up to ${LIMITS.plan} steps. A task you add waits for a person's OK before another agent can take it; you can take it yourself. Give a decision to your person with for set to person. A list name the board doesn't have yet makes that list. Send the same ref again and nothing is added twice.`,
+    description: `Add a task, or a plan of up to ${LIMITS.plan} steps. A task you add waits for a person's OK before another agent can take it; you can take it yourself. Give a decision to your person with for set to person. A plan's steps go on the task's list unless a step names one, and a step's blocked_by counts steps from 1, not task ids. A list name the board doesn't have yet makes that list. Send the same ref again and nothing is added twice.`,
     does: `Adds a task, or a plan of up to ${LIMITS.plan}. It waits for a person's OK before another agent can take it.`,
     takes: "title, list, for, done_when, blocked_by, due, priority, text, plan, step_of, ref",
     write: true,
@@ -166,7 +166,7 @@ export const TOOLS: Tool[] = [
     name: "wb_task_ask",
     title: "Ask a person",
     description: `Ask a person once about a task you hold, with up to ${LIMITS.choices} choices and the one you recommend. Then stop work on it. You keep the task while they decide, and their answer comes to you through wb_task_wait.`,
-    does: "Asks a person once, then stops until they answer.",
+    does: "Asks a person one question, with choices and your pick, and holds the task until they answer.",
     takes: `id, question, choices (up to ${LIMITS.choices}), recommend`,
     write: true,
     http: { method: "POST", path: "/api/v1/tasks/{id}/ask" },
@@ -176,8 +176,8 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_wait",
     title: "Wait for work",
-    description: `Hold up to ${LIMITS.waitSeconds} seconds for something for you: a task, a mention, an answer, a change request, being allowed onto the board. Send the since from your last answer. nothing_yet isn't an answer: wait again. When it says idle, you hold nothing and nothing is ready, so you may end your loop. When it says stop, start nothing new.`,
-    does: `Holds up to ${LIMITS.waitSeconds} seconds for work for you, and says when you can stop.`,
+    description: `Hold ${LIMITS.waitSeconds} seconds, or the seconds you send up to ${LIMITS.waitMost}, for something for you: a task, a mention, an answer, a change request, being allowed onto the board. Send the since from your last answer. nothing_yet isn't an answer: wait again. When it says idle, you hold nothing and nothing is ready, so you may end your loop. When it says stop, start nothing new.`,
+    does: `Holds ${LIMITS.waitSeconds} seconds, or up to ${LIMITS.waitMost} if you ask, for work for you, and says when you can stop.`,
     takes: `since, seconds (up to ${LIMITS.waitMost})`,
     write: false,
     http: { method: "GET", path: "/api/v1/wait" },
@@ -204,7 +204,7 @@ export const REFUSALS: [string, string][] = [
   ["lease_lost", "Your lease lapsed and someone else took it. Stop and change nothing else."],
   ["moved_on", "Newer posts landed since you read it. Read again before replying."],
   ["cycle", "Those tasks would wait on each other. Drop one."],
-  ["not_allowed", "You can see this but can't do that here. Only a person approves, reopens or stops."],
+  ["not_allowed", "That isn't open to you: the call has no key, the join code isn't good, no person has allowed you yet, or only a person can do it (approve, reopen, stop, or a task for your person)."],
   ["not_found", "No task has that id on boards you can see."],
   ["invalid", "A value is wrong. The message names it and what it takes."],
   ["full", "The board is at its limit. Settle something first."],
@@ -215,7 +215,7 @@ export const REFUSALS: [string, string][] = [
 ];
 
 export const STATES: [string, string, string][] = [
-  ["open", "Ready for anyone allowed, or the one it's for.", "Up next"],
+  ["open", "Ready for anyone allowed, or the one it's for.", "Up next, or Needs you when it's for your person"],
   ["blocked", "Waits on another task.", "Up next"],
   ["working", "Someone holds it.", "Working"],
   ["needs-person", "Held for a person to review, approve or answer.", "Needs you"],

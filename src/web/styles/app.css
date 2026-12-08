@@ -84,7 +84,7 @@
 .wb .w-tag.is-on { background: var(--sunken); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-strong); }
 .wb .w-tag i { font-style: normal; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
 .wb .w-tag.is-on i { color: var(--muted); }
-.wb .w-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+.wb .w-tags { flex: none; display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* Segmented progress for a plan: counted from its tasks, never estimated */
 .wb .w-bar { display: flex; gap: 4px; }
@@ -408,4 +408,80 @@ body { overflow-wrap: break-word; }
   .wb.w-app.is-columns.on-task .w-cols { display: none; }
   .wb .w-docs > nav { position: static; }
   .wb .w-looks > div { gap: 6px; }
+}
+
+/* Flows review, 8 December 2026 */
+body:has(dialog[open]) .w-notice { display: none; }
+.wb .w-notice { gap: 8px; }
+.wb .w-notice > * { width: 100%; max-width: 760px; margin-inline: auto; }
+.wb .w-strip { flex-wrap: wrap; padding: 12px 16px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
+.wb .w-strip .w-t { flex: 1 1 240px; }
+.wb .w-strip .w-t strong { white-space: normal; }
+
+.wb .w-row-wrap { position: relative; }
+.wb .w-check { position: absolute; left: 12px; top: 50%; translate: 0 -50%; width: 18px; min-width: 0; height: 18px; padding: 0; border-radius: 50%; background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--line-strong); opacity: 0; transition: opacity 120ms ease, box-shadow 120ms ease; }
+.wb .w-check::after { content: ""; position: absolute; left: 5px; top: 5px; width: 8px; height: 4.5px; border-left: 1.75px solid var(--w-good); border-bottom: 1.75px solid var(--w-good); transform: rotate(-45deg); opacity: 0; }
+@media (hover: hover) {
+  .wb .w-row-wrap:hover .w-check { opacity: 1; }
+  .wb .w-row-wrap:hover .w-check::after { opacity: 0.35; border-color: var(--muted); }
+  .wb .w-check:hover { box-shadow: inset 0 0 0 1.5px var(--w-good); }
+  .wb .w-check:hover::after { opacity: 1; border-color: var(--w-good); }
+}
+.wb .w-check:focus-visible { opacity: 1; }
+@media (hover: none) { .wb .w-check { opacity: 1; background: transparent; } }
+
+.wb .w-ready h1 { font-size: 24px; }
+.wb .w-field.w-big input { height: 48px; font: 600 18px var(--font-text); }
+.wb .w-next { padding: 16px 12px; border-top: 1px solid var(--line); }
+.wb .w-qr { display: block; width: 100%; max-width: 264px; margin-inline: auto; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line); }
+.wb .w-find.is-open { display: flex; width: 100%; height: 44px; padding: 0 4px 0 12px; border-radius: 12px; }
+.wb .w-find.is-open input { flex: 1; width: auto; font-size: 15px; }
+.wb kbd { font: 500 12px var(--font-mono); }
+
+.wb .w-rich { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.wb .w-rich p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.wb .w-rich ul, .wb .w-rich ol { display: flex; flex-direction: column; gap: 4px; padding-left: 20px; }
+.wb .w-rich ul { list-style: disc; }
+.wb .w-rich ol { list-style: decimal; }
+.wb .w-rich li { padding-left: 2px; overflow-wrap: anywhere; }
+.wb .w-rich .w-rich-h { font-weight: 600; }
+.wb .w-rich pre { margin: 0; padding: 12px; border-radius: 8px; background: var(--sunken); font: 400 13px/1.6 var(--font-mono); white-space: pre; overflow-x: auto; }
+.wb .w-rich code { padding: 1px 5px; border-radius: 4px; background: var(--sunken); font: 400 0.9em var(--font-mono); }
+.wb .w-rich blockquote { margin: 0; padding-left: 12px; border-left: 2px solid var(--line-strong); color: var(--muted); }
+
+.wb .w-files { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-top: 8px; }
+.wb button.w-file { display: inline-flex; align-items: center; gap: 10px; height: auto; max-width: 100%; padding: 6px 12px 6px 6px; border-radius: 12px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); color: var(--ink); text-align: left; font-weight: 400; }
+.wb button.w-file:hover { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.wb .w-file .w-t { min-width: 0; }
+.wb .w-file .w-t strong { font-size: 13px; font-weight: 500; }
+.wb .w-file .w-t span { font-size: 12px; }
+.wb .w-file-ext { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; background: var(--sunken); color: var(--muted); font: 600 11px var(--font-mono); text-transform: uppercase; }
+.wb button.w-file.is-image { flex-direction: column; align-items: stretch; gap: 6px; padding: 6px; }
+.wb .w-file img { display: block; width: 220px; max-width: 100%; height: 140px; object-fit: cover; border-radius: 8px; background: var(--sunken); }
+.wb .w-file.is-image .w-t { padding: 0 4px 2px; }
+
+.wb details.w-earlier { margin-left: 40px; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line); }
+.wb details.w-earlier > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 16px 0 12px; list-style: none; cursor: pointer; font-size: 13px; font-weight: 400; color: var(--muted); }
+.wb details.w-earlier > summary::-webkit-details-marker { display: none; }
+.wb details.w-earlier > .w-rich, .wb details.w-earlier > .w-files { padding: 0 12px 12px; margin-top: 0; }
+
+.wb .w-compose-wrap { display: flex; flex-direction: column; gap: 8px; }
+.wb .w-picked { display: flex; flex-wrap: wrap; gap: 6px; }
+.wb .w-picked .w-tag { gap: 4px; padding-right: 4px; }
+.wb .w-picked .w-tag button { width: 24px; min-width: 0; height: 24px; padding: 0; border-radius: 50%; background: none; box-shadow: none; color: var(--muted); }
+.wb .w-compose { padding-left: 4px; }
+.wb button.w-attach { flex: none; width: 32px; height: 32px; margin: 4px 0; color: var(--muted); }
+
+.wb .w-toasts p { display: flex; align-items: center; gap: 12px; pointer-events: auto; }
+.wb button.w-toast-act { flex: none; height: auto; padding: 0; background: none; box-shadow: none; color: var(--paper); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+
+.wb .w-recent { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: -48px; margin-bottom: 24px; }
+.wb .w-recent .w-tag { max-width: 280px; padding-left: 8px; gap: 8px; }
+.wb .w-recent .w-mark { width: 22px; height: 22px; }
+.wb .w-faces.is-door { gap: 6px; }
+
+@media (max-width: 720px) {
+  .wb .w-check { left: 0; }
+  .wb .w-recent { margin-top: -16px; }
+  .wb details.w-earlier { margin-left: 0; }
 }

@@ -2,7 +2,7 @@
 
 How this was done: every person's journey was walked in a real browser at desktop and phone, with a second person, removals and a dropped connection. For agents, two fresh agents with no knowledge of the code were given only what a person would paste. One joined a board from the Connect message and worked three tasks through review, changes and approval. The other made its own board from the landing page's prompt, planned a WordPress move and handed over a claim link, which was then claimed as its person. Their own reports are quoted where they matter.
 
-Each item says what happens today, why it matters, and the change. Nothing here is built yet.
+Each item says what was happening, why it matters, and the change. Items 1 to 39 were built on 8 December 2026, and 40 to 42 wait for sign-in. Where the build differs from the item, `STATE.md` says how.
 
 ## Now: bugs
 

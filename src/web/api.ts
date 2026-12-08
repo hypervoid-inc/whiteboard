@@ -5,6 +5,7 @@ export interface Known {
   secret: string;
   title: string;
   at: number;
+  saved?: true;
 }
 
 const BOARDS = "wb:boards";
@@ -29,7 +30,38 @@ function keep(list: Known[]) {
 
 export function remember(id: string, secret: string, title = "") {
   const before = known().find((board) => board.id === id);
-  keep([{ id, secret, title: title || before?.title || "", at: Date.now() }, ...known().filter((board) => board.id !== id)]);
+  keep([{ id, secret, title: title || before?.title || "", at: Date.now(), ...(before?.saved && before.secret === secret ? { saved: true as const } : {}) }, ...known().filter((board) => board.id !== id)]);
+}
+
+// WHY: a link copied or moved to a phone once is a link the person has kept, so the board stops asking them to save it
+export const markSaved = (id: string) => keep(known().map((board) => (board.id === id ? { ...board, saved: true as const } : board)));
+export const isSaved = (id: string) => Boolean(known().find((board) => board.id === id)?.saved);
+
+export function once(key: string): { seen: boolean; done: () => void; set: (value: string) => void; value: string | null } {
+  let value: string | null = null;
+  try {
+    value = localStorage.getItem(key);
+  } catch {
+    value = "seen";
+  }
+  return {
+    seen: value === "done",
+    value,
+    done: () => {
+      try {
+        localStorage.setItem(key, "done");
+      } catch {
+        return;
+      }
+    },
+    set: (next: string) => {
+      try {
+        localStorage.setItem(key, next);
+      } catch {
+        return;
+      }
+    }
+  };
 }
 
 export const forget = (id: string) => keep(known().filter((board) => board.id !== id));
@@ -75,14 +107,20 @@ export async function api<T>(method: string, path: string, body?: object, token?
   return said as T;
 }
 
-type Listener = (toasts: { id: number; text: string }[]) => void;
-let toasts: { id: number; text: string }[] = [];
+type Shown = { id: number; text: string; action?: ToastAction };
+type Listener = (toasts: Shown[]) => void;
+let toasts: Shown[] = [];
 let next = 1;
 const listeners = new Set<Listener>();
 
-export function toast(text: string) {
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
+
+export function toast(text: string, action?: ToastAction) {
   const id = next++;
-  toasts = [...toasts, { id, text }];
+  toasts = [...toasts, { id, text, ...(action ? { action } : {}) }];
   for (const listener of listeners) listener(toasts);
   setTimeout(() => {
     toasts = toasts.filter((one) => one.id !== id);
@@ -95,4 +133,9 @@ export const said = (error: unknown) => toast(error instanceof Refused ? `${erro
 export function onToasts(listener: Listener): () => void {
   listeners.add(listener);
   return () => void listeners.delete(listener);
+}
+
+export function dismiss(id: number) {
+  toasts = toasts.filter((one) => one.id !== id);
+  for (const listener of listeners) listener(toasts);
 }

@@ -1,4 +1,4 @@
-import { isClosed, type BoardView, type MemberRow, type TaskRow } from "../shared/contract.ts";
+import { PEOPLE, isClosed, type BoardView, type MemberRow, type TaskRow } from "../shared/contract.ts";
 
 const DAY = 86_400_000;
 
@@ -22,9 +22,14 @@ export function due(date: string, long = false, now = Date.now()): string {
 
 export type Group = "needs" | "working" | "next" | "closed";
 
+const forPerson = (task: TaskRow) => task.for?.id === PEOPLE && task.state === "open";
+
+// WHY: a plan step lives inside its task's row, unless a person has to act on it, so it rises to the list where they will see it
+export const onList = (task: TaskRow) => !task.parent || task.state === "needs-person" || task.need === "ok" || forPerson(task);
+
 export function groupOf(task: TaskRow): Group {
   if (isClosed(task.state)) return "closed";
-  if (task.state === "needs-person" || task.need === "ok") return "needs";
+  if (task.state === "needs-person" || task.need === "ok" || forPerson(task)) return "needs";
   return task.state === "working" ? "working" : "next";
 }
 
@@ -40,6 +45,7 @@ export function lineOf(task: TaskRow, view: BoardView): string {
   if (task.state === "done") return task.result ?? "Done";
   if (task.state === "failed") return `Failed. ${task.why ?? ""}`.trim();
   if (task.state === "stopped") return "Stopped";
+  if (task.for?.id === PEOPLE) return `${task.addedBy.name} left this for you to decide`;
   if (task.for) return `For ${task.for.name}`;
   return view.lists.length > 1 ? `Anyone on ${listName(view, task.list)} can take it` : "Anyone can take it";
 }

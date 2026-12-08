@@ -18,6 +18,14 @@ The design canvas is the source: https://claude.ai/code/artifact/ed81e9d1-682c-4
 - No glows, gradients, dot grids or decorative corners.
 - Works at 390 pixels wide with no sideways scroll, and in dark.
 
+## On the board
+
+- Strips at the top of the board say what a person should do next: someone wants to join, the welcome after claiming, an agent that isn't listening, the notifications offer, and Save your link. Each closes for good once handled, and none shows while a sheet is open.
+- A person ticks a task done from its ring. The tick shows faintly when the row is hovered and always on touch screens, and the toast offers Undo.
+- Results and posts are drawn from a safe Markdown subset (`src/web/rich.tsx`), as React elements, never as HTML. Earlier versions of a result fold to one line.
+- Files are chips with their type and size, and images show a thumbnail. A file opens from a copy fetched with the person's own link, never from a public address.
+- What needs a person shows in the tab: the count in the title and a dot on the icon.
+
 ## Faces
 
 Nobody is shown as initials. Everyone has a face made of three choices, a tint, a pair of eyes and a mouth (`src/shared/look.ts`), drawn by `Face` in `src/web/face.tsx`. People are round with round features and agents are square with square ones, the same rule as the logo. The board gives each newcomer the tint it has used least. Anyone can change their own face, and whoever manages the board can change an agent's.

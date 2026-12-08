@@ -1,0 +1,115 @@
+import { Fragment, type ReactNode } from "react";
+import type { Who } from "../shared/contract.ts";
+
+// WHY: agents write Markdown, and a person should read it as they meant it. Only a safe subset is drawn, as React elements: no HTML is ever passed through, and links go only to http and https.
+
+const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>"')]+[^\s<>"').,;:!?])/g;
+
+function mentionsIn(text: string, names: string[], key: string): ReactNode[] {
+  if (!names.length) return [text];
+  const found = names.map((name) => `@${name}`).filter((tag) => text.toLowerCase().includes(tag.toLowerCase()));
+  if (!found.length) return [text];
+  const splitter = new RegExp(`(${found.map((tag) => tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi");
+  return text.split(splitter).map((piece, index) =>
+    index % 2 ? (
+      <b className="w-at" key={`${key}-${index}`}>
+        {piece}
+      </b>
+    ) : (
+      piece
+    )
+  );
+}
+
+function inline(text: string, names: string[], key: string): ReactNode[] {
+  return text.split(INLINE).map((part, index) => {
+    const at = `${key}-${index}`;
+    if (index % 2 === 0) return <Fragment key={at}>{mentionsIn(part, names, at)}</Fragment>;
+    if (part.startsWith("`")) return <code key={at}>{part.slice(1, -1)}</code>;
+    if (part.startsWith("**") || part.startsWith("__")) return <strong key={at}>{inline(part.slice(2, -2), names, at)}</strong>;
+    if (part.startsWith("[")) {
+      const [, label, href] = /^\[([^\]]+)\]\((.+)\)$/.exec(part) ?? [];
+      return (
+        <a key={at} className="w-link" href={href} target="_blank" rel="noreferrer noopener">
+          {label}
+        </a>
+      );
+    }
+    if (part.startsWith("http")) {
+      return (
+        <a key={at} className="w-link" href={part} target="_blank" rel="noreferrer noopener">
+          {part}
+        </a>
+      );
+    }
+    return <em key={at}>{inline(part.slice(1, -1), names, at)}</em>;
+  });
+}
+
+type Block = { kind: "p"; lines: string[] } | { kind: "h"; text: string } | { kind: "ul" | "ol"; items: string[] } | { kind: "code"; text: string } | { kind: "quote"; lines: string[] };
+
+function blocks(text: string): Block[] {
+  const out: Block[] = [];
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at]!;
+    if (/^```/.test(line)) {
+      const body: string[] = [];
+      for (at++; at < lines.length && !/^```/.test(lines[at]!); at++) body.push(lines[at]!);
+      out.push({ kind: "code", text: body.join("\n") });
+      continue;
+    }
+    if (!line.trim()) continue;
+    const heading = /^#{1,6}\s+(.*)$/.exec(line);
+    if (heading) {
+      out.push({ kind: "h", text: heading[1]! });
+      continue;
+    }
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    const number = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if (bullet || number) {
+      const kind = bullet ? "ul" : "ol";
+      const last = out.at(-1);
+      const item = (bullet ?? number)![1]!;
+      if (last && last.kind === kind) last.items.push(item);
+      else out.push({ kind, items: [item] });
+      continue;
+    }
+    const quote = /^>\s?(.*)$/.exec(line);
+    if (quote) {
+      const last = out.at(-1);
+      if (last?.kind === "quote") last.lines.push(quote[1]!);
+      else out.push({ kind: "quote", lines: [quote[1]!] });
+      continue;
+    }
+    const last = out.at(-1);
+    if (last?.kind === "p" && lines[at - 1]?.trim()) last.lines.push(line);
+    else out.push({ kind: "p", lines: [line] });
+  }
+  return out;
+}
+
+export function Rich({ text, mentions = [] }: { text: string; mentions?: Who[] }) {
+  const names = mentions.map((who) => who.name);
+  return (
+    <div className="w-rich">
+      {blocks(text).map((block, index) => {
+        const key = String(index);
+        if (block.kind === "code") return <pre key={key}>{block.text}</pre>;
+        if (block.kind === "h") return <p key={key} className="w-rich-h">{inline(block.text, names, key)}</p>;
+        if (block.kind === "quote") return <blockquote key={key}>{inline(block.lines.join("\n"), names, key)}</blockquote>;
+        if ("items" in block) {
+          const List = block.kind;
+          return (
+            <List key={key}>
+              {block.items.map((item, at) => (
+                <li key={at}>{inline(item, names, `${key}-${at}`)}</li>
+              ))}
+            </List>
+          );
+        }
+        return <p key={key}>{inline(block.lines.join("\n"), names, key)}</p>;
+      })}
+    </div>
+  );
+}

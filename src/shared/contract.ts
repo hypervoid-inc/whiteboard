@@ -40,6 +40,8 @@ export const GUIDE_VERSION = 2;
 
 // WHY: a task can be for "the person", meaning whoever claims or manages the board, so an agent can hand its person a decision before they have a name here
 export const PEOPLE = "people";
+// WHY: a board an agent made has no person until it is claimed, and agents should read that as "your person", not as someone's name
+export const UNNAMED = "Your person";
 export const PEOPLE_WORDS = ["person", "my person", "the person", "your person", "owner", "people"];
 
 // WHY: files are small and of kinds a browser shows safely; nothing that runs (HTML, SVG, scripts) is ever stored

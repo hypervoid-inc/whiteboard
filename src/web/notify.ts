@@ -1,0 +1,91 @@
+import { useEffect, useRef } from "react";
+import type { BoardView, TaskRow } from "../shared/contract.ts";
+import { groupOf, onList } from "./words.ts";
+
+const PREF = "wb:notify";
+const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="14" fill="#8fb6e3"/><circle cx="15.3" cy="16.5" r="7.2" fill="#1c1917"/><rect x="25.5" y="9.75" width="13.5" height="13.5" rx="1" fill="#1c1917"/><path d="M12.6 30L18.6 38.4L24 31.8L29.4 38.4L35.4 30" fill="none" stroke="#1c1917" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>DOT</svg>`;
+const DOT = '<circle cx="39" cy="9" r="9" fill="#fffefa"/><circle cx="39" cy="9" r="7" fill="#d4570f"/>';
+
+export function needing(view: BoardView): TaskRow[] {
+  if (view.me.role === "view") return [];
+  return view.tasks.filter((task) => groupOf(task) === "needs" && onList(task));
+}
+
+export const notifyOn = () => {
+  try {
+    return localStorage.getItem(PREF) === "on" && "Notification" in window && Notification.permission === "granted";
+  } catch {
+    return false;
+  }
+};
+
+export const notifyAsked = () => {
+  try {
+    return localStorage.getItem(PREF) !== null || !("Notification" in window) || Notification.permission !== "default";
+  } catch {
+    return true;
+  }
+};
+
+export async function askToNotify(): Promise<boolean> {
+  const answer = "Notification" in window ? await Notification.requestPermission() : "denied";
+  try {
+    localStorage.setItem(PREF, answer === "granted" ? "on" : "off");
+  } catch {
+    return answer === "granted";
+  }
+  return answer === "granted";
+}
+
+export function notNow() {
+  try {
+    localStorage.setItem(PREF, "off");
+  } catch {
+    return;
+  }
+}
+
+function setIcon(dot: boolean) {
+  let link = document.querySelector<HTMLLinkElement>("link[rel=icon][data-live]");
+  if (!dot) {
+    link?.remove();
+    return;
+  }
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "icon";
+    link.type = "image/svg+xml";
+    link.dataset.live = "1";
+    document.head.appendChild(link);
+  }
+  link.href = `data:image/svg+xml,${encodeURIComponent(ICON.replace("DOT", DOT))}`;
+}
+
+// WHY: agents work while people are elsewhere, so what needs a person shows in the tab's title and icon, and as a notification for those who turned them on
+export function useAttention(view: BoardView | null) {
+  const seen = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (!view) return;
+    const needs = needing(view);
+    const joins = view.me.role === "view" ? 0 : view.members.filter((member) => member.status === "pending").length;
+    const count = needs.length + joins;
+    document.title = `${count ? `(${count}) ` : ""}${view.title} · Whiteboard`;
+    setIcon(count > 0);
+    const keys = new Set([...needs.map((task) => `${task.id}:${task.need}:${task.version ?? 0}`), ...view.members.filter((member) => member.status === "pending").map((member) => `join:${member.id}`)]);
+    const before = seen.current;
+    seen.current = keys;
+    if (!before || !document.hidden || !notifyOn()) return;
+    const fresh = [...keys].filter((key) => !before.has(key));
+    if (!fresh.length) return;
+    const first = fresh[0]!;
+    const task = needs.find((one) => first.startsWith(`${one.id}:`));
+    const member = view.members.find((one) => first === `join:${one.id}`);
+    const body = task ? `${task.need === "answer" ? "A question" : task.need === "ok" ? "Needs your OK" : task.need === "review" ? "Ready for your review" : "For you"}: ${task.title}` : member ? `${member.client ?? member.name} wants to join` : "Something needs you";
+    const shown = new Notification(view.title, { body: fresh.length > 1 ? `${body}, and ${fresh.length - 1} more` : body, tag: view.id, icon: "/icon-512.png" });
+    shown.onclick = () => {
+      window.focus();
+      shown.close();
+    };
+  }, [view]);
+  useEffect(() => () => setIcon(false), []);
+}

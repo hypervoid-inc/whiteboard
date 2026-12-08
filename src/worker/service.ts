@@ -107,7 +107,7 @@ export async function newBoard(request: Request, ctx: ExecutionContext, args: Ar
       key: `${KEY_PREFIX}${id}_${made.secret}`,
       mcp: `${origin}/mcp`,
       guide: `${origin}/skill.md`,
-      next: "Keep the key in a file only you can read. Send the claim link to your person and nowhere else: whoever opens it first owns the board."
+      next: "Keep the key in a file only you can read. Send the claim link to your person and nowhere else: whoever presses Open my board on it first owns the board."
     };
   }
   return refusal("invalid", "Couldn't make a board just now.", "Try again.");

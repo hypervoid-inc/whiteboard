@@ -1,46 +1,66 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { LIMITS, isClosed, type BoardView, type MemberRow, type Post, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { FILE_TYPES, LIMITS, isClosed, typeOfName, type BoardView, type FileRef, type MemberRow, type Post, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { toast } from "./api.ts";
+import { Rich } from "./rich.tsx";
 import { Dot, Face, Icon, Menu, Ring, Skeleton, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
 import { due, lineOf, stateLine, when } from "./words.ts";
 
-const LINK = /(https?:\/\/[^\s<>"')]+[^\s<>"').,;:!?])/g;
 const AT = /(?:^|\s)@([\p{L}\p{N} ._'-]{0,24})$/u;
 
-function marked(part: string, names: string[], key: number): ReactNode {
-  if (!names.length) return part;
-  const found = names.map((name) => `@${name}`).filter((tag) => part.toLowerCase().includes(tag.toLowerCase()));
-  if (!found.length) return part;
-  const splitter = new RegExp(`(${found.map((tag) => tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi");
-  return part.split(splitter).map((piece, index) =>
-    index % 2 ? (
-      <b className="w-at" key={`${key}-${index}`}>
-        {piece}
-      </b>
-    ) : (
-      piece
-    )
+export type Fetcher = (task: string, file: FileRef) => Promise<Blob | null>;
+
+const size = (bytes: number) => (bytes < 1000 ? `${bytes} B` : bytes < 1_000_000 ? `${Math.round(bytes / 100) / 10} KB` : `${Math.round(bytes / 100_000) / 10} MB`);
+
+// WHY: a file opens from the board with the person's own link, so it is fetched with their key and handed to the browser as a local copy, never as a public address
+function FileChip({ task, file, fetcher }: { task: string; file: FileRef; fetcher?: Fetcher }) {
+  const [preview, setPreview] = useState<string | null>(null);
+  const image = file.type.startsWith("image/");
+  useEffect(() => {
+    if (!image || !fetcher) return;
+    let url: string | null = null;
+    let live = true;
+    void fetcher(task, file).then((blob) => {
+      if (!blob || !live) return;
+      url = URL.createObjectURL(blob);
+      setPreview(url);
+    });
+    return () => {
+      live = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [image, fetcher, task, file]);
+  const openIt = async () => {
+    const blob = fetcher ? await fetcher(task, file) : null;
+    if (!blob) return toast("Couldn't open that file. Try again.");
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    if (!image && file.type !== "application/pdf" && !file.type.startsWith("text/")) link.download = file.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+  return (
+    <button type="button" className={`w-file${preview ? " is-image" : ""}`} onClick={() => void openIt()} title={`Open ${file.name}`}>
+      {preview ? <img src={preview} alt={file.name} /> : <span className="w-file-ext">{FILE_TYPES[file.type] ?? "file"}</span>}
+      <span className="w-t">
+        <strong>{file.name}</strong>
+        <span>{size(file.size)}</span>
+      </span>
+    </button>
   );
 }
 
-export function Text({ text, mentions = [] }: { text: string; mentions?: Who[] }) {
-  const names = mentions.map((who) => who.name);
+export function Files({ task, files, fetcher }: { task: string; files?: FileRef[]; fetcher?: Fetcher }) {
+  if (!files?.length) return null;
   return (
-    <>
-      {text.split(/\n{2,}/).map((block, index) => (
-        <p key={index} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-          {block.split(LINK).map((part, at) =>
-            at % 2 ? (
-              <a key={at} className="w-link" href={part} target="_blank" rel="noreferrer noopener">
-                {part}
-              </a>
-            ) : (
-              marked(part, names, at)
-            )
-          )}
-        </p>
+    <div className="w-files">
+      {files.map((file) => (
+        <FileChip key={file.id} task={task} file={file} fetcher={fetcher} />
       ))}
-    </>
+    </div>
   );
 }
 
@@ -63,41 +83,86 @@ function Editable({ value, placeholder, most, onSave, children, multiline = fals
   );
 }
 
-const SAID: Partial<Record<Post["kind"], string>> = { ask: "asked", answer: "answered", changes: "asked for changes", result: "posted an earlier result" };
+const SAID: Partial<Record<Post["kind"], string>> = { ask: "asked", answer: "answered", changes: "asked for changes" };
 
-function Thread({ posts, asking }: { posts: Post[]; asking: boolean }) {
-  const latest = posts.findLast((post) => post.kind === "result")?.id;
+// WHY: each version an agent posts stays in the thread, but only the latest is read in full; earlier ones fold to one line that opens on a press
+function Thread({ task, posts, asking, fetcher }: { task: string; posts: Post[]; asking: boolean; fetcher?: Fetcher }) {
+  const results = posts.filter((post) => post.kind === "result");
+  const latest = results.at(-1)?.id;
   const pending = asking ? posts.findLast((post) => post.kind === "ask")?.id : undefined;
   return (
     <div className="w-thread">
       {posts
         .filter((post) => post.id !== latest && post.id !== pending)
-        .map((post) =>
-          post.kind === "line" || !post.by ? (
-            <p className="w-event" key={post.id}>
-              {post.text}, {when(post.at)}
-            </p>
-          ) : (
+        .map((post) => {
+          if (post.kind === "line" || !post.by) {
+            return (
+              <p className="w-event" key={post.id}>
+                {post.text}, {when(post.at)}
+              </p>
+            );
+          }
+          if (post.kind === "result") {
+            const version = results.findIndex((one) => one.id === post.id) + 1;
+            return (
+              <details className="w-earlier" key={post.id}>
+                <summary>
+                  <Face who={post.by} size="sm" tip={false} />
+                  <span className="w-grow">
+                    {post.by.name}'s version {version}, {when(post.at)}
+                  </span>
+                </summary>
+                <Rich text={post.text} />
+                <Files task={task} files={post.files} fetcher={fetcher} />
+              </details>
+            );
+          }
+          return (
             <div className="w-post" key={post.id}>
               <Face who={post.by} tip={false} />
-              <div style={{ minWidth: 0 }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
                 <div className="w-who">
                   <b>{post.by.name}</b>
                   {SAID[post.kind] ? `${SAID[post.kind]}, ` : ""}
                   {when(post.at)}
                 </div>
-                <Text text={post.text} mentions={post.mentions} />
+                {post.text && <Rich text={post.text} mentions={post.mentions} />}
+                <Files task={task} files={post.files} fetcher={fetcher} />
               </div>
             </div>
-          )
-        )}
+          );
+        })}
     </div>
   );
 }
 
-// WHY: writing @ and a name is how a person points an agent at a task, so the box offers the board's names and sends them as mentions
-function Composer({ value, onChange, onSend, placeholder, members, action }: { value: string; onChange: (value: string) => void; onSend: () => void; placeholder: string; members: MemberRow[]; action?: ReactNode }) {
+export interface Picked {
+  name: string;
+  type: string;
+  size: number;
+  text?: string;
+  base64?: string;
+}
+
+const ACCEPT = Object.keys(FILE_TYPES).join(",");
+
+async function pick(file: File): Promise<Picked | string> {
+  const type = FILE_TYPES[file.type] ? file.type : typeOfName(file.name);
+  if (!type) return `${file.name} isn't a kind of file a board keeps.`;
+  if (file.size > LIMITS.fileBytes) return `${file.name} is bigger than ${LIMITS.fileBytes / 1_000_000} MB.`;
+  if (type.startsWith("text/") || type === "application/json") return { name: file.name, type, size: file.size, text: await file.text() };
+  const data = await new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
+    reader.readAsDataURL(file);
+  });
+  return { name: file.name, type, size: file.size, base64: data };
+}
+
+// WHY: writing @ and a name is how a person points an agent at a task, so the box offers the board's names and sends them as mentions; files ride along with the post
+function Composer({ value, onChange, onSend, placeholder, members, action, files, onFiles }: { value: string; onChange: (value: string) => void; onSend: () => void; placeholder: string; members: MemberRow[]; action?: ReactNode; files?: Picked[]; onFiles?: (files: Picked[]) => void }) {
   const area = useRef<HTMLTextAreaElement>(null);
+  const chooser = useRef<HTMLInputElement>(null);
   const jump = useRef<number | null>(null);
   const [caret, setCaret] = useState(0);
   // WHY: the caret moves in the same frame the name lands, so typing straight on never splits around it
@@ -107,7 +172,7 @@ function Composer({ value, onChange, onSend, placeholder, members, action }: { v
     area.current?.setSelectionRange(jump.current, jump.current);
     jump.current = null;
   });
-  const [pick, setPick] = useState(0);
+  const [chosen, setChosen] = useState(0);
   const query = AT.exec(value.slice(0, caret))?.[1];
   const offers = query === undefined ? [] : members.filter((member) => member.name.toLowerCase().startsWith(query.toLowerCase())).slice(0, 6);
   const choose = (member: MemberRow) => {
@@ -121,55 +186,94 @@ function Composer({ value, onChange, onSend, placeholder, members, action }: { v
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (offers.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
-      return setPick((pick + (event.key === "ArrowDown" ? 1 : offers.length - 1)) % offers.length);
+      return setChosen((chosen + (event.key === "ArrowDown" ? 1 : offers.length - 1)) % offers.length);
     }
     if (offers.length && (event.key === "Enter" || event.key === "Tab")) {
       event.preventDefault();
-      return choose(offers[pick % offers.length]!);
+      return choose(offers[chosen % offers.length]!);
     }
-    if (event.key === "Enter" && !event.shiftKey && value.trim()) {
+    if (event.key === "Enter" && !event.shiftKey && (value.trim() || files?.length)) {
       event.preventDefault();
       onSend();
     }
   };
+  const add = async (list: FileList | null) => {
+    if (!list || !onFiles) return;
+    const got = await Promise.all([...list].map(pick));
+    for (const one of got) if (typeof one === "string") toast(one);
+    const next = [...(files ?? []), ...got.filter((one): one is Picked => typeof one !== "string")].slice(0, LIMITS.filesPerPost);
+    onFiles(next);
+    area.current?.focus();
+  };
   return (
-    <label className="w-field w-compose">
-      {offers.length > 0 && (
-        <div className="w-pop is-anchored" role="listbox" aria-label="Mention">
-          {offers.map((member, index) => (
-            <button type="button" key={member.id} role="option" aria-selected={index === pick % offers.length} className={index === pick % offers.length ? "is-on" : ""} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(member)}>
-              <Face who={member} size="sm" tip={false} />
-              <span className="w-grow">{member.name}</span>
-              <span className="w-dim">{member.kind === "agent" ? "Agent" : ""}</span>
-            </button>
+    <div
+      className="w-compose-wrap"
+      onDragOver={(event) => onFiles && event.preventDefault()}
+      onDrop={(event) => {
+        if (!onFiles) return;
+        event.preventDefault();
+        void add(event.dataTransfer.files);
+      }}
+    >
+      {files && files.length > 0 && (
+        <div className="w-picked">
+          {files.map((file, index) => (
+            <span className="w-tag" key={`${file.name}-${index}`}>
+              {file.name}
+              <button type="button" aria-label={`Remove ${file.name}`} onClick={() => onFiles?.(files.filter((_, at) => at !== index))}>
+                <Icon name="close" size={14} />
+              </button>
+            </span>
           ))}
         </div>
       )}
-      <textarea
-        ref={area}
-        className="w-bare"
-        aria-label="Reply"
-        placeholder={placeholder}
-        value={value}
-        rows={Math.min(6, Math.max(1, value.split("\n").length))}
-        maxLength={LIMITS.post}
-        onChange={(event) => {
-          onChange(event.target.value);
-          setCaret(event.target.selectionStart);
-          setPick(0);
-        }}
-        onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
-        onKeyDown={keys}
-      />
-      {action}
-    </label>
+      <label className="w-field w-compose">
+        {offers.length > 0 && (
+          <div className="w-pop is-anchored" role="listbox" aria-label="Mention">
+            {offers.map((member, index) => (
+              <button type="button" key={member.id} role="option" aria-selected={index === chosen % offers.length} className={index === chosen % offers.length ? "is-on" : ""} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(member)}>
+                <Face who={member} size="sm" tip={false} />
+                <span className="w-grow">{member.name}</span>
+                <span className="w-dim">{member.kind === "agent" ? "Agent" : ""}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {onFiles && (
+          <>
+            <button type="button" className="icon ghost w-attach" aria-label="Attach a file" onClick={() => chooser.current?.click()}>
+              <Icon name="clip" size={18} />
+            </button>
+            <input ref={chooser} type="file" multiple accept={ACCEPT} hidden onChange={(event) => void add(event.target.files).then(() => (event.target.value = ""))} />
+          </>
+        )}
+        <textarea
+          ref={area}
+          className="w-bare"
+          aria-label="Reply"
+          placeholder={placeholder}
+          value={value}
+          rows={Math.min(6, Math.max(1, value.split("\n").length))}
+          maxLength={LIMITS.post}
+          onChange={(event) => {
+            onChange(event.target.value);
+            setCaret(event.target.selectionStart);
+            setChosen(0);
+          }}
+          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+          onKeyDown={keys}
+        />
+        {action}
+      </label>
+    </div>
   );
 }
 
 const mentioned = (text: string, members: MemberRow[]) => members.filter((member) => text.toLowerCase().includes(`@${member.name.toLowerCase()}`)).map((member) => member.name);
 
-export function TaskPane({ view, detail, id, act, close, open, ask }: { view: BoardView; detail: TaskDetail | null; id: string; act: Act; close: () => void; open: (id: string) => void; ask: (asking: Asking) => void }) {
+export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: { view: BoardView; detail: TaskDetail | null; id: string; act: Act; close: () => void; open: (id: string) => void; ask: (asking: Asking) => void; fetcher?: Fetcher }) {
   const [reply, setReply] = useState("");
+  const [attached, setAttached] = useState<Picked[]>([]);
   const [busy, setBusy] = useState(false);
   const [stepping, setStepping] = useState(false);
   const [step, setStep] = useState("");
@@ -211,12 +315,13 @@ export function TaskPane({ view, detail, id, act, close, open, ask }: { view: Bo
   };
   const post = async () => {
     const text = reply.trim();
-    if (!text) return;
+    if (!text && !attached.length) return;
     setBusy(true);
-    const ok = await act("POST", `${path}/reply`, { text, mention: mentioned(text, others) });
+    const ok = await act("POST", `${path}/reply`, { ...(text ? { text, mention: mentioned(text, others) } : {}), ...(attached.length ? { files: attached.map(({ name, type, text: body, base64 }) => ({ name, type, ...(body !== undefined ? { text: body } : { base64 }) })) } : {}) });
     setBusy(false);
     if (!ok) return;
     setReply("");
+    setAttached([]);
     requestAnimationFrame(() => scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" }));
   };
   const addStep = async () => {
@@ -262,7 +367,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask }: { view: Bo
   const steps = detail?.children ?? [];
 
   return (
-    <aside id="task" className="w-pane" aria-label="Task">
+    <aside id="task" className="w-pane" aria-label="Task" tabIndex={-1}>
       <header>
         <button type="button" className="icon ghost w-only-phone" aria-label="Back to the list" style={{ marginLeft: -12 }} onClick={close}>
           <Icon name="left" />
@@ -415,7 +520,8 @@ export function TaskPane({ view, detail, id, act, close, open, ask }: { view: Bo
               {result.by ? `${result.by.name}'s result` : "Result"}, version {result.version}
               {detail.approval ? `. Approved by ${detail.approval.by.name}, ${when(detail.approval.at)}` : ""}
             </span>
-            <Text text={result.text} />
+            <Rich text={result.text} />
+            <Files task={row.id} files={result.files} fetcher={fetcher} />
             {result.checked && <span className="w-meta">Checked: {result.checked}</span>}
           </div>
         )}
@@ -428,7 +534,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask }: { view: Bo
               {row.addedBy.name} added this{row.for && row.for.id !== row.addedBy.id ? ` for ${row.for.name}` : ""}
               {row.okBy && row.addedBy.kind === "agent" ? `. OK'd by ${row.okBy.name}` : ""}
             </p>
-            <Thread posts={detail.posts} asking={row.need === "answer"} />
+            <Thread task={row.id} posts={detail.posts} asking={row.need === "answer"} fetcher={fetcher} />
           </>
         ) : (
           <Skeleton lines={4} />
@@ -478,10 +584,11 @@ export function TaskPane({ view, detail, id, act, close, open, ask }: { view: Bo
               onChange={setReply}
               onSend={() => void (row.need === "answer" ? run("answer", reply.trim()) : post())}
               placeholder={row.need === "review" ? "Reply, or say what to change" : row.need === "answer" ? "Or write your own answer" : "Reply, or @ someone"}
+              {...(!row.need ? { files: attached, onFiles: setAttached } : {})}
               members={others}
               action={
                 !row.need && (
-                  <button type="button" className="icon primary w-send" aria-label="Post" disabled={busy || !reply.trim()} onClick={() => void post()}>
+                  <button type="button" className="icon primary w-send" aria-label="Post" disabled={busy || (!reply.trim() && !attached.length)} onClick={() => void post()}>
                     <Icon name="send" size={16} />
                   </button>
                 )

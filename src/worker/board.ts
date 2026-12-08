@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, LIMITS, PEOPLE, PEOPLE_WORDS, TINTS, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Decision, type Kind, type ListRow, type MemberRow, type Need, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
+import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, LIMITS, PEOPLE, PEOPLE_WORDS, TINTS, UNNAMED, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Decision, type Kind, type ListRow, type MemberRow, type Need, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
 import { appOf, isMark } from "../shared/agents.ts";
 import { LOOK_TINTS, lookFor, randomLook, validLook, type Look } from "../shared/look.ts";
 import { hash, joinCode, memberId, secret, shortId, taskId } from "./ids.ts";
@@ -400,7 +400,7 @@ export class Board extends DurableObject<Env> {
     if (id === PEOPLE) {
       const owner = this.one<{ id: string }>("SELECT id FROM members WHERE kind = 'person' AND status = 'active' AND role = 'manage' ORDER BY created_at");
       const base = owner ? this.who(owner.id) : null;
-      const people: Who = { id: PEOPLE, kind: "person", name: base?.name ?? "Your person", look: base?.look ?? NOBODY };
+      const people: Who = { id: PEOPLE, kind: "person", name: base?.name ?? UNNAMED, look: base?.look ?? NOBODY };
       this.#whos.set(id, people);
       return people;
     }
@@ -778,7 +778,11 @@ export class Board extends DurableObject<Env> {
       if (task.state === "working") this.ready({ ...task, state: "open", holder: null });
     }
     this.exec("UPDATE tasks SET for_ = NULL WHERE for_ = ? AND closed_at IS NULL", id);
-    for (const socket of this.ctx.getWebSockets(id)) shut(socket, "removed");
+    // WHY: the screen hears it was removed before its connection closes, since a close isn't always passed on by everything between the board and the browser
+    for (const socket of this.ctx.getWebSockets(id)) {
+      send(socket, '{"type":"removed"}');
+      shut(socket, "removed");
+    }
     this.#changed = true;
   }
 

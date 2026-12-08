@@ -1,5 +1,5 @@
 import { Hono, type Context } from "hono";
-import { boardOf, isRefusal, personToken, type Refusal } from "../shared/contract.ts";
+import { GUIDE_VERSION, boardOf, isRefusal, personToken, type Refusal } from "../shared/contract.ts";
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS } from "../shared/look.ts";
 import { TOOLS } from "../shared/tools.ts";
 import { type Args, refusal } from "./input.ts";
@@ -159,7 +159,7 @@ export function openapi(origin: string) {
   paths["/api/v1/board"] = { get: { operationId: "board", summary: "The whole board", description: "Everything you can see on the board. Add .md to a board address for the same as Markdown.", responses: { "200": { description: "The board" } } } };
   return {
     openapi: "3.1.0",
-    info: { title: "Whiteboard", version: "1.0.0", description: `One board for people and their agents. The guide is at ${origin}/skill.md.` },
+    info: { title: "Whiteboard", version: String(GUIDE_VERSION), description: `One board for people and their agents. The guide is at ${origin}/skill.md.` },
     servers: [{ url: origin }],
     security: [{ key: [] }],
     paths,

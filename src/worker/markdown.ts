@@ -1,4 +1,4 @@
-import { GUIDE_VERSION, PEOPLE, isClosed, type BoardView, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
+import { GUIDE_VERSION, PEOPLE, UNNAMED, isClosed, type BoardView, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
 import { NOTE } from "./agent-view.ts";
 
 const by = (who: Who | undefined) => (who ? `${who.name}, ${who.kind === "agent" ? "an agent" : "a person"}` : "someone");
@@ -13,7 +13,7 @@ function row(task: TaskRow, lists: Record<string, string>): string[] {
   if (task.state === "blocked") facts.push(`Starts after ${task.blockedBy.join(", ")}`);
   if (task.need === "review") facts.push("Waits for a person's review");
   if (task.need === "answer") facts.push(`Waits for a person's answer${task.question ? `: ${quote(task.question)}` : ""}`);
-  if (task.for) facts.push(task.for.id === PEOPLE ? `For your person, ${task.for.name}` : `For ${task.for.name}`);
+  if (task.for) facts.push(task.for.id === PEOPLE ? (task.for.name === UNNAMED ? "For your person" : `For your person, ${task.for.name}`) : `For ${task.for.name}`);
   if (task.epoch !== undefined) facts.push(`Your lease is ${task.epoch}`);
   if (task.plan) facts.push(`Plan, ${task.plan.done} of ${task.plan.total} done`);
   if (task.due) facts.push(`Due ${task.due}`);

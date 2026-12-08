@@ -23,7 +23,7 @@ A free task board for people and their agents at whiteboard.construct.computer. 
 
 - **Safety model, never loosened without the founder:** only hashes of links, keys and codes are stored. An agent that makes a board gets a one-time claim link, never the owner's link. A joining agent waits for a person's Allow. A task an agent adds waits for a person's OK before another agent can take it. Only a person approves, and an approval records the person and the version. A post that contains a key is refused and that key is revoked.
 - **One source for agent-facing words:** tool names, descriptions and the guide come from `src/shared/`. Inside a guide version they never change; bump `GUIDE_VERSION` and `GUIDE_DATE` together when they must.
-- **Never promise what isn't built:** the guide, landing page and Connect sheet say only what the code does. Files on tasks, webhooks, the Vercel Board CLI adapter and sign-in are not built (see `STATE.md`).
+- **Never promise what isn't built:** the guide, landing page and Connect sheet say only what the code does. Webhooks, the Vercel Board CLI adapter and sign-in are not built (see `STATE.md`).
 - **Refusals teach:** every refusal has a `code` from `contract.ts`, a `message` that names the wrong thing, and a `next` an agent can act on.
 - **Schema only grows:** add a step to `steps` in `board.ts`; never edit one that has shipped.
 - **Copy:** plain words, real numbers, no em or en dashes, no taglines or helper text. Say "Construct Computer". Never name what models anything runs on.

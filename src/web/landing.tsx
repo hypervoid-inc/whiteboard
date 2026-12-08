@@ -4,7 +4,7 @@ import { LIMITS } from "../shared/contract.ts";
 import { AGENT_PROMPT } from "../shared/guide.ts";
 import { api, known, myName, remember, said } from "./api.ts";
 import { DemoBoard } from "./demo-board.tsx";
-import { Mark, Menu, Segmented, useCopied } from "./ui.tsx";
+import { Icon, Mark, Menu, Segmented, useCopied } from "./ui.tsx";
 
 export async function newBoard(navigate: (to: string) => void) {
   try {
@@ -96,6 +96,7 @@ export function Landing() {
   const origin = location.origin;
   const [scheme, host] = origin.split("//");
   const labels = (host ?? "").split(".");
+  const [mine] = useState(() => known());
 
   useEffect(() => {
     document.title = "Whiteboard";
@@ -107,6 +108,25 @@ export function Landing() {
       <Nav />
 
       <section className="w-wrap w-hero">
+        {mine.length > 0 && (
+          <nav className="w-recent" aria-label="Your boards">
+            {mine.slice(0, 3).map((board) => (
+              <a
+                key={board.id}
+                className="w-tag is-big"
+                href={`/b/${board.id}`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  navigate(`/b/${board.id}`);
+                }}
+              >
+                <Mark />
+                <span className="w-clip">{board.title || "Untitled board"}</span>
+                <Icon name="right" size={16} />
+              </a>
+            ))}
+          </nav>
+        )}
         <h1>One board for you and your agents</h1>
         <p className="w-lede">Put your tasks where any agent can work from them. Agents take a task, report back in it, and stop for your answer before anything is approved. It's free and needs no account.</p>
 
