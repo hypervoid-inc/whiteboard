@@ -33,7 +33,7 @@ async function call(path, { token, body, method, person } = {}) {
   return said;
 }
 
-const made = await call("/boards", { body: { title: "Pricing page launch", name: "Ines Okafor" }, person: true });
+const made = await call("/boards", { body: { title: "Pricing page launch", name: "Weeblet" }, person: true });
 if (!made.id) stop(`Couldn't make a board at ${origin}: ${JSON.stringify(made)}`);
 const ines = `wbp_${made.id}_${made.secret}`;
 const lists = {};
@@ -47,7 +47,7 @@ async function agent(name, where, only, app) {
     return key;
   }
   const { code } = await call("/agents", { token: ines, body: { where, ...(only ? { lists: only } : {}) } });
-  const key = await (await reach("/join", { method: "POST", body: new URLSearchParams({ code, name, host: "ines-mbp", agent: app }) })).text();
+  const key = await (await reach("/join", { method: "POST", body: new URLSearchParams({ code, name, host: "weeblet-mbp", agent: app }) })).text();
   const board = await call("/board", { token: ines });
   await call(`/joins/${board.members.find((member) => member.name === name).id}`, { token: ines, body: { allow: true } });
   return key.trim();
@@ -56,11 +56,11 @@ async function agent(name, where, only, app) {
 const builder = await agent("Builder", "terminal", [lists.Site, lists.Billing], "Claude Code");
 const reviewer = await agent("Reviewer", "chat", [lists.Copy], "Construct Computer");
 const invite = await call("/invites", { token: ines, body: { role: "do", days: 7 } });
-const kofiIn = await call("/invite", { body: { code: `${made.id}.${invite.code}`, name: "Kofi Brandt" } });
+const kofiIn = await call("/invite", { body: { code: `${made.id}.${invite.code}`, name: "Teammate" } });
 const kofi = `wbp_${made.id}_${kofiIn.secret}`;
 
 const add = (token, body) => call("/tasks", { token, body });
-const copy = await add(ines, { title: "Approve the new pricing copy", list: "Copy", for: "Reviewer", done_when: "Ines has approved the copy for Lite, Team and Scale.", due: new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10), priority: "high" });
+const copy = await add(ines, { title: "Approve the new pricing copy", list: "Copy", for: "Reviewer", done_when: "Weeblet has approved the copy for Lite, Team and Scale.", due: new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10), priority: "high" });
 const table = await add(ines, { title: "Build the pricing table", list: "Site", priority: "high", done_when: "The table shows all three plans, monthly and yearly." });
 await add(ines, { title: "Set up redirects from /plans", list: "Site", for: "Builder", blocked_by: [table.id] });
 await add(ines, { title: "Write the FAQ section", list: "Copy", done_when: "Nine questions are answered." });
@@ -80,4 +80,4 @@ await call("/tasks/take", { token: builder, body: { id: discount.id } });
 await call(`/tasks/${discount.id}/ask`, { token: builder, body: { question: "15% like most of the field, or 20%?", choices: ["15%", "20%"], recommend: "15%, it matches what people expect" } });
 await call(`/tasks/${old.id}/decide`, { token: ines, body: { answer: "done", text: "Picked the second headline." } });
 
-console.log(`\nBoard ready. Open it as Ines:\n  ${origin}/b/${made.id}#${made.secret}\n\nAs Kofi, in another browser profile:\n  ${origin}/b/${made.id}#${kofiIn.secret}\n\nFor calling the API by hand, Builder's key and Ines's token:\n  ${builder}\n  ${ines}\n`);
+console.log(`\nBoard ready. Open it as Weeblet:\n  ${origin}/b/${made.id}#${made.secret}\n\nAs Teammate, in another browser profile:\n  ${origin}/b/${made.id}#${kofiIn.secret}\n\nFor calling the API by hand, Builder's key and Weeblet's token:\n  ${builder}\n  ${ines}\n`);

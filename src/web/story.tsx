@@ -76,14 +76,14 @@ interface Owner {
   term?: boolean;
 }
 
-const DANA: Look = { tint: "rose", eyes: "dot", mouth: "smile" };
+const WEEBLET: Look = { tint: "rose", eyes: "dot", mouth: "smile" };
 const YOU: Look = { tint: "blue", eyes: "dot", mouth: "smile" };
 
 const OWNERS: readonly [Owner, Owner, Owner, Owner] = [
   { name: "Claude Code", place: "Your laptop", at: "on your laptop", mark: "claude", term: true },
-  { name: "Codex", place: "Kofi's laptop", at: "on Kofi's laptop", mark: "codex" },
+  { name: "Codex", place: "A teammate's laptop", at: "on a teammate's laptop", mark: "codex" },
   { name: "Construct Computer", place: "A browser tab", at: "in a browser tab", mark: "construct" },
-  { name: "Dana", place: "Her notes", at: "on her laptop", look: DANA }
+  { name: "Weeblet", place: "Their notes", at: "on their laptop", look: WEEBLET }
 ];
 
 type Ring = "up" | "work" | "need" | "done";
@@ -129,7 +129,7 @@ const POINTERS: readonly Pointer[] = [
   { name: "Claude Code", color: "#d9480f", mark: "claude", on: "table", join: 0.46 },
   { name: "Codex", color: "#0b7a57", mark: "codex", on: "faq", join: 0.49 },
   { name: "Construct Computer", color: "#2456c9", mark: "construct", on: "redirects", join: 0.52 },
-  { name: "Dana", color: "#b4236b", look: DANA, on: "compare", join: 0.55 },
+  { name: "Weeblet", color: "#b4236b", look: WEEBLET, on: "compare", join: 0.55 },
   { name: "You", color: "#2f6fed", look: YOU, on: "ask", join: 0.84 }
 ];
 

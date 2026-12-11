@@ -19,7 +19,7 @@ The design canvas is the source: https://claude.ai/code/artifact/ed81e9d1-682c-4
 - What is selected has one look everywhere: a quiet accent tint with a hairline accent edge (`--w-sel`, `--w-sel-edge`), on rows, cards, list filters, chosen answers and the lane under a dragged card. Picked for several adds a full ring. A picked face is ringed in its own shape with a gap, and its live dot notches the ring.
 - Every box a person types in has the kit's field edge and focus, a 1.5px accent ring with a soft halo (`--w-field-edge`, `--w-field-focus`). Renaming in place keeps the shape of what is renamed: a list's name is edited inside its pill, the board's in a box the size of its name.
 - A button whose words change, as Copy turns to Copied, keeps the width of the longer words (`Swap` in `src/web/ui.tsx`).
-- Words about a task read like a person said them, after v3's own pass: "Builder started working on this", "Ines assigned this to Builder", "Builder stopped responding, so this is back in Up next", "Builder is working on it", "Start working on it". The standing words stay: Needs you, Working, Up next, Done. The board writes a timeline line when it happens, so lines written before a change keep their old words.
+- Words about a task read like a person said them, after v3's own pass: "Builder started working on this", "Weeblet assigned this to Builder", "Builder stopped responding, so this is back in Up next", "Builder is working on it", "Start working on it". The standing words stay: Needs you, Working, Up next, Done. The board writes a timeline line when it happens, so lines written before a change keep their old words.
 - Works at 390 pixels wide with no sideways scroll, and in dark.
 
 ## On the board

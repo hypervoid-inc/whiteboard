@@ -63,9 +63,9 @@ export function makeDemo(now = Date.now()): Demo {
   const ago = (minutes: number) => now - minutes * MIN;
   const person = (id: string, name: string, look: Look, extra: Partial<MemberRow> = {}): MemberRow => ({ id, kind: "person", name, look, role: "do", status: "active", lists: null, live: true, ...extra });
   const [a, b, c, d, e] = shuffle(POOL).map(([mark, name, look], index): MemberRow => ({ id: `a_${mark}`, kind: "agent", name, look, mark, client: name, role: "do", status: "active", lists: null, where: index === 1 ? "chat" : index === 2 ? "server" : "terminal", live: index !== 2, seenAt: ago(index === 2 ? 9 : 1) }));
-  const ines = person("p_ines", "Ines Okafor", { tint: "blue", eyes: "dot", mouth: "smile" }, { role: "manage", you: true });
-  const kofi = person("p_kofi", "Kofi Brandt", { tint: "lemon", eyes: "smile", mouth: "grin" });
-  const maya = person("p_maya", "Dana Reyes", { tint: "rose", eyes: "wink", mouth: "smile" }, { live: false });
+  const ines = person("p_ines", "Weeblet", { tint: "blue", eyes: "dot", mouth: "smile" }, { role: "manage", you: true });
+  const kofi = person("p_kofi", "Teammate", { tint: "lemon", eyes: "smile", mouth: "grin" });
+  const maya = person("p_maya", "Designer", { tint: "rose", eyes: "wink", mouth: "smile" }, { live: false });
   const builder = { ...a!, lists: ["site", "billing"] };
   const reviewer = { ...b!, lists: ["copy"] };
   const scout = { ...c!, lists: ["billing"] };
@@ -86,22 +86,22 @@ export function makeDemo(now = Date.now()): Demo {
     task("tsk_redir", "Set up redirects from /plans", "site", { state: "blocked", blockedBy: ["tsk_table"], for: who(builder) }),
     task("tsk_inv", "Check invoices show the new plan names", "billing", { addedBy: who(scout), okBy: undefined }),
     task("tsk_d1", "Compare our plans with five others", "billing", { state: "done", holder: who(scout), result: "A table of five pricing pages and what each puts first", closedAt: ago(140) }),
-    task("tsk_d2", "Draft three headlines", "copy", { state: "done", holder: who(maya), result: "Ines picked the second", closedAt: ago(190) })
+    task("tsk_d2", "Draft three headlines", "copy", { state: "done", holder: who(maya), result: "Weeblet picked the second", closedAt: ago(190) })
   ];
   const post = (id: string, by: MemberRow | null, text: string, minutes: number, kind: Post["kind"] = "post"): Post => ({ id, ...(by ? { by: who(by) } : {}), kind, text, at: ago(minutes) });
   const extra: Record<string, Extra> = {
     tsk_copy: {
-      doneWhen: "Ines has approved the copy for Lite, Team and Scale.",
+      doneWhen: "Weeblet has approved the copy for Lite, Team and Scale.",
       posts: [post("p1", null, `${reviewer.name} started working on this`, 52, "line"), post("p2", reviewer, "Scale's yearly price in the draft was $15 too high. Fixed, with a note left in the sheet.", 40), post("p3", ines, "Keep the seat limits word for word from the billing page.", 31, "changes")],
       result: { text: "All three plans match the billing sheet. I changed two lines on Team so the seat limit reads the same in both places.", files: [{ id: "fil_copy", name: "pricing-copy.md", type: "text/markdown", size: COPY.length }], checked: "Compared every price and limit with Billing sheet v7.", version: 2, by: who(reviewer), at: ago(12) }
     },
     tsk_disc: { posts: [post("p4", null, `${scout.name} started working on this`, 25, "line")], ask: { question: "15% like most competitors, or 20%?", choices: ["15%", "20%"], recommend: "15%. Four of the five plans I compared give 15 to 17%.", by: who(scout), at: ago(8) } },
     tsk_table: { doneWhen: "The table shows all three plans, monthly and yearly.", posts: [post("p5", null, `${builder.name} started working on this`, 44, "line"), post("p6", builder, "3 of 4 checks pass. The yearly toggle still shows monthly prices.", 6)] },
-    tsk_docs: { posts: [post("p7", null, "Kofi Brandt started working on this", 70, "line")] },
+    tsk_docs: { posts: [post("p7", null, "Teammate started working on this", 70, "line")] },
     tsk_faq: { doneWhen: "Nine questions are answered.", posts: [] },
     tsk_inv: { posts: [post("p8", scout, "Two invoices from last week still say Pro. Worth checking before launch.", 15)] },
     tsk_d1: { posts: [], result: { text: "A table of five pricing pages and what each puts first.", version: 1, by: who(scout), at: ago(140) } },
-    tsk_d2: { posts: [], result: { text: "Ines picked the second.", version: 1, by: who(maya), at: ago(190) } }
+    tsk_d2: { posts: [], result: { text: "Weeblet picked the second.", version: 1, by: who(maya), at: ago(190) } }
   };
   const view: BoardView = {
     id: "demo",
@@ -231,7 +231,7 @@ export function demoAct(demo: Demo, method: string, path: string, body: Record<s
       const files = Array.isArray(body.files) ? body.files.map((file: Record<string, unknown>) => keep(demo, file)) : [];
       const next = patch(demo, task.id, {}, [{ ...line(demo, text, me, "post"), ...(files.length ? { files } : {}) }]);
       const holder = task.holder && member(demo, task.holder.id);
-      if (holder?.kind === "agent") later(2200, (current) => patch(current, task.id, { note: "Folding in Ines's note" }, [line(current, "Got it. I'll fold that in and post here when it's done.", holder, "post")]));
+      if (holder?.kind === "agent") later(2200, (current) => patch(current, task.id, { note: "Folding in Weeblet's note" }, [line(current, "Got it. I'll fold that in and post here when it's done.", holder, "post")]));
       return ok(next);
     }
     if (verb === "decide") {

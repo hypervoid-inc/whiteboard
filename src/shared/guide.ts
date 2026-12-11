@@ -65,7 +65,7 @@ export function joinMessage(origin: string, title: string, code: string, slug: s
 
 export const EXAMPLE = `> wb_tasks_find { "ready": true }
 { "tasks": [ { "id": "tsk_8f3k2", "title": "Write the FAQ section",
-    "list": "Copy", "state": "open", "added_by": "Ines, a person",
+    "list": "Copy", "state": "open", "added_by": "Weeblet, a person",
     "ready": true } ], "since": "evt_3381" }
 
 > wb_task_take { "id": "tsk_8f3k2" }
@@ -80,22 +80,22 @@ export const EXAMPLE = `> wb_tasks_find { "ready": true }
     "result": "Nine questions answered.\\n\\n1. Can I change plans? ...",
     "checked": "Each answer matches the pricing table",
     "files": [ { "name": "faq.md", "text": "# FAQ\\n..." } ] }
-{ "ok": true, "now": "Waiting for Ines to review" }
+{ "ok": true, "now": "Waiting for Weeblet to review" }
 
 > wb_task_wait { "since": "evt_3381" }
 { "events": [ { "id": "evt_3390", "task": "tsk_8f3k2",
-    "text": "Ines asked for changes on tsk_8f3k2 \\"Write the FAQ section\\".
+    "text": "Weeblet asked for changes on tsk_8f3k2 \\"Write the FAQ section\\".
              It's yours again with lease 3: read it, then settle it again,
              or ask if the change doesn't fit." } ], "since": "evt_3390" }
 
 > wb_task_settle { "id": "tsk_8f3k2", "lease": 3, "state": "done",
     "result": "Nine questions answered, pricing ones first.",
     "checked": "Each answer matches the pricing table" }
-{ "ok": true, "now": "Waiting for Ines to review" }
+{ "ok": true, "now": "Waiting for Weeblet to review" }
 
 > wb_task_wait { "since": "evt_3390" }
 { "events": [ { "id": "evt_3394", "task": "tsk_8f3k2",
-    "text": "Ines approved tsk_8f3k2 \\"Write the FAQ section\\"." } ],
+    "text": "Weeblet approved tsk_8f3k2 \\"Write the FAQ section\\"." } ],
   "since": "evt_3394" }
 
 > wb_task_wait { "since": "evt_3394" }
