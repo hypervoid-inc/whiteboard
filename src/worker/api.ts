@@ -5,6 +5,7 @@ import { TOOLS } from "../shared/tools.ts";
 import { type Args, refusal } from "./input.ts";
 import { NO_KEY, bearer, call, fileResponse, input, isAgent, isStoredFile, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
 import { readClient } from "./oauth.ts";
+import { changed, report } from "./analytics.ts";
 import { a2a } from "./a2a.ts";
 
 type C = Context<{ Bindings: Env }>;
@@ -23,7 +24,11 @@ const op = (name: string, extra?: (c: C) => Args) => async (c: C) => {
   if (!token) return say(NO_KEY);
   const args = await read(c, extra?.(c));
   if (isRefusal(args)) return say(args);
-  return say(shaped(token, name, await call(ctxOf(c), token, name, args)));
+  const started = Date.now();
+  const got = await call(ctxOf(c), token, name, args);
+  const change = changed(name, args, got, started, "http");
+  if (change) report(c.req.raw, token, [change]);
+  return say(shaped(token, name, got));
 };
 
 const KEEP_ALIVE_MS = 30_000;
@@ -102,6 +107,7 @@ export const api = new Hono<{ Bindings: Env }>()
     const code = at.code.slice(at.board.length + 1);
     if (args.peek) return say(await stub.preview("claim", code));
     const got = await stub.claim(code, typeof args.name === "string" ? args.name : undefined, args.look);
+    report(c.req.raw, null, [{ event: "board_claimed", properties: { ok: !isRefusal(got) } }], at.board);
     return say(isRefusal(got) ? got : { id: at.board, secret: got.secret });
   })
   .post("/invite", async (c) => {
@@ -113,6 +119,7 @@ export const api = new Hono<{ Bindings: Env }>()
     const code = at.code.slice(at.board.length + 1);
     if (args.peek) return say(await stub.preview("invite", code));
     const got = await stub.invited(code, typeof args.name === "string" ? args.name : undefined, args.look);
+    report(c.req.raw, null, [{ event: "invite_accepted", properties: { ok: !isRefusal(got) } }], at.board);
     return say(isRefusal(got) ? got : { id: at.board, secret: got.secret });
   })
   .post("/join", async (c) => {
@@ -121,6 +128,8 @@ export const api = new Hono<{ Bindings: Env }>()
     const at = coded(args.code, "-");
     if (!at) return say(refusal("not_allowed", "That code isn't good.", "Ask your person for a new message from Connect an agent on the board."));
     const got = await stubOf(ctxOf(c), at.board).join(at.code, typeof args.name === "string" ? args.name : undefined, typeof args.host === "string" ? args.host : undefined, saidApp(c.req.raw, args));
+    const app = saidApp(c.req.raw, args);
+    report(c.req.raw, isRefusal(got) ? null : got.key, [{ event: "agent_join_requested", properties: { ok: !isRefusal(got), ...(isRefusal(got) ? { refusal: got.error.code } : {}), agent_said: typeof app === "string" ? app : null } }], at.board);
     if (isRefusal(got)) return say(got);
     if ((c.req.header("accept") ?? "").includes("json")) return say({ key: got.key, board: got.board, mcp: `${new URL(c.req.url).origin}/mcp`, next: "Reply to your person, then call wb_task_wait: it answers as soon as they allow you onto the board." });
     return c.text(`${got.key}\n`, 200, { "Cache-Control": "no-store" });

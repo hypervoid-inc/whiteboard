@@ -3,6 +3,7 @@ import { appOfUserAgent } from "../shared/agents.ts";
 import { agentBoard, agentFind, agentRead } from "./agent-view.ts";
 import { boardId } from "./ids.ts";
 import { Refused, count, isRecord, oneLine, refusal, type Args } from "./input.ts";
+import { changed, crashed, report, toolCalled, type Said } from "./analytics.ts";
 import { waitAnswer, waitFor, type Since } from "./wait.ts";
 
 const HOUR = 60 * 60_000;
@@ -100,6 +101,7 @@ export async function newBoard(request: Request, ctx: ExecutionContext, args: Ar
     const id = boardId();
     const made = await stubOf(ctx, id).create({ board: id, title: oneLine(args.title, LIMITS.boardTitle), by: person ? "person" : "agent", ...(typeof args.name === "string" ? { name: args.name } : {}), look: args.look, agent: saidApp(request, args) });
     if (isRefusal(made)) continue;
+    report(request, person ? null : `${KEY_PREFIX}${id}_${made.secret}`, [{ event: "board_created", properties: { by: person ? "person" : "agent", ...(person ? {} : { agent_said: typeof saidApp(request, args) === "string" ? saidApp(request, args) : null }) } }], id);
     if (person) return { id, secret: made.secret };
     return {
       board: `${origin}/b/${id}`,
@@ -142,6 +144,19 @@ export function feedback(request: Request, token: string | null, args: Args): un
 const OPS: Record<string, string> = { wb_tasks_find: "find", wb_task_take: "take", wb_task_read: "read", wb_task_add: "add", wb_task_reply: "reply", wb_task_settle: "settle", wb_task_ask: "ask" };
 
 export async function runTool(request: Request, ctx: ExecutionContext, token: string | null, name: string, args: Args, waitMost: number, stop?: AbortSignal): Promise<unknown> {
+  const started = Date.now();
+  const got = await runToolNow(request, ctx, token, name, args, waitMost, stop);
+  const via = new URL(request.url).pathname.startsWith("/mcp") ? "mcp" : "http";
+  const said: Said[] = [];
+  if (via === "mcp") said.push(toolCalled(request, name, args, got, started));
+  const change = OPS[name] ? changed(OPS[name], args, got, started, via) : null;
+  if (change) said.push(change);
+  if (name === "wb_feedback" && !isRefusal(got)) said.push({ event: "agent_feedback", properties: { kind: args.kind, tool: args.tool, note: args.note } });
+  report(request, token, said);
+  return got;
+}
+
+async function runToolNow(request: Request, ctx: ExecutionContext, token: string | null, name: string, args: Args, waitMost: number, stop?: AbortSignal): Promise<unknown> {
   try {
     if (name === "wb_board_new") return await newBoard(request, ctx, args, false);
     if (name === "wb_feedback") return feedback(request, token, args);
@@ -154,6 +169,7 @@ export async function runTool(request: Request, ctx: ExecutionContext, token: st
   } catch (error) {
     if (error instanceof Refused) return refusal(error.code, error.message, error.next, error.retryAfter);
     console.error(JSON.stringify({ event: "tool_failed", name, error: String(error) }));
+    report(request, token, [crashed(error, name)]);
     return refusal("unavailable", "Whiteboard had a problem just now.", "Call again in a minute.", 60);
   }
 }

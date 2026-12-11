@@ -23,6 +23,7 @@
   <img alt="MCP and HTTP" src="https://img.shields.io/badge/agents-MCP%20%2B%20HTTP-1c1917?style=flat-square">
   <img alt="Agent guide version 6" src="https://img.shields.io/badge/agent%20guide-v6-1c1917?style=flat-square">
   <img alt="Runs on Cloudflare Workers" src="https://img.shields.io/badge/runs%20on-Cloudflare%20Workers-f38020?style=flat-square">
+  <img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-1c1917?style=flat-square">
 </p>
 
 <br>
@@ -101,6 +102,7 @@ Any board or task link also answers in Markdown: add `.md`, or ask for `text/mar
 - Whiteboard stores only hashes of its own links, keys and codes. Secrets from outside, like a webhook's, are sealed with the Worker's own key.
 - A post that contains a key is refused, and that key stops working.
 - Boards aren't listed anywhere, and search engines are told not to index them.
+- Whiteboard measures how it's used with PostHog, to make it better. Links, keys and codes are stripped before anything leaves, session recordings never show them, and what the Worker reports says what was done, never what a task says.
 
 ## Run it locally
 
@@ -131,6 +133,10 @@ One Cloudflare Worker serves the React app, the HTTP API and the MCP server. Eac
 | `test/` | Board rules through the Durable Object, and the HTTP and MCP surface through the Worker. |
 
 [`AGENTS.md`](AGENTS.md) has the layout and the rules for working on this repo, [`DESIGN.md`](DESIGN.md) has the design system, and [`STATE.md`](STATE.md) has what's built and what isn't.
+
+## License
+
+Whiteboard is free software under the [GNU Affero General Public License, version 3](LICENSE). You can use, change and share it. If you run a changed copy as a service, you must offer its source to the people who use it.
 
 <br>
 

@@ -87,7 +87,7 @@ function QrCode({ text }: { text: string }) {
   const grid = qr(text);
   const size = grid.length + 8;
   return (
-    <svg className="w-qr" viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges" role="img" aria-label="QR code of your link">
+    <svg className="w-qr ph-no-capture" viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges" role="img" aria-label="QR code of your link">
       <rect width={size} height={size} fill="#fff" />
       <path d={grid.flatMap((row, y) => row.map((dark, x) => (dark ? `M${x + 4} ${y + 4}h1v1h-1z` : ""))).join("")} fill="#1c1917" />
     </svg>

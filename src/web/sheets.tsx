@@ -178,11 +178,11 @@ export function JoinBox({ view, code, failed, retry, primary = false }: { view: 
       <div className="w-handoff">
         <Face who={CONSTRUCT} size="lg" tip={false} />
         <strong className="w-handoff-name">Construct Computer</strong>
-        <a className={`button small${primary ? " primary" : ""}`} href={code ? constructLink(message) : undefined} aria-disabled={!code} aria-label="Open in Construct Computer" target="_blank" rel="noopener noreferrer">
+        <a className={`button small ph-no-capture${primary ? " primary" : ""}`} href={code ? constructLink(message) : undefined} aria-disabled={!code} aria-label="Open in Construct Computer" target="_blank" rel="noopener noreferrer">
           Open
         </a>
       </div>
-      <div className="w-code is-sunk">
+      <div className="w-code is-sunk ph-no-capture">
         <header>
           <span>Or paste this into any agent</span>
           {failed ? (
@@ -265,7 +265,7 @@ export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardVie
       )}
       {hooking && <HookForm member={member} path={path} act={act} onDone={() => setHooking(false)} />}
       {key && (
-        <div className="w-code is-sunk">
+        <div className="w-code is-sunk ph-no-capture">
           <header>
             <span>Its new address, shown once</span>
             <button type="button" className="small" onClick={() => copy(key)}>
@@ -283,7 +283,7 @@ export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardVie
               <Swap done={copied} label="Copy" doneLabel="Copied" />
             </button>
           </header>
-          <pre className="is-prose">{again}</pre>
+          <pre className="is-prose ph-no-capture">{again}</pre>
         </div>
       )}
       {manage && (
@@ -318,7 +318,7 @@ function HookForm({ member, path, act, onDone }: { member: MemberRow; path: stri
   if (secret)
     return (
       <div className="w-hook">
-        <div className="w-code is-sunk">
+        <div className="w-code is-sunk ph-no-capture">
           <header>
             <span>Webhook secret, shown only once</span>
             <button type="button" className="small" onClick={() => copy(secret)}>

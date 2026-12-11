@@ -7,6 +7,7 @@ import { api, known, myName, remember, said } from "./api.ts";
 import { MarkArt, MarkGlyph } from "./face.tsx";
 import { keepStage } from "./first-run.tsx";
 import { Story } from "./story.tsx";
+import { track } from "./analytics.ts";
 import { Icon, Mark, Menu, Swap, useCopied } from "./ui.tsx";
 
 export async function newBoard(navigate: (to: string) => void) {
@@ -66,6 +67,7 @@ export function Footer() {
           <a href="/openapi.json">API</a>
           <a href="https://construct.computer/privacy/">Privacy</a>
           <a href="https://construct.computer/terms/">Terms</a>
+          <a href="https://github.com/hypervoid-inc/whiteboard">Source</a>
         </nav>
       </div>
     </footer>
@@ -148,7 +150,13 @@ export function Landing() {
               <button type="button" className="primary" onClick={() => void newBoard(navigate)}>
                 New board
               </button>
-              <button type="button" onClick={() => copy(AGENT_PROMPT(origin))}>
+              <button
+                type="button"
+                onClick={() => {
+                  copy(AGENT_PROMPT(origin));
+                  track("prompt_copied", { where: "hero" });
+                }}
+              >
                 <Swap done={copied} label="Copy the prompt for your agent" doneLabel="Copied" />
               </button>
             </div>
@@ -230,7 +238,14 @@ export function Landing() {
             /skill.md. Make a board, add your plan as tasks and send me the claim link. Then set yourself up as the guide says, so you start on each task the moment it's ready.
           </p>
           <div className="w-acts">
-            <button type="button" className="primary" onClick={() => copyBelow(AGENT_PROMPT(origin))}>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                copyBelow(AGENT_PROMPT(origin));
+                track("prompt_copied", { where: "agents" });
+              }}
+            >
               <Swap done={copiedBelow} label="Copy prompt" doneLabel="Copied" />
             </button>
             <a className="w-link" href="/agents">

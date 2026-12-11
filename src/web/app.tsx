@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Route, Switch, useLocation } from "wouter";
 import { remember, secretOf } from "./api.ts";
 import { BoardScreen, type BoardProps } from "./board.tsx";
@@ -7,7 +7,8 @@ import { Guide } from "./guide.tsx";
 import { Landing, newBoard } from "./landing.tsx";
 import { ConnectSheet, ShareSheet } from "./sheets.tsx";
 import { Confirm, Skeleton, Toasts, type Asking } from "./ui.tsx";
-import { personToken } from "../shared/contract.ts";
+import { isClosed, personToken } from "../shared/contract.ts";
+import { setBoard, track } from "./analytics.ts";
 import { useAttention } from "./notify.ts";
 import type { Fetcher } from "./task.tsx";
 import { useBoard } from "./use-board.ts";
@@ -48,6 +49,18 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
   const { view, detail, gone, failed, act, read, secret, retry, live } = useBoard(id, door.invite ? null : door.secret, door.spare, task);
 
   useAttention(view);
+  // What happens on this board is grouped under it in PostHog, and its opening says what it held
+  useEffect(() => {
+    setBoard(id);
+    return () => setBoard(null);
+  }, [id]);
+  const opened = useRef<string | null>(null);
+  useEffect(() => {
+    if (!view || opened.current === id) return;
+    opened.current = id;
+    const active = view.members.filter((member) => member.status === "active");
+    track("board_opened", { view: mode === "columns" ? "canvas" : "list", people: active.filter((member) => member.kind === "person").length, agents: active.filter((member) => member.kind === "agent").length, open_tasks: view.tasks.filter((one) => !isClosed(one.state)).length, lists: view.lists.length, empty: view.tasks.length === 0 });
+  }, [view, id, mode]);
   const fetcher = useCallback<Fetcher>(
     async (owner, file) => {
       if (!secret) return null;
@@ -62,8 +75,11 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
       if (to.home) navigate("/");
       else if (to.fresh) void newBoard(navigate);
       else if (to.board) navigate(`/b/${to.board}`);
-      else if (to.sheet) setSheet(to.sheet);
-      else if (to.mode) {
+      else if (to.sheet) {
+        setSheet(to.sheet);
+        track("sheet_opened", { sheet: to.sheet });
+      } else if (to.mode) {
+        track("view_switched", { to: to.mode === "columns" ? "canvas" : "list" });
         localStorage.setItem(MODE, to.mode);
         setMode(to.mode);
       } else if ("task" in to) navigate(to.task ? `/b/${id}/t/${to.task}` : `/b/${id}`);

@@ -167,7 +167,17 @@ Still true, and not fixed here: an agent in a chat app (Claude or ChatGPT in a b
 - The code is public at https://github.com/hypervoid-inc/whiteboard (made by the founder's ask, history checked for secrets first).
 - Production is the Worker `whiteboard` on the Construct Cloudflare account, at https://whiteboard.construct.computer. Use the CLI's `construct` profile (`pnpm exec cf ... --profile construct`); the default profile is another account.
 - The first deploy was made from this machine and set the Worker secrets `WB_SECRET`, `VAPID_PUBLIC` and `VAPID_PRIVATE`, freshly generated and kept nowhere else. Never set them again: a new `WB_SECRET` breaks every sealed webhook, routine and push subscription, and a new VAPID pair breaks every phone's notifications.
+- License: GNU AGPL 3.0 only (`LICENSE`, `package.json`), the founder's choice on 11 December 2026. The site's footer links to the source, as the AGPL asks of a service people use over a network.
 - Cloudflare Workers Builds deploys every push to `main`: build command `pnpm check`, deploy command `pnpm run deploy`, previews off, with the account's existing build token, like `v3-landing`.
+
+## Analytics, 11 December 2026
+
+PostHog, set up after v3 (`apps/web/src/analytics.ts`) and the landing site (`src/lib/server-events.ts`), in the same project (`phc_Wgx...`, EU) with `app: "whiteboard"`. Only the live site reports; a dev server can try it with localStorage `wb:analytics` set to `on` (environment `development`).
+
+- The app (`src/web/analytics.ts`): `posthog-js` 1.453.2, bundled with nothing fetched from PostHog, loaded 1.5 s after the page, sent through `https://x.construct.computer`. Pageviews, clicks, copied text, rage and dead clicks, heatmaps, web vitals, errors, console logs and session recordings, plus `board_opened`, `view_switched`, `sheet_opened` and `prompt_copied`. Everything on a board is in the PostHog group `board`. The app's calls carry PostHog's tracing headers, so the Worker's events sit with the person's visit.
+- The Worker (`src/worker/analytics.ts`): straight to PostHog's EU `/batch/`, after the answer. `$mcp_tool_call` for each MCP tool call in PostHog's MCP-analytics shape (without `@posthog/mcp`, which would change the tools agents see), an event for every change to a board by a person or an agent (`task_added`, `task_taken`, `task_settled`, `task_decided` and the rest), `board_created`, `board_claimed`, `invite_accepted`, `agent_join_requested`, `agent_feedback`, and crashes. An agent is `agent:<hash of its key>`. Events carry which fields were sent and how a call went, never a task's words.
+- Secrets: `redact` in `src/shared/analytics.ts` clears board secrets after `#` (encoded too), keys, person tokens, webhook secrets and codes from every event and recording, with one test. The part of an address after `#` is never kept, recordings keep a call's timing but never its headers or body, and what shows a secret on screen carries `ph-no-capture`. Checked in a browser: 11 requests to the proxy, all 200, 302 KB decoded, no secret in any of it.
+- Not done: source maps for readable stack traces (needs `POSTHOG_PERSONAL_API_KEY` in Workers Builds, as `v3-landing` has), and a consent switch (v3's lives in its account settings; Whiteboard has no accounts).
 
 ## Founder has not confirmed
 
