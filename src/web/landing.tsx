@@ -227,7 +227,7 @@ export function Landing() {
             <wbr />
             {labels.slice(1).join(".")}
             <wbr />
-            /skill.md. Make a board, add your plan as tasks, and send me the claim link.
+            /skill.md. Make a board, add your plan as tasks and send me the claim link. Then set yourself up as the guide says, so you start on each task the moment it's ready.
           </p>
           <div className="w-acts">
             <button type="button" className="primary" onClick={() => copyBelow(AGENT_PROMPT(origin))}>

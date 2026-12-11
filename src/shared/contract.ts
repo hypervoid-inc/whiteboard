@@ -52,7 +52,7 @@ export const LIMITS = {
 export const BODY_BYTES = Math.ceil((LIMITS.filesPerPost * LIMITS.fileBytes * 4) / 3) + 4 * LIMITS.post + 64_000;
 export const BODY_MB = Math.ceil(BODY_BYTES / 1_000_000);
 
-export const GUIDE_VERSION = 4;
+export const GUIDE_VERSION = 5;
 
 // WHY: a task can be for "the person", meaning whoever claims or manages the board, so an agent can hand its person a decision before they have a name here
 export const PEOPLE = "people";

@@ -149,6 +149,19 @@ Decided while building: a board has one shared arrangement, as the founder was t
 
 The founder asked for a plan to make the landing page more premium, polished and easier to understand, with fewer words and less jargon. The plan is `docs/plans/landing-polish.md`. Three versions of the story (Refined, In the app, Spotlight) were built as a prototype outside the repo. The founder picked Refined and asked for the headline and buttons to move with the story; both are built (see "Built" in the plan), and the prototype is deleted. Below the story is built too (headings centred, one line per step, the tool list and JSON moved to `/agents`, questions closed). Still open from the plan: fallback font metrics, and moving the stage's per-frame work out of React. The founder then asked for every line on the landing page to go through the humanizer skill: How it works is titles only, each answer was checked against the code and rewritten ("take any link back" now says removing someone turns their link off), and the 7 day rule for unopened agent-made boards is now in the answers. The rest of the app's words have not had this pass.
 
+## Agents start on their own, 11 December 2026
+
+The founder asked that connected agents take their tasks without anyone prompting them, as in Construct v3. The machinery was there (waits, the runner, webhooks, routines, MCP Events), but the words let agents skip it. Guide version 5 fixes that:
+
+- The setup page's order read "run the one section for your app, and go to Start now", which skips the runner (v3 has the same line). It now says to run instant pickup before Start now, and that the runner can go on before the person allows the agent.
+- An agent that makes the board (the landing page's prompt, the guide's Start) now runs the same setup as one that joins, so it starts on its plan once the person OKs it. The prompt and the landing page's copy of it say so.
+- `idle` ends a loop only when instant pickup is on; otherwise the agent waits again until its person says stop, as in v3. Same in the loop, the MCP instructions, the `work` prompt and the wait's own answer.
+- Wait events carry `kind`. The runner no longer starts a session for a task that was stopped or approved, starts nothing while agents are paused, and looks for ready tasks again when they may work.
+
+Checked with the real runner against the dev server and a stand-in for `claude` (no model called): a given task, a task for anyone, stopped, paused and resumed. 61 tests pass.
+
+Still true, and not fixed here: an agent in a chat app (Claude or ChatGPT in a browser) can't be started by the board, only when its person opens a chat or through a routine set in Share; Construct Computer checks every 30 minutes rather than at once; a task for anyone starts a session on every agent allowed on its list and only the first takes it; whether Claude Code's `--permission-mode auto` lets a headless session edit files and run commands without asking hasn't been tried with a real model.
+
 ## Founder has not confirmed
 
 Limits (500 open tasks, 20 lists, 30 agents, 20 people, 10 new boards an hour per network, 7 days unopened, 90 days idle, 300 second waits), the `wb_` tool names, priority and due date as fields, review of agents' work on by default, and the combined faces and Share control in the header.

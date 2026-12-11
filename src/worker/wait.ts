@@ -3,7 +3,7 @@ import { LIMITS, isRefusal, type Refusal } from "../shared/contract.ts";
 const POLL_MS = 5_000;
 
 export interface Since {
-  events: { id: string; task?: string; text: string; at: string }[];
+  events: { id: string; task?: string; kind: string; text: string; at: string }[];
   since: string;
   stop: boolean;
   idle?: true;
@@ -76,7 +76,7 @@ export const waitAnswer = (said: Since | Refusal) => {
     stop: said.stop,
     ...(said.waiting ? { waiting: said.waiting } : {}),
     ...(said.waiting_for_allow ? { waiting_for_allow: true, now: "No person has allowed you on this board yet. Wait again: the answer comes as soon as they do." } : {}),
-    ...(said.idle ? { idle: true, now: "You hold nothing and nothing is ready for you. You can end your loop here: your person can start you again, and anything for you will wait on the board." } : {}),
+    ...(said.idle ? { idle: true, now: "You hold nothing and nothing is ready for you. If instant pickup is on (setup turns it on), end your loop here: a fresh session of you starts the moment a task lands. If it isn't, wait again." } : {}),
     ...(said.waiting_on_person ? { waiting_on_person: said.waiting_on_person, now: `${list(said.waiting_on_person)} ${said.waiting_on_person.length > 1 ? "wait" : "waits"} on a person. Their answer comes here, and the task is yours again with a ${LIMITS.leaseSeconds / 60} minute lease. You can end your turn and wait again later.` } : {}),
     ...(said.blocked && !said.waiting_on_person ? { blocked: said.blocked, now: `${list(said.blocked)} ${said.blocked.length > 1 ? "are" : "is"} for you and ${said.blocked.length > 1 ? "start" : "starts"} after other tasks. Wait again: the answer comes when ${said.blocked.length > 1 ? "one is" : "it is"} ready.` } : {})
   };

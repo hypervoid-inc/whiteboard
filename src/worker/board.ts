@@ -2165,7 +2165,7 @@ export class Board extends DurableObject<Env> {
       const asked = !held.some((task) => task.state === "working") ? held.map((task) => task.id) : [];
       return { ...(asked.length && !ready ? { waiting_on_person: asked } : {}), ...(blocked.length && !ready && !held.some((task) => task.state === "working") ? { blocked } : {}) };
     };
-    const say = (events: EventDb[], cursor: number) => ({ events: events.map((event) => ({ id: `evt_${event.seq}`, ...(event.task ? { task: event.task } : {}), text: event.text, at: new Date(event.at).toISOString() })), since: `evt_${cursor}`, stop: Boolean(meta.paused), waiting: this.pending(me), ...(!events.length ? quiet() : {}) });
+    const say = (events: EventDb[], cursor: number) => ({ events: events.map((event) => ({ id: `evt_${event.seq}`, ...(event.task ? { task: event.task } : {}), kind: event.kind, text: event.text, at: new Date(event.at).toISOString() })), since: `evt_${cursor}`, stop: Boolean(meta.paused), waiting: this.pending(me), ...(!events.length ? quiet() : {}) });
     if (given === null) return say(this.all<EventDb>("SELECT * FROM events ORDER BY seq DESC LIMIT 200").filter(mine).slice(0, 10).reverse(), this.cursor());
     const scanned = this.all<EventDb>("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT 500", given);
     const page = scanned.filter(mine).slice(0, 20);
