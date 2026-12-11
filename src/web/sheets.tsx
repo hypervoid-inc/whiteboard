@@ -580,7 +580,7 @@ export function ShareSheet({ view, act, ask, onClose, connect }: { view: BoardVi
               }
             />
             <span className="w-grow" />
-            <button type="button" className={view.members.some((member) => member.status === "pending") ? "w-copy" : "primary w-copy"} onClick={() => void act<{ code: string }>("POST", "/invites", { role, days }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`))}>
+            <button type="button" className={view.members.some((member) => member.status === "pending") ? "w-copy" : "primary w-copy"} onClick={() => void act<{ code: string }>("POST", "/invites", { role, days }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`, "Your browser didn't let Whiteboard copy the invite link. Press Copy a new link again."))}>
               <Swap done={copied} label="Copy a new link" doneLabel="Copied" />
             </button>
           </div>

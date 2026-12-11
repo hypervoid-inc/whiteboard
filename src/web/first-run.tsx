@@ -137,7 +137,7 @@ function NameStep({ view, act, link, onCopied, onPhone, onNext }: { view: BoardV
         <button type="button" className="icon ghost" aria-label="Open on your phone" data-tip="Open on your phone" onClick={onPhone}>
           <Icon name="phone" />
         </button>
-        <button type="button" className="small" onClick={() => (copy(link), onCopied())}>
+        <button type="button" className="small" onClick={() => void copy(link, "Your browser didn't copy your link, so it isn't saved yet. Try again.").then((done) => done && onCopied())}>
           <Swap done={copied} label="Copy your link" doneLabel="Copied" />
         </button>
       </div>

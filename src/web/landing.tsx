@@ -153,8 +153,7 @@ export function Landing() {
               <button
                 type="button"
                 onClick={() => {
-                  copy(AGENT_PROMPT(origin));
-                  track("prompt_copied", { where: "hero" });
+                  void copy(AGENT_PROMPT(origin)).then((done) => done && track("prompt_copied", { where: "hero" }));
                 }}
               >
                 <Swap done={copied} label="Copy the prompt for your agent" doneLabel="Copied" />
@@ -242,8 +241,7 @@ export function Landing() {
               type="button"
               className="primary"
               onClick={() => {
-                copyBelow(AGENT_PROMPT(origin));
-                track("prompt_copied", { where: "agents" });
+                void copyBelow(AGENT_PROMPT(origin)).then((done) => done && track("prompt_copied", { where: "agents" }));
               }}
             >
               <Swap done={copiedBelow} label="Copy prompt" doneLabel="Copied" />

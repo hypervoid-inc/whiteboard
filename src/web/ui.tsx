@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { MARKS, MARK_NAMES, type MarkId } from "../shared/agents.ts";
 import type { Kind, Need, State, Tint } from "../shared/contract.ts";
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS, randomLook, type Look } from "../shared/look.ts";
-import { dismiss, onToasts, type ToastAction } from "./api.ts";
+import { dismiss, onToasts, toast, type ToastAction } from "./api.ts";
 import { FaceArt, MarkArt, TINT_FILL } from "./face.tsx";
 
 export { Face } from "./face.tsx";
@@ -399,13 +399,59 @@ export function Swap({ done, label, doneLabel }: { done: boolean; label: string;
   );
 }
 
-export function useCopied(): [boolean, (text: string) => void] {
+// WHY: a browser can refuse the clipboard (no permission, a page that isn't in front, a page that isn't https, an older browser), so copying tries the older way too, and the caller learns whether it worked instead of assuming it did
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // the older way below
+  }
+  // An open sheet makes the rest of the page inert, so the text to copy goes inside it
+  const was = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const host = was?.closest("dialog[open]") ?? document.body;
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.readOnly = true;
+  area.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none";
+  host.appendChild(area);
+  area.select();
+  let done = false;
+  try {
+    done = document.execCommand("copy");
+  } catch {
+    done = false;
+  }
+  area.remove();
+  was?.focus({ preventScroll: true });
+  return done;
+}
+
+// WHY: Safari copies only inside the press itself, so text that has to be fetched first goes to the clipboard as a promise; a fetch that fails still fails the copy
+export async function copyFetched(text: Promise<string>): Promise<boolean> {
+  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": text.then((one) => new Blob([one], { type: "text/plain" })) })]);
+      return true;
+    } catch {
+      // the older way, once the text is here
+    }
+  }
+  return copyText(await text);
+}
+
+export const NOT_COPIED = "Your browser didn't let Whiteboard copy that. Select the text and copy it yourself.";
+
+export function useCopied(): [boolean, (text: string, refused?: string) => Promise<boolean>] {
   const [copied, setCopied] = useState(false);
-  const copy = useCallback((text: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    });
+  const copy = useCallback(async (text: string, refused = NOT_COPIED) => {
+    if (!(await copyText(text))) {
+      toast(refused);
+      return false;
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+    return true;
   }, []);
   return [copied, copy];
 }

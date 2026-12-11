@@ -8,7 +8,7 @@ import { qr } from "./qr.ts";
 import { Joins, ListSheet } from "./sheets.tsx";
 import { Setup, keepStage, setupStage, type Stage } from "./first-run.tsx";
 import { TaskPane, type Fetcher } from "./task.tsx";
-import { Dot, Face, Icon, Mark, Menu, Ring, Segmented, Sheet, SheetHead, leaving, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import { Dot, Face, Icon, Mark, Menu, Ring, Segmented, Sheet, SheetHead, copyFetched, copyText, leaving, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act, Live } from "./use-board.ts";
 import { actionOf, clock, due, groupOf, lineOf, listName, many, onList, when, type Group } from "./words.ts";
 
@@ -105,6 +105,7 @@ const SHORTCUTS: [string, string][] = [
   ["?", "These shortcuts"]
 ];
 
+const LINK_NOT_COPIED = "Your browser didn't copy your link, so it isn't saved yet. Try again.";
 const QUIET_MS = 5 * 60_000;
 const DRAWER = "cubic-bezier(0.32, 0.72, 0, 1)";
 const EASE_OUT = "cubic-bezier(0.16, 1, 0.3, 1)";
@@ -552,13 +553,19 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
     ...(manage || others.length ? ["line" as const] : []),
     { label: "New board", run: () => go({ fresh: true }) }
   ];
+  // WHY: the link is the only way back in, so it counts as kept only once it really is on the clipboard
+  const copyLink = async () => {
+    if (!(await copy(link, LINK_NOT_COPIED))) return;
+    keepLink();
+    toast("Your link is on your clipboard. Keep it somewhere safe.");
+  };
   const laneItems: MenuItem[] = [
     { label: "By state", on: lanes === "state", run: () => groupBy("state") },
     { label: "By who", on: lanes === "who", run: () => groupBy("who") },
     ...(view.lists.length > 1 ? [{ label: "By list", on: lanes === "list", run: () => groupBy("list") }] : [])
   ];
   const moreMenu: (MenuItem | "line")[] = [
-    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe.")) }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") }]),
+    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => void copyLink() }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") }]),
     ...(canDo && view.lists.length < 2 ? [{ label: "New list", run: () => setNaming("list") }] : []),
     { label: mode === "columns" ? "Show as a list" : "Show as a canvas", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) },
     // WHY: on a phone the header has no room for the lanes choice beside the board's name, so it sits here with the view
@@ -566,11 +573,9 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
     ...(demo ? [] : [{
       label: "Copy board as Markdown",
       run: () =>
-        void fetch(`/b/${view.id}.md`, { headers: { Authorization: `Bearer ${personToken(view.id, secret ?? "")}` } })
-          .then((response) => (response.ok ? response.text() : Promise.reject(new Error("refused"))))
-          .then((text) => navigator.clipboard.writeText(text))
-          .then(() => toast("The board is on your clipboard as Markdown."))
-          .catch(() => toast("Couldn't copy the board. Try again."))
+        void copyFetched(fetch(`/b/${view.id}.md`, { headers: { Authorization: `Bearer ${personToken(view.id, secret ?? "")}` } }).then((response) => (response.ok ? response.text() : Promise.reject(new Error("refused")))))
+          .then((done) => toast(done ? "The board is on your clipboard as Markdown." : "Your browser didn't let Whiteboard copy the board."))
+          .catch(() => toast("Couldn't get the board to copy. Try again."))
     }]),
     ...(manage
       ? ([
@@ -613,7 +618,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
     { label: "Open", run: () => go({ task: task.id }) },
     { label: chosen.has(task.id) ? "Unselect" : "Select", run: () => choose(task.id) },
     ...(tickable ? [{ label: "Mark done", run: () => tick(task) }] : []),
-    { label: "Copy link", run: () => void navigator.clipboard.writeText(`${location.origin}/b/${view.id}/t/${task.id}`).then(() => toast("The link is on your clipboard.")) },
+    { label: "Copy link", run: () => void copyText(`${location.origin}/b/${view.id}/t/${task.id}`).then((done) => toast(done ? "The link is on your clipboard." : "Your browser didn't let Whiteboard copy the link.")) },
     ...(view.lists.length > 1 && !task.parent ? (["line", ...view.lists.map((list) => ({ label: `Move to ${list.name}`, lead: <Dot tint={list.tint} />, on: list.id === task.list, run: () => void act("PATCH", `/tasks/${task.id}`, { list: list.id }) }))] as (MenuItem | "line")[]) : []),
     ...(task.state !== "done" && task.state !== "failed" && task.state !== "stopped" ? (["line", { label: task.plan ? "Stop plan" : "Stop task", danger: true, run: () => stop(task) }] as (MenuItem | "line")[]) : [])
   ];
@@ -1103,7 +1108,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
               </span>
             </span>
             <span className="w-pair">
-              <button type="button" className="small" onClick={() => void navigator.clipboard.writeText(nudge()).then(() => toast(quiet.length === 1 ? `Copied. Send it to ${quiet[0]!.member.name}.` : "Copied. Send it to each of them."))}>
+              <button type="button" className="small" onClick={() => void copyText(nudge()).then((done) => toast(!done ? "Your browser didn't let Whiteboard copy the prompt." : quiet.length === 1 ? `Copied. Send it to ${quiet[0]!.member.name}.` : "Copied. Send it to each of them."))}>
                 Copy a prompt
               </button>
             </span>
@@ -1121,7 +1126,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
               <button type="button" className="small ghost w-hide-phone" onClick={() => setSheet("phone")}>
                 Open on your phone
               </button>
-              <button type="button" className="small" onClick={() => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe."))}>
+              <button type="button" className="small" onClick={() => void copyLink()}>
                 Copy link
               </button>
             </span>
@@ -1591,7 +1596,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
           <SheetHead title="Open on your phone" onClose={() => (keepLink(), setSheet(null))} />
           <QrCode text={link} />
           <p className="w-dim">Point your phone's camera at this. It opens the board as you, so keep it to yourself.</p>
-          <button type="button" onClick={() => (copy(link), keepLink())}>
+          <button type="button" onClick={() => void copy(link, LINK_NOT_COPIED).then((done) => done && keepLink())}>
             {copied ? "Copied" : "Copy link instead"}
           </button>
         </Sheet>
