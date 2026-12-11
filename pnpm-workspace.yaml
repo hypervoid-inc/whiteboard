@@ -1,5 +1,7 @@
 # Install scripts are blocked unless listed here.
 allowBuilds:
+  # core-js (from posthog-js) only prints a funding note on install
+  core-js: false
   esbuild: true
   workerd: true
 
