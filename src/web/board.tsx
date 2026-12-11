@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { LIMITS, TINTS, personToken, type BoardView, type TaskDetail, type TaskRow } from "../shared/contract.ts";
-import { isSaved, known, markSaved, myName, once, toast } from "./api.ts";
-import { askToNotify, needing, notNow, notifyAsked } from "./notify.ts";
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement, type ReactNode, type RefObject } from "react";
+import { flushSync } from "react-dom";
+import { LANE_KEY, LIMITS, PEOPLE, TINTS, needsPerson, personToken, type BoardView, type MemberRow, type Place, type Spot, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { isSaved, known, markSaved, once, toast } from "./api.ts";
+import { Arrows, Cursors, NOTE, Pin, Tools, layout, nearest, useCanvas, useCarry, useMedia, type Frame, type Tool } from "./canvas.tsx";
+import { askToNotify, needing, notNow, notifyAsked, notifyOn, subscribePush } from "./notify.ts";
 import { qr } from "./qr.ts";
-import { Joins } from "./sheets.tsx";
+import { Joins, ListSheet } from "./sheets.tsx";
+import { Setup, keepStage, setupStage, type Stage } from "./first-run.tsx";
 import { TaskPane, type Fetcher } from "./task.tsx";
-import { Dot, Face, Icon, LookPicker, Mark, Menu, Popover, Ring, Segmented, Sheet, SheetHead, useCopied, type Asking, type MenuItem } from "./ui.tsx";
-import type { Act } from "./use-board.ts";
-import { actionOf, clock, due, groupOf, lineOf, listName, onList, when, type Group } from "./words.ts";
+import { Dot, Face, Icon, Mark, Menu, Ring, Segmented, Sheet, SheetHead, leaving, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import type { Act, Live } from "./use-board.ts";
+import { actionOf, clock, due, groupOf, lineOf, listName, many, onList, when, type Group } from "./words.ts";
 
 export interface BoardProps {
   view: BoardView;
@@ -17,18 +20,24 @@ export interface BoardProps {
   secret?: string;
   demo?: boolean;
   act: Act;
+  read?: <T>(path: string) => Promise<T | null>;
+  presence?: Live;
   ask: (asking: Asking) => void;
   fetcher?: Fetcher;
   go: (to: { task?: string | null; mode?: "list" | "columns"; home?: true; board?: string; sheet?: "share" | "connect"; fresh?: true }) => void;
 }
 
+const TINT_NAMES: Record<(typeof TINTS)[number], string> = { sea: "Sea", mint: "Mint", peach: "Peach", blue: "Blue", lemon: "Lemon", rose: "Rose" };
 const TITLES: Record<Group, string> = { needs: "Needs you", working: "Working", next: "Up next", closed: "Closed today" };
-const EMPTY: Record<Group, string> = { needs: "Nothing needs you", working: "Nobody is working", next: "Nothing waiting", closed: "Nothing closed today" };
-const STARTERS: [string, string][] = [
-  ["Review my open pull requests", "Each one has a comment or an approval"],
-  ["Find what broke in last night's build", "The failing step and its cause are written here"],
-  ["Turn this week's customer notes into a summary", "There's one page with the five things asked for most"]
-];
+const EMPTY: Record<Group, string> = { needs: "Nothing needs you", working: "Nobody is working", next: "Nothing up next", closed: "Nothing closed today" };
+
+function Anyone() {
+  return (
+    <span className="w-anyone" aria-hidden="true">
+      <Icon name="person" size={12} />
+    </span>
+  );
+}
 
 function Bar({ plan, kids }: { plan: { done: number; total: number }; kids: TaskRow[] }) {
   const working = kids.filter((kid) => kid.state === "working").length;
@@ -40,6 +49,26 @@ function Bar({ plan, kids }: { plan: { done: number; total: number }; kids: Task
       ))}
     </div>
   );
+}
+
+// WHY: @name and #list are taken out of what was typed, longest name first, so "@Ines Okafor" never stops at "@Ines"
+function parseAdd(typed: string, people: { id: string; name: string }[], lists: { id: string; name: string }[]) {
+  const pick = (text: string, mark: string, names: { id: string; name: string }[]): [string | null, string] => {
+    const lower = text.toLowerCase();
+    for (const one of [...names].sort((a, b) => b.name.length - a.name.length)) {
+      const needle = `${mark}${one.name.toLowerCase()}`;
+      for (let at = lower.indexOf(needle); at >= 0; at = lower.indexOf(needle, at + 1)) {
+        const before = at === 0 || /\s/.test(lower[at - 1]!);
+        const after = at + needle.length === lower.length || /\s/.test(lower[at + needle.length]!);
+        if (before && after) return [one.id, `${text.slice(0, at)}${text.slice(at + needle.length)}`.replace(/ {2,}/g, " ")];
+      }
+    }
+    return [null, text];
+  };
+  const [who, afterWho] = pick(typed, "@", people);
+  const [list, rest] = pick(afterWho, "#", lists);
+  const [first = "", ...more] = rest.trim().split("\n");
+  return { who, list, head: first.trim().slice(0, LIMITS.title), body: [first.trim().slice(LIMITS.title), ...more].join("\n").trim() };
 }
 
 function faces(task: TaskRow, kids: TaskRow[]) {
@@ -67,29 +96,210 @@ function QrCode({ text }: { text: string }) {
 
 const SHORTCUTS: [string, string][] = [
   ["N", "Add a task"],
+  ["V", "Select, on the canvas"],
+  ["G", "Move around the canvas"],
   ["↑ ↓ or J K", "Move between tasks"],
   ["Enter", "Move into the open task"],
-  ["Esc", "Close the task, or leave a box"],
+  ["Esc", "Close the task, or stop typing"],
   ["⌘K", "Search"],
   ["?", "These shortcuts"]
 ];
 
 const QUIET_MS = 5 * 60_000;
+const DRAWER = "cubic-bezier(0.32, 0.72, 0, 1)";
+const EASE_OUT = "cubic-bezier(0.16, 1, 0.3, 1)";
+const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+const bulkLeaving = leaving(160);
 
-export function BoardScreen({ view, detail, selected, mode, secret, demo, act, ask, fetcher, go }: BoardProps) {
+// WHY: when the board changes (an agent moves a task, a task is added or ticked done, a plan or Closed today folds open), rows and cards glide to their new places and new ones fade in instead of the list jumping; searching, filtering and switching views stay instant because they don't change the board
+class Glide extends Component<{ watch: readonly unknown[]; root: RefObject<HTMLElement | null> }> {
+  override getSnapshotBeforeUpdate(before: Readonly<{ watch: readonly unknown[] }>) {
+    if (before.watch.every((one, index) => one === this.props.watch[index])) return null;
+    const places = new Map<string, DOMRect>();
+    for (const item of this.props.root.current?.querySelectorAll<HTMLElement>("[data-glide]") ?? []) places.set(item.dataset.glide ?? "", item.getBoundingClientRect());
+    return places;
+  }
+
+  override componentDidUpdate(_props: unknown, _state: unknown, places: Map<string, DOMRect> | null) {
+    if (!places) return;
+    const items = [...(this.props.root.current?.querySelectorAll<HTMLElement>("[data-glide]") ?? [])];
+    for (const item of items) for (const running of item.getAnimations()) if (running.id === "glide") running.cancel();
+    const now = items.map((item) => item.getBoundingClientRect());
+    const still = calm();
+    items.forEach((item, index) => {
+      const was = places.get(item.dataset.glide ?? "");
+      const box = now[index]!;
+      if (!was) return void item.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: EASE_OUT, id: "glide" });
+      const dx = was.left - box.left;
+      const dy = was.top - box.top;
+      const seen = (one: DOMRect) => one.bottom > 0 && one.top < innerHeight;
+      if (still || (Math.abs(dx) < 1 && Math.abs(dy) < 1) || (!seen(was) && !seen(box))) return;
+      item.animate([{ translate: `${dx}px ${dy}px` }, { translate: "0 0" }], { duration: 300, easing: EASE_OUT, id: "glide" });
+    });
+  }
+
+  override render() {
+    return null;
+  }
+}
+const PEEK = 10;
+const GAP = 8;
+
+// WHY: what needs the person floats over the board as one stack, so a card coming or going never moves the board; the most urgent sits in front, and the rest open on hover, focus or a tap
+function Notes({ children }: { children: ReactElement[] }) {
+  const box = useRef<HTMLElement>(null);
+  const [open, setOpen] = useState(false);
+  const [heights, setHeights] = useState<Record<string, number>>({});
+  const [measure] = useState(
+    () =>
+      new ResizeObserver((entries) =>
+        setHeights((was) => {
+          const next = { ...was };
+          // WHY: a stack hidden behind an open task measures 0; it keeps its last height so it comes back as it was
+          for (const { target } of entries) if (target instanceof HTMLElement && target.dataset.key && target.offsetHeight) next[target.dataset.key] = target.offsetHeight;
+          return next;
+        })
+      )
+  );
+  useEffect(() => () => measure.disconnect(), [measure]);
+  // WHY: a card is measured before it is first painted, so a notice shows at its own height at once instead of growing in from nothing; until then it keeps its natural height, and later changes come through the observer
+  const keys = children.map((child) => String(child.key)).join(" ");
+  useLayoutEffect(() => {
+    const cards = [...(box.current?.querySelectorAll<HTMLElement>(".w-note-in") ?? [])];
+    setHeights((was) => {
+      let next = was;
+      for (const key of keys.split(" ")) {
+        const card = cards.find((one) => one.dataset.key === key);
+        if (card && was[key] !== card.offsetHeight) next = { ...next, [key]: card.offsetHeight };
+      }
+      return next;
+    });
+  }, [keys]);
+
+  // WHY: toasts and the end of the list make room for the stack while it shows, so neither hides behind it
+  useEffect(() => {
+    const section = box.current;
+    if (!section) return;
+    const root = document.documentElement.style;
+    const watch = new ResizeObserver(() => root.setProperty("--wb-notes", section.offsetHeight ? `${section.offsetHeight + GAP}px` : "0px"));
+    watch.observe(section);
+    return () => {
+      watch.disconnect();
+      root.removeProperty("--wb-notes");
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: PointerEvent) => box.current?.contains(event.target as Node) || setOpen(false);
+    document.addEventListener("pointerdown", away);
+    return () => document.removeEventListener("pointerdown", away);
+  }, [open]);
+
+  const front = heights[String(children[0]?.key)];
+  const places: { y: number; height?: number; scale: number }[] = [];
+  let below = 0;
+  for (const [index, child] of children.entries()) {
+    const height = heights[String(child.key)];
+    const depth = Math.min(index, 2);
+    places.push(open ? { y: -below, height, scale: 1 } : { y: -PEEK * depth, height: front, scale: 1 - 0.05 * depth });
+    below += (height ?? 0) + GAP;
+  }
+  const height = front === undefined ? undefined : open ? below - GAP : front + PEEK * Math.min(children.length - 1, 2);
+
+  return (
+    <section
+      ref={box}
+      className={`w-notes${open ? " is-open" : ""}`}
+      aria-label="Notices"
+      style={{ height }}
+      onPointerEnter={(event) => event.pointerType === "mouse" && setOpen(true)}
+      onPointerLeave={(event) => event.pointerType === "mouse" && setOpen(false)}
+      onFocus={(event) => event.target.matches(":focus-visible") && setOpen(true)}
+      onBlur={(event) => box.current?.contains(event.relatedTarget) || setOpen(false)}
+      onClick={(event) => open || (event.target as Element).closest("button, a, input") || setOpen(true)}
+    >
+      {children.map((child, index) => (
+        <div key={child.key} className="w-note" data-back={index > 0 || undefined} data-deep={index > 2 || undefined} style={{ height: places[index]!.height, transform: `translateY(${places[index]!.y}px) scale(${places[index]!.scale})`, zIndex: children.length - index }}>
+          <div
+            className="w-note-in"
+            data-key={String(child.key)}
+            ref={(card) => {
+              if (!card) return;
+              measure.observe(card);
+              return () => measure.unobserve(card);
+            }}
+          >
+            {child}
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}
+const LIST_CHIPS = 8;
+
+export function BoardScreen({ view, detail, selected, mode, secret, demo, act, read, presence, ask, fetcher, go }: BoardProps) {
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [showClosed, setShowClosed] = useState(false);
   const [earlier, setEarlier] = useState<TaskRow[] | null>(null);
   const [title, setTitle] = useState("");
-  const [naming, setNaming] = useState<"list" | "board" | null>(null);
-  const addInput = useRef<HTMLInputElement>(null);
+  const [naming, setNaming] = useState<"list" | "board" | "rename" | null>(null);
+  const addInput = useRef<HTMLTextAreaElement>(null);
+  // WHY: N can send you to a card far from where you were looking, so one light runs round its edge as it takes the focus (the founder's ask, 11 December 2026)
+  const callNew = useCallback(() => {
+    const input = addInput.current;
+    if (!input) return;
+    input.focus();
+    const card = input.closest<HTMLElement>(".w-new");
+    if (!card) return;
+    card.removeAttribute("data-called");
+    void card.offsetWidth;
+    card.setAttribute("data-called", "");
+    card.addEventListener("animationend", () => card.removeAttribute("data-called"), { once: true });
+  }, []);
   const findInput = useRef<HTMLInputElement>(null);
+  const cols = useRef<HTMLElement>(null);
+  const [tool, setTool] = useState<Tool>("select");
+  // WHY: a note or a frame is drawn where it was let go before the board answers, so nothing snaps back on a slow connection
+  const [dropped, setDropped] = useState<{ notes: Record<string, Place>; frames: Record<string, Spot> }>({ notes: {}, frames: {} });
+  const lifting = useRef<{ key: string; x: number; y: number; moved: boolean } | null>(null);
+  const phone = useMedia("(max-width: 720px)");
   const [copied, copy] = useCopied();
   const canDo = view.me.role !== "view";
   const [searching, setSearching] = useState(false);
   const [sheet, setSheet] = useState<"phone" | "keys" | null>(null);
+  const [listSheet, setListSheet] = useState<string | null>(null);
+  const [stage, setStage] = useState<Stage | null>(() => (demo ? null : setupStage(view.id)));
+  const toStage = (next: Stage | null) => {
+    keepStage(view.id, next);
+    setStage(next);
+  };
   const [saved, setSaved] = useState(() => demo || isSaved(view.id));
+  const app = useRef<HTMLDivElement>(null);
+  const paneOpen = Boolean(selected);
+  const listLeft = useRef<number | null>(null);
+  const paneWas = useRef<boolean | null>(null);
+  // WHY: the pane slides in from the edge it lives on, and on a wide screen the list glides aside with it instead of jumping; the copy leaving() keeps slides it back out
+  useLayoutEffect(() => {
+    const root = app.current;
+    const list = mode === "list" ? root?.querySelector<HTMLElement>(".w-list") : null;
+    const left = list?.firstElementChild?.getBoundingClientRect().left ?? null;
+    const was = listLeft.current;
+    listLeft.current = left;
+    const toggled = paneWas.current !== null && paneWas.current !== paneOpen;
+    paneWas.current = paneOpen;
+    if (!toggled) return;
+    const still = calm();
+    if (paneOpen) root?.querySelector(".w-pane:not(.is-gone)")?.animate(still ? [{ opacity: 0 }, { opacity: 1 }] : [{ translate: "100% 0" }, { translate: "0 0" }], { duration: still ? 150 : 280, easing: DRAWER });
+    if (!still && list && was !== null && left !== null && Math.abs(was - left) > 1) list.animate([{ translate: `${was - left}px 0` }, { translate: "0 0" }], { duration: 280, easing: DRAWER });
+  }, [paneOpen, mode]);
+  useEffect(() => {
+    const measure = () => void (listLeft.current = app.current?.querySelector(".w-list")?.firstElementChild?.getBoundingClientRect().left ?? null);
+    addEventListener("resize", measure);
+    return () => removeEventListener("resize", measure);
+  }, []);
   const [asked, setAsked] = useState(() => demo || notifyAsked());
   const [welcome, setWelcome] = useState(() => (demo ? null : once(`wb:welcome:${view.id}`).value));
   const [now, setNow] = useState(() => Date.now());
@@ -97,21 +307,67 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
     const beat = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(beat);
   }, []);
+  useEffect(() => {
+    if (demo || !notifyOn()) return;
+    void subscribePush(view.id, (subscription) => act("POST", "/push", { subscription })).catch(() => undefined);
+  }, [demo, view.id, act]);
   const keepLink = () => {
     markSaved(view.id);
     setSaved(true);
   };
 
+  // WHY: a tick is held back while its Undo shows, so the row reads as done at once but agents never see a done that gets taken back
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [unfold, setUnfold] = useState<ReadonlySet<string>>(() => new Set());
+  const [lanes, setLanes] = useState<"state" | "who" | "list">(() => {
+    try {
+      const kept = localStorage.getItem("wb:lanes");
+      return kept === "who" || kept === "list" ? kept : "state";
+    } catch {
+      return "state";
+    }
+  });
+  const groupBy = (next: "state" | "who" | "list") => {
+    setLanes(next);
+    try {
+      localStorage.setItem("wb:lanes", next);
+    } catch {
+      void 0;
+    }
+  };
+  // WHY: several tasks can be done, given, moved or stopped at once; Shift or Cmd and a click, or Select in a row's menu, starts picking
+  const [chosen, setChosen] = useState<ReadonlySet<string>>(() => new Set());
+  const choose = (id: string) => setChosen((was) => (was.has(id) ? new Set([...was].filter((one) => one !== id)) : new Set(was).add(id)));
+  const tasks = useMemo(() => (ticked.size ? view.tasks.map((task) => (ticked.has(task.id) ? { ...task, state: "done" as const, need: undefined, closedAt: task.closedAt ?? now } : task)) : view.tasks), [view.tasks, ticked, now]);
+
   const kids = useMemo(() => {
     const map = new Map<string, TaskRow[]>();
-    for (const task of view.tasks) if (task.parent) map.set(task.parent, [...(map.get(task.parent) ?? []), task]);
+    for (const task of tasks) if (task.parent) map.set(task.parent, [...(map.get(task.parent) ?? []), task]);
     return map;
-  }, [view.tasks]);
+  }, [tasks]);
 
+  // WHY: picking a face shows only what that one is on, so a person can ask "what is Builder doing" without reading every row
+  const [who, setWho] = useState<string | null>(null);
+  const me = view.me.id;
   const shown = useMemo(() => {
     const words = query.trim().toLowerCase();
-    return view.tasks.filter((task) => onList(task) && (!tag || task.list === tag) && (!words || task.title.toLowerCase().includes(words)));
-  }, [view.tasks, tag, query]);
+    const theirs = (task: TaskRow, id: string) => task.holder?.id === id || task.for?.id === id || (id === me && needsPerson(task)) || Boolean(task.plan && tasks.some((kid) => kid.parent === task.id && kid.holder?.id === id));
+    return tasks.filter((task) => onList(task) && (!tag || task.list === tag) && (!who || theirs(task, who)) && (!words || task.title.toLowerCase().includes(words)));
+  }, [tasks, tag, query, who, me]);
+
+  // WHY: the board holds open work and what closed today, so a search also asks the server for older closed tasks
+  const [searched, setSearched] = useState<{ words: string; tasks: TaskRow[] }>({ words: "", tasks: [] });
+  useEffect(() => {
+    const words = query.trim();
+    if (!read || words.length < 2) return;
+    let live = true;
+    const timer = setTimeout(() => void read<{ tasks: TaskRow[] }>(`/tasks?text=${encodeURIComponent(words)}&state=done,failed,stopped`).then((got) => live && setSearched({ words, tasks: got?.tasks.filter((task) => !task.parent) ?? [] })), 250);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [query, read]);
+  const found = searched.words === query.trim() ? searched.tasks : [];
 
   const groups = useMemo(() => {
     const out: Record<Group, TaskRow[]> = { needs: [], working: [], next: [], closed: [] };
@@ -132,7 +388,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         findInput.current?.focus();
       } else if (plain && event.key.toLowerCase() === "n" && canDo) {
         event.preventDefault();
-        addInput.current?.focus();
+        callNew();
       } else if (plain && (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "j" || event.key === "k") && order.length) {
         event.preventDefault();
         const at = selected ? order.indexOf(selected) : -1;
@@ -147,27 +403,132 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         event.preventDefault();
         setSheet("keys");
       } else if (event.key === "Escape" && !document.querySelector("dialog[open], .w-pop")) {
-        if (typing && event.target instanceof HTMLElement) event.target.blur();
+        if (chosen.size && !typing) setChosen(new Set());
+        else if (typing && event.target instanceof HTMLElement) event.target.blur();
         else if (query) setQuery("");
         else go({ task: null });
       }
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [demo, go, query, order, selected, canDo]);
+  }, [demo, go, query, order, selected, canDo, chosen.size, callNew]);
 
+  // WHY: an open task lies over the right of Columns, so while columns run on under it their edge fades out instead of being cut
+  useEffect(() => {
+    const box = cols.current;
+    if (!box || !selected || mode !== "columns") return;
+    const mark = () => box.toggleAttribute("data-more", box.scrollWidth - box.scrollLeft - box.clientWidth > 1);
+    mark();
+    box.addEventListener("scroll", mark, { passive: true });
+    const watch = new ResizeObserver(mark);
+    watch.observe(box);
+    return () => {
+      box.removeEventListener("scroll", mark);
+      watch.disconnect();
+      box.removeAttribute("data-more");
+    };
+  }, [selected, mode]);
+
+  const lineFor = (member: MemberRow): string => {
+    const held = tasks.filter((task) => !task.plan && task.holder?.id === member.id && task.state === "working");
+    const todo = tasks.filter((task) => task.for?.id === member.id && task.state === "open").length;
+    const needs = member.id === view.me.id ? tasks.filter((task) => onList(task) && needsPerson(task)).length : 0;
+    const parts = [needs ? `${needs} need${needs === 1 ? "s" : ""} you` : "", held.length ? (held.length === 1 ? `Working on ${held[0]!.title}` : `Working on ${held[0]!.title}, and ${held.length - 1} more`) : "", todo ? `${todo} to do` : ""].filter(Boolean);
+    return parts.join(", ") || (member.kind === "agent" && member.live ? "Ready for tasks" : "Nothing assigned");
+  };
+  const crew = [view.members.find((member) => member.you) ?? view.me, ...view.members.filter((member) => !member.you && member.status === "active").sort((a, b) => Number(b.kind === "agent" && b.live) - Number(a.kind === "agent" && a.live))]
+    .slice(0, 8)
+    .map((member) => ({ member, line: lineFor(member) }));
+  const picked = who ? crew.find((one) => one.member.id === who) : undefined;
+  // WHY: lanes run in the order work moves, Up next to Done; by who or by list, they hold only open work, so dragging between them gives or moves it
+  const openShown = shown.filter((task) => groupOf(task) !== "closed");
+  const laneList: { id: string; title: string; lead?: ReactNode; tasks: TaskRow[]; empty: string }[] =
+    lanes === "who"
+      ? [
+          { id: "anyone", title: "Anyone", tasks: openShown.filter((task) => !task.holder && !task.for), empty: "Nothing for anyone" },
+          ...view.members
+            .filter((member) => member.status === "active" && member.role !== "view")
+            .map((member) => ({ id: member.id, title: member.you ? "You" : member.name, lead: <Face who={member} size="sm" tip={false} />, tasks: openShown.filter((task) => (task.holder ?? task.for)?.id === member.id), empty: "Nothing assigned" }))
+        ]
+      : lanes === "list"
+        ? view.lists.map((list) => ({ id: list.id, title: list.name, lead: <Dot tint={list.tint} />, tasks: openShown.filter((task) => task.list === list.id), empty: "Nothing open" }))
+        : (["next", "working", "needs", "closed"] as Group[]).map((group) => ({ id: group, title: group === "closed" ? "Done" : TITLES[group], tasks: groups[group], empty: EMPTY[group] }));
   const total = view.lists.reduce((sum, list) => sum + list.open, 0);
+  // WHY: General is where tasks land when no list is named, so it stays out of the way while it holds nothing; past eight lists the rest wait in one menu instead of wrapping over the board
+  const listed = view.lists.filter((list) => list.id !== "general" || list.open > 0 || tag === "general");
+  const chips = [...listed.slice(0, LIST_CHIPS), ...listed.slice(LIST_CHIPS).filter((list) => list.id === tag)];
+  const moreLists = listed.slice(LIST_CHIPS).filter((list) => list.id !== tag);
   const fresh = view.tasks.length === 0 && !query;
+  // WHY: wider than a phone, Canvas is a board of frames you pan and zoom, with every note at a place of its own; on a phone it stays lanes you swipe between, where a finger scrolls and nothing is dragged
+  const canvasOn = mode === "columns" && !fresh && !phone;
+  const holding = useRef({ from: null as { x: number; y: number } | null, ghost: null as HTMLElement | null, over: null as HTMLElement | null, moved: false });
+  const frames = layout(laneList, lanes, { ...view.frames, ...dropped.frames }, dropped.notes);
+  const canvas = useCanvas(cols, canvasOn, frames, lanes);
+  const cvTop = useRef<HTMLDivElement>(null);
+  const reveal = useRef<string | null>(null);
+  // WHY: the board keeps clear of the floating panel; its words box growing while you type doesn't count, so typing never moves the board
+  useLayoutEffect(() => {
+    const panel = cvTop.current;
+    if (!canvasOn || !panel) return;
+    const camera = canvas.camera;
+    const measure = () => camera.keepClear(Math.round(panel.offsetHeight - (panel.querySelector<HTMLElement>(".w-new-more")?.offsetHeight ?? 0)) + 12);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(panel);
+    return () => {
+      watch.disconnect();
+      camera.keepClear(0);
+    };
+  }, [canvasOn, canvas.camera]);
+  useEffect(() => {
+    const id = reveal.current;
+    if (!id || !canvasOn) return;
+    for (const frame of frames) {
+      const spot = frame.spots.get(id);
+      if (!spot) continue;
+      canvas.camera.show({ x: frame.x + NOTE.pad + spot.x, y: frame.y + NOTE.pad + spot.y, w: NOTE.w, h: NOTE.h });
+      reveal.current = null;
+      return;
+    }
+  }, [frames, canvasOn, canvas.camera]);
+  // The board hears when this canvas is showing and in front, so other people's pointers come only then
+  useEffect(() => {
+    if (!presence) return;
+    const say = () => presence.look(canvasOn && document.visibilityState === "visible");
+    say();
+    document.addEventListener("visibilitychange", say);
+    return () => {
+      document.removeEventListener("visibilitychange", say);
+      presence.look(false);
+    };
+  }, [presence, canvasOn]);
   const link = secret ? `${location.origin}/b/${view.id}#${secret}` : "";
   const manage = view.me.role === "manage";
 
-  async function add(event: FormEvent) {
-    event.preventDefault();
-    const text = title.trim();
-    if (!text) return;
+  // WHY: one box says everything a new task needs: @name gives it, #list files it, and words past the first line become its first post
+  const [giveTo, setGiveTo] = useState<string | null>(null);
+  const [addList, setAddList] = useState<string | null>(null);
+  const [after, setAfter] = useState<string | null>(null);
+  const people = view.members.filter((member) => member.status === "active" && member.role !== "view");
+  const parsed = useMemo(() => parseAdd(title, people, view.lists), [title, people, view.lists]);
+  const target = { for: giveTo ?? parsed.who, list: addList ?? parsed.list ?? tag };
+  const typing = title.trim() !== "";
+  const giving = target.for ? view.members.find((member) => member.id === target.for) : undefined;
+  const openTasks = view.tasks.filter((task) => !task.parent && !["done", "failed", "stopped"].includes(task.state));
+
+  async function add(event?: FormEvent) {
+    event?.preventDefault();
+    const typed = title;
+    if (!parsed.head) return;
     setTitle("");
-    const made = await act("POST", "/tasks", { title: text.slice(0, LIMITS.title), ...(tag ? { list: tag } : {}) });
-    if (!made) setTitle((current) => current || text);
+    const made = await act<{ id?: string }>("POST", "/tasks", { title: parsed.head, ...(target.list ? { list: target.list } : {}), ...(target.for ? { for: target.for } : {}), ...(after ? { blocked_by: [after] } : {}), ...(parsed.body ? { text: parsed.body } : {}) });
+    if (!made) return setTitle((current) => current || typed);
+    if (made.id) reveal.current = made.id;
+    setGiveTo(null);
+    setAddList(null);
+    setAfter(null);
+    // WHY: after Add the words box keeps the focus for the next task; on a touch screen it lets go, so the keyboard closes
+    if (!matchMedia("(pointer: coarse)").matches) addInput.current?.focus();
   }
 
   async function loadEarlier() {
@@ -191,10 +552,17 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
     ...(manage || others.length ? ["line" as const] : []),
     { label: "New board", run: () => go({ fresh: true }) }
   ];
+  const laneItems: MenuItem[] = [
+    { label: "By state", on: lanes === "state", run: () => groupBy("state") },
+    { label: "By who", on: lanes === "who", run: () => groupBy("who") },
+    ...(view.lists.length > 1 ? [{ label: "By list", on: lanes === "list", run: () => groupBy("list") }] : [])
+  ];
   const moreMenu: (MenuItem | "line")[] = [
     ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => (copy(link), keepLink(), toast("Your link is on your clipboard. Keep it somewhere safe.")) }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") }]),
     ...(canDo && view.lists.length < 2 ? [{ label: "New list", run: () => setNaming("list") }] : []),
-    { label: mode === "columns" ? "Show as a list" : "Show as columns", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) },
+    { label: mode === "columns" ? "Show as a list" : "Show as a canvas", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) },
+    // WHY: on a phone the header has no room for the lanes choice beside the board's name, so it sits here with the view
+    ...(mode === "columns" && !fresh ? laneItems.map((item) => ({ ...item, phone: true })) : []),
     ...(demo ? [] : [{
       label: "Copy board as Markdown",
       run: () =>
@@ -210,44 +578,179 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
           { label: "Review agents' work", on: view.review, run: () => void act("PATCH", "/board", { review: !view.review }) },
           { label: view.paused ? "Let agents work again" : "Pause all agents", run: () => void act("PATCH", "/board", { paused: !view.paused }) },
           ...(demo ? [] : ["line" as const]),
-          ...(demo ? [] : [{ label: "Keyboard shortcuts", hint: "?", run: () => setSheet("keys") }, "line" as const]),
-          ...(demo ? [] : [{ label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it goes for good, for everyone. This can't be undone.`, yes: "Delete board", run: () => void act("DELETE", "/board").then(() => go({ home: true })) }) }])
+          ...(demo ? [] : [{ label: "Keyboard shortcuts", hint: "?", phone: false, run: () => setSheet("keys") }, "line" as const]),
+          ...(demo ? [] : [{ label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it will be deleted for everyone. You can't undo this.`, yes: "Delete board", run: () => void act("DELETE", "/board").then(() => go({ home: true })) }) }])
         ] as (MenuItem | "line")[])
       : [])
   ];
 
-  async function tick(task: TaskRow) {
-    const ok = await act("POST", `/tasks/${task.id}/decide`, { answer: "done" });
-    if (ok) toast(`"${task.title}" is done.`, { label: "Undo", run: () => void act("POST", `/tasks/${task.id}/decide`, { answer: "reopen" }) });
+  function tick(task: TaskRow) {
+    setTicked((held) => new Set(held).add(task.id));
+    const untick = () =>
+      setTicked((held) => {
+        const left = new Set(held);
+        left.delete(task.id);
+        return left;
+      });
+    toast(`"${task.title}" is done.`, { label: "Undo", run: untick }, () => void act("POST", `/tasks/${task.id}/decide`, { answer: "done" }).then(untick));
   }
 
-  const row = (task: TaskRow) => {
-    const action = actionOf(task);
-    const children = kids.get(task.id) ?? [];
-    const tickable = canDo && !task.plan && !task.need && (task.state === "open" || (task.state === "working" && (!task.holder || task.holder.id === view.me.id)));
+  async function bulk(fits: (task: TaskRow) => boolean, run: (task: TaskRow) => Promise<unknown>) {
+    const these = tasks.filter((task) => chosen.has(task.id));
+    const doable = these.filter(fits);
+    for (const task of doable) await run(task);
+    setChosen(new Set());
+    if (doable.length < these.length) toast(`${many(these.length - doable.length, "task", "tasks")} couldn't be changed.`);
+  }
+
+  const decide = (task: TaskRow, answer: string, extra: object = {}) => void act("POST", `/tasks/${task.id}/decide`, { answer, ...extra });
+  const stop = (task: TaskRow) => ask({ title: `Stop "${task.title}"?`, text: `${task.holder && task.holder.id !== view.me.id ? `${task.holder.name} will stop working on it. ` : ""}${task.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => decide(task, "stop") });
+  const giveItems = (task: TaskRow): MenuItem[] =>
+    view.members
+      .filter((member) => member.status === "active" && member.role !== "view")
+      .map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, hint: member.you ? "You" : member.kind === "agent" ? "Agent" : "", on: task.for?.id === member.id, run: () => void act("PATCH", `/tasks/${task.id}`, { for: member.id }) }));
+  const rowMenu = (task: TaskRow, tickable: boolean): (MenuItem | "line")[] => [
+    { label: "Open", run: () => go({ task: task.id }) },
+    { label: chosen.has(task.id) ? "Unselect" : "Select", run: () => choose(task.id) },
+    ...(tickable ? [{ label: "Mark done", run: () => tick(task) }] : []),
+    { label: "Copy link", run: () => void navigator.clipboard.writeText(`${location.origin}/b/${view.id}/t/${task.id}`).then(() => toast("The link is on your clipboard.")) },
+    ...(view.lists.length > 1 && !task.parent ? (["line", ...view.lists.map((list) => ({ label: `Move to ${list.name}`, lead: <Dot tint={list.tint} />, on: list.id === task.list, run: () => void act("PATCH", `/tasks/${task.id}`, { list: list.id }) }))] as (MenuItem | "line")[]) : []),
+    ...(task.state !== "done" && task.state !== "failed" && task.state !== "stopped" ? (["line", { label: task.plan ? "Stop plan" : "Stop task", danger: true, run: () => stop(task) }] as (MenuItem | "line")[]) : [])
+  ];
+  // WHY: what a row asks of a person is answered on the row itself; only a question with no choices, or one too long to read in a menu, opens the task
+  const rowAction = (task: TaskRow, action: string) => {
+    if (task.need === "ok") return <button type="button" className="small w-act" onClick={() => decide(task, "ok")}>{action}</button>;
+    if (task.need === "offer") return <button type="button" className="small w-act" onClick={() => decide(task, "take")}>{action}</button>;
+    if (task.need === "review") return <button type="button" className="small w-act" onClick={() => decide(task, "approve", { version: task.version ?? 0 })}>Approve</button>;
+    if (task.need === "answer" && task.choices?.length)
+      return <Menu label={`Answer "${task.title}"`} className="small w-act" align="right" items={task.choices.map((choice) => ({ label: choice, run: () => decide(task, "answer", { text: choice }) }))} button={action} />;
     return (
-      <div className="w-row-wrap" key={task.id}>
-      <a
-        data-task={task.id}
-        className={`w-task${task.id === selected ? " is-sel" : ""}`}
-        href={`/b/${view.id}/t/${task.id}`}
-        aria-current={task.id === selected ? "true" : undefined}
-        onClick={(event) => {
+      <button type="button" className="small w-act" onClick={() => go({ task: task.id })}>
+        {action}
+      </button>
+    );
+  };
+
+  // WHY: on a phone a row slides right under the thumb to mark it done, like a native list; it follows the finger 1:1, and a short or slow drag springs back
+  const swipe = (task: TaskRow) => {
+    let start: { x: number; y: number; at: number } | null = null;
+    let sliding = false;
+    const slab = (wrap: HTMLElement) => wrap.querySelector<HTMLElement>(".w-task.is-row");
+    const reset = (wrap: HTMLElement) => {
+      const element = slab(wrap);
+      if (element) {
+        element.style.transition = "transform 240ms var(--ease-out)";
+        element.style.transform = "";
+      }
+      wrap.removeAttribute("data-swipe");
+    };
+    return {
+      onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
+        if (event.pointerType !== "touch" || chosen.size) return;
+        start = { x: event.clientX, y: event.clientY, at: event.timeStamp };
+        sliding = false;
+      },
+      onPointerMove: (event: ReactPointerEvent<HTMLDivElement>) => {
+        if (!start) return;
+        const dx = event.clientX - start.x;
+        const dy = event.clientY - start.y;
+        if (!sliding) {
+          if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) return void (start = null);
+          if (dx < 10 || Math.abs(dx) < Math.abs(dy)) return;
+          sliding = true;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          event.currentTarget.setAttribute("data-swipe", "");
+        }
+        const element = slab(event.currentTarget);
+        if (!element) return;
+        element.style.transition = "none";
+        element.style.transform = `translateX(${Math.max(0, dx)}px)`;
+        event.currentTarget.toggleAttribute("data-armed", dx > event.currentTarget.offsetWidth * 0.35);
+      },
+      onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => {
+        if (!start || !sliding) return void (start = null);
+        const dx = event.clientX - start.x;
+        const fast = dx / Math.max(1, event.timeStamp - start.at) > 0.6;
+        const wrap = event.currentTarget;
+        start = null;
+        if (dx > wrap.offsetWidth * 0.35 || (fast && dx > 40)) {
+          const element = slab(wrap);
+          if (element) {
+            element.style.transition = "transform 200ms var(--ease-out)";
+            element.style.transform = "translateX(100%)";
+          }
+          setTimeout(() => (reset(wrap), tick(task)), 200);
+        } else reset(wrap);
+        wrap.removeAttribute("data-armed");
+      },
+      onPointerCancel: (event: ReactPointerEvent<HTMLDivElement>) => {
+        start = null;
+        reset(event.currentTarget);
+      },
+      onClickCapture: (event: ReactMouseEvent<HTMLDivElement>) => {
+        if (!sliding) return;
+        sliding = false;
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+  };
+
+  // WHY: a person ticks done what nobody else is working on, and what doesn't wait on them
+  const tickable = (task: TaskRow) => canDo && !task.plan && !task.need && (task.state === "open" || (task.state === "working" && (!task.holder || task.holder.id === view.me.id)));
+  const row = (task: TaskRow, toggle?: () => void, unfolded = false) => {
+    const action = actionOf(task);
+    const inPlan = task.parent ? tasks.find((one) => one.id === task.parent) : undefined;
+    const children = kids.get(task.id) ?? [];
+    const canTick = tickable(task);
+    const open = !["done", "failed", "stopped"].includes(task.state);
+    return (
+      <div
+        className={`w-row-wrap${canTick ? " can-swipe" : ""}`}
+        key={task.id}
+        data-glide={task.id}
+        {...(canTick ? swipe(task) : {})}
+        onContextMenu={(event) => {
+          const more = event.currentTarget.querySelector<HTMLButtonElement>(".w-row-more button");
+          if (!more || (event.target instanceof HTMLElement && event.target.closest("button, input"))) return;
           event.preventDefault();
-          go({ task: task.id });
+          more.click();
         }}
       >
-        <Ring state={task.state} need={task.need} label={task.plan ? `Plan, ${task.plan.done} of ${task.plan.total} done` : undefined} />
+      <div className={`w-task is-row${task.id === selected ? " is-sel" : ""}${chosen.has(task.id) ? " is-chosen" : ""}`}>
+        <Ring state={task.state} need={task.need} label={task.plan ? `Plan, ${task.plan.done} of ${task.plan.total} done` : undefined} {...(task.plan ? { fill: task.plan.done / task.plan.total } : {})} />
         <div className="w-t">
-          <strong>{task.title}</strong>
+          <a
+            data-task={task.id}
+            className="w-go"
+            href={`/b/${view.id}/t/${task.id}`}
+            aria-current={task.id === selected ? "true" : undefined}
+            onClick={(event) => {
+              event.preventDefault();
+              if (canDo && (chosen.size || event.shiftKey || event.metaKey || event.ctrlKey)) return choose(task.id);
+              go({ task: task.id });
+            }}
+          >
+            <strong>{task.title}</strong>
+          </a>
           {task.plan ? (
             <div style={{ maxWidth: 288, margin: "8px 0 4px" }}>
               <Bar plan={task.plan} kids={children} />
             </div>
           ) : (
-            <span>{lineOf(task, view)}</span>
+            <span>{inPlan && onList(task) && !unfold.has(inPlan.id) ? `In ${inPlan.title}. ${lineOf(task, view)}` : lineOf(task, view)}</span>
           )}
         </div>
+        {task.show && (
+          <a className="w-shown" href={"url" in task.show ? task.show.url : `/b/${view.id}/t/${task.id}`} target={"url" in task.show ? "_blank" : undefined} rel="noopener noreferrer" data-tip={"url" in task.show ? new URL(task.show.url).host : task.show.file.name} aria-label={`Open the outcome of "${task.title}"`} onClick={(event) => !("url" in task.show!) && (event.preventDefault(), go({ task: task.id }))}>
+            <Icon name="link" size={16} />
+          </a>
+        )}
+        {toggle && (
+          <button type="button" className="icon ghost small w-unfold" aria-expanded={unfolded} aria-label={unfolded ? `Hide the steps of "${task.title}"` : `Show the steps of "${task.title}"`} onClick={toggle}>
+            <Icon name={unfolded ? "down" : "right"} size={16} />
+          </button>
+        )}
         {task.plan ? (
           <span className="w-when">
             {task.plan.done} of {task.plan.total}
@@ -259,35 +762,286 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         ) : task.priority === "high" ? (
           <span className="w-when w-hide-phone">High</span>
         ) : null}
-        {action && canDo && <span className="button small">{action}</span>}
+        {action && canDo && rowAction(task, action)}
+        {canDo && (
+          <span className={`w-hovers${action ? " is-quiet" : ""}`}>
+            {open && !task.plan && <Menu label={`Give "${task.title}" to`} className="icon ghost" align="right" tip="Give" items={giveItems(task)} button={<Icon name="give" size={16} />} />}
+            <span className="w-row-more">
+              <Menu label={`More for "${task.title}"`} className="icon ghost" align="right" tip="More" items={rowMenu(task, canTick)} button={<Icon name="dots" size={16} />} />
+            </span>
+          </span>
+        )}
         {faces(task, children) ?? (action && canDo ? <span className="w-face is-empty" aria-hidden="true" /> : null)}
-      </a>
-      {tickable && <button type="button" className="w-check" aria-label={`Mark "${task.title}" done`} data-tip="Done" onClick={() => void tick(task)} />}
+      </div>
+      {canTick && <button type="button" className="w-check" aria-label={`Mark "${task.title}" done`} data-tip="Done" onClick={() => tick(task)} />}
       </div>
     );
   };
 
-  const section = (group: Group) =>
-    groups[group].length > 0 && (
-      <section key={group}>
-        <h2 className="w-group">
-          <b>{TITLES[group]}</b>
-          {groups[group].length}
-        </h2>
-        <div className="w-tasks">{groups[group].map(row)}</div>
-      </section>
+  // WHY: when one worker has every row in a group, its heading says so once instead of every row repeating the same face
+  const soleWorker = (list: TaskRow[]) => {
+    const ids = new Set(list.map((task) => (task.holder ?? task.for)?.id ?? ""));
+    const only = list[0]?.holder ?? list[0]?.for;
+    return list.length > 1 && ids.size === 1 && only ? only : null;
+  };
+  const section = (group: Group) => {
+    const list = groups[group];
+    const sole = soleWorker(list);
+    return (
+      list.length > 0 && (
+        <section key={group}>
+          <h2 className="w-group" data-glide={`group-${group}`}>
+            <b>{TITLES[group]}</b>
+            {list.length}
+            {sole && (
+              <span className="w-group-who">
+                <Face who={sole} size="sm" tip={false} />
+                {sole.name}
+              </span>
+            )}
+          </h2>
+          <div className={`w-tasks${list.length > 8 ? " is-compact" : ""}`}>{list.map((task) => plan(task))}</div>
+        </section>
+      )
     );
+  };
+
+  // WHY: a plan opens in place on the list, its steps ordered by what is moving, so following a plan never leaves the board
+  const MOVING: Record<string, number> = { working: 0, "needs-person": 1, open: 2, blocked: 3, done: 4, failed: 5, stopped: 6 };
+  const plan = (task: TaskRow) => {
+    if (!task.plan) return row(task);
+    const steps = [...(kids.get(task.id) ?? [])].sort((a, b) => (MOVING[a.state] ?? 9) - (MOVING[b.state] ?? 9) || a.n - b.n);
+    const unfolded = unfold.has(task.id);
+    return (
+      <div key={task.id} className={`w-plan${unfolded ? " is-open" : ""}`}>
+        {row(task, () => setUnfold((open) => (open.has(task.id) ? new Set([...open].filter((id) => id !== task.id)) : new Set(open).add(task.id))), unfolded)}
+        {unfolded && <div className="w-plan-steps">{steps.map((step) => row(step))}</div>}
+      </div>
+    );
+  };
 
   const closedCount = [view.closed.done && `${view.closed.done} done`, view.closed.failed && `${view.closed.failed} failed`, view.closed.stopped && `${view.closed.stopped} stopped`].filter(Boolean).join(", ");
 
-  const ticket = (task: TaskRow) => {
+  // WHY: a card dropped on a lane does what the lane means, and only where that works: Working starts it, Up next moves it back, Done marks it done, a person's lane gives it, a list's lane moves it. A lane that can't take it says why
+  const dropOf = (task: TaskRow, lane: string): (() => unknown) | string | null => {
+    if (lanes === "who") return task.plan ? "Give a plan's steps one at a time." : lane === ((task.holder ?? task.for)?.id ?? "anyone") ? null : () => act("PATCH", `/tasks/${task.id}`, { for: lane === "anyone" ? "" : lane });
+    if (lanes === "list") return task.parent ? "A step stays on its plan's list." : lane === task.list ? null : () => act("PATCH", `/tasks/${task.id}`, { list: lane });
+    if (lane === groupOf(task)) return null;
+    if (groupOf(task) === "closed") return "Open it and choose Reopen first.";
+    if (task.need) return "This is waiting for you. Open it to see what it needs.";
+    if (task.plan) return "A plan moves along as its steps do.";
+    if (task.state === "blocked" && lane !== "next") return "This waits on another task, so it can't start yet.";
+    if (lane === "closed") return tickable(task) ? () => tick(task) : `${task.holder?.name ?? "Someone"} is working on this. Move it back to Up next first.`;
+    if (lane === "working") return task.for && task.for.id !== PEOPLE && task.for.id !== view.me.id ? `This is for ${task.for.name}. Give it to yourself first.` : () => act("POST", `/tasks/${task.id}/take`);
+    if (lane === "next") return () => act("POST", `/tasks/${task.id}/decide`, { answer: "release" });
+    return "Tasks show up here when they need you.";
+  };
+  const place = (task: TaskRow, lane: string, at: { x: number; y: number }) => {
+    const key = `${lanes}:${lane}`;
+    if (!LANE_KEY.test(key)) return;
+    const snap = (value: number) => Math.min(LIMITS.placeMost, Math.max(0, Math.round(value / 8) * 8));
+    // WHY: a note moved out of its slot in this lane leaves the slot empty, so the notes after it stay where they are
+    const before = dropped.notes[task.id] ?? task.place;
+    const stays = laneList.find((one) => one.id === lane)?.tasks.some((one) => one.id === task.id);
+    const to: Place = { lane: key, x: snap(at.x), y: snap(at.y), ...(stays && (before?.lane !== key || before.gap) ? { gap: true as const } : {}) };
+    flushSync(() => setDropped((was) => ({ ...was, notes: { ...was.notes, [task.id]: to } })));
+    void act("PATCH", `/tasks/${task.id}`, { place: to }).then(() => setDropped((was) => ({ ...was, notes: Object.fromEntries(Object.entries(was.notes).filter(([id]) => id !== task.id)) })));
+  };
+  const moveFrame = (key: string, at: Spot) => {
+    const snap = (value: number) => Math.min(LIMITS.placeMost, Math.max(-LIMITS.placeMost, Math.round(value / 8) * 8));
+    const to = { x: snap(at.x), y: snap(at.y) };
+    flushSync(() => setDropped((was) => ({ ...was, frames: { ...was.frames, [key]: to } })));
+    void act("PATCH", "/frames", { lane: key, ...to }).then(() => setDropped((was) => ({ ...was, frames: Object.fromEntries(Object.entries(was.frames).filter(([lane]) => lane !== key)) })));
+  };
+  // A frame is moved by its name: it follows the pointer, and where it is let go is kept for everyone
+  const lift = (frame: Frame) => ({
+    "data-lift": "",
+    onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
+      if (event.pointerType !== "mouse" || event.button !== 0 || tool !== "select") return;
+      // WHY: a name is a small thing to hold, so it keeps the pointer from the first press and a quick pull can't slip off it
+      event.currentTarget.setPointerCapture(event.pointerId);
+      lifting.current = { key: frame.key, x: event.clientX, y: event.clientY, moved: false };
+    },
+    onPointerMove: (event: ReactPointerEvent<HTMLElement>) => {
+      const held = lifting.current;
+      const box = event.currentTarget.parentElement;
+      if (!held || held.key !== frame.key || !box) return;
+      const dx = event.clientX - held.x;
+      const dy = event.clientY - held.y;
+      if (!held.moved) {
+        if (Math.hypot(dx, dy) < 5) return;
+        held.moved = true;
+        box.dataset.carry = "drag";
+      }
+      box.style.translate = `${dx / canvas.camera.z}px ${dy / canvas.camera.z}px`;
+    },
+    onPointerUp: (event: ReactPointerEvent<HTMLElement>) => {
+      const held = lifting.current;
+      const box = event.currentTarget.parentElement;
+      lifting.current = null;
+      if (!held?.moved || !box) return;
+      moveFrame(frame.key, { x: frame.x + (event.clientX - held.x) / canvas.camera.z, y: frame.y + (event.clientY - held.y) / canvas.camera.z });
+      // WHY: the frame is already where it was let go, so it must not glide there from where it started
+      box.style.translate = "";
+      void box.offsetWidth;
+      delete box.dataset.carry;
+    }
+  });
+  const carry = useCarry(canvas.camera, frames, dropOf, place, toast);
+  const strayed = Object.keys(view.frames ?? {}).filter((lane) => lane.startsWith(`${lanes}:`));
+  const untidy = view.tasks.filter((task) => task.place?.lane.startsWith(`${lanes}:`));
+  const tidy = async () => {
+    for (const lane of strayed) await act("PATCH", "/frames", { lane });
+    for (const task of untidy) await act("PATCH", `/tasks/${task.id}`, { place: null });
+  };
+  const bar = (task: TaskRow) => {
+    if (["done", "failed", "stopped"].includes(task.state)) return null;
+    const owner = view.members.find((member) => member.id === (task.for?.id ?? task.holder?.id));
+    const list = view.lists.find((one) => one.id === task.list);
+    return (
+      <div className="w-selbar">
+        {!task.plan && (
+          <Menu
+            label="Who it's for"
+            className="w-pick"
+            items={giveItems(task)}
+            button={
+              <>
+                {owner ? <Face who={owner} size="sm" tip={false} /> : <Anyone />}
+                <span className="w-clip">{owner ? (owner.you ? "You" : owner.name) : "Anyone"}</span>
+                <Icon name="down" size={14} />
+              </>
+            }
+          />
+        )}
+        {view.lists.length > 1 && !task.parent && (
+          <Menu
+            label="List"
+            className="w-pick"
+            items={view.lists.map((one) => ({ label: one.name, lead: <Dot tint={one.tint} />, on: one.id === task.list, run: () => void act("PATCH", `/tasks/${task.id}`, { list: one.id }) }))}
+            button={
+              <>
+                <Dot tint={list?.tint ?? "sea"} />
+                <span className="w-clip">{listName(view, task.list)}</span>
+                <Icon name="down" size={14} />
+              </>
+            }
+          />
+        )}
+        {(task.state === "open" || task.state === "blocked") && !task.parent && (
+          <Menu
+            label="When it starts"
+            className={`w-pick${task.blockedBy.length ? "" : " is-quiet"}`}
+            items={[
+              { label: "Starts now", on: !task.blockedBy.length, run: () => void act("PATCH", `/tasks/${task.id}`, { blocked_by: [] }) },
+              ...openTasks
+                .filter((one) => one.id !== task.id)
+                .slice(0, 30)
+                .map((one) => ({ label: `After ${one.title}`, on: task.blockedBy.includes(one.id), run: () => void act("PATCH", `/tasks/${task.id}`, { blocked_by: task.blockedBy.includes(one.id) ? task.blockedBy.filter((id) => id !== one.id) : [...task.blockedBy, one.id] }) }))
+            ]}
+            button={
+              <>
+                <span className="w-clip">{task.blockedBy.length === 0 ? "Starts now" : task.blockedBy.length === 1 ? `After ${view.tasks.find((one) => one.id === task.blockedBy[0])?.title ?? "a task"}` : `After ${task.blockedBy.length} tasks`}</span>
+                <Icon name="down" size={14} />
+              </>
+            }
+          />
+        )}
+        {tickable(task) && (
+          <button type="button" className="ghost small" onClick={() => tick(task)}>
+            Done
+          </button>
+        )}
+        <button type="button" className="ghost small" onClick={() => stop(task)}>
+          Stop
+        </button>
+      </div>
+    );
+  };
+
+  const panning = canvas.pan(tool === "hand");
+  // WHY: this person's pointer goes to the others looking at the canvas as the frame it is over and a spot in it, so it lands in the right place at any zoom. A private list's frame is never named, and with nobody else on the board nothing is sent
+  const company = view.members.some((member) => member.kind === "person" && !member.you && member.live);
+  const pointed = (event: ReactPointerEvent<HTMLElement>) => {
+    panning.onPointerMove(event);
+    if (!presence || !company || event.pointerType !== "mouse") return;
+    const at = canvas.camera.world(event.clientX, event.clientY);
+    const frame = nearest(frames, at);
+    const hidden = lanes === "list" && view.lists.find((list) => list.id === frame?.id)?.private;
+    const near = (value: number) => Math.max(-LIMITS.placeMost, Math.min(LIMITS.placeMost, Math.round(value)));
+    presence.point(frame && !hidden ? { lane: frame.key, x: near(at.x - frame.x), y: near(at.y - frame.y) } : null);
+  };
+
+  const drag = (task: TaskRow) => {
+    // WHY: the board redraws whenever anyone changes it, so what a held note needs lives past a redraw
+    const held = holding.current;
+    const laneAt = (x: number, y: number) => document.elementsFromPoint(x, y).map((element) => element.closest<HTMLElement>(".w-col[data-lane]")).find(Boolean) ?? null;
+    return {
+      onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
+        if (event.pointerType !== "mouse" || event.button !== 0 || !canDo || tool !== "select" || (event.target instanceof HTMLElement && event.target.closest("button"))) return;
+        held.from = { x: event.clientX, y: event.clientY };
+        held.moved = false;
+      },
+      onPointerMove: (event: ReactPointerEvent<HTMLElement>) => {
+        if (!held.from) return;
+        const dx = event.clientX - held.from.x;
+        const dy = event.clientY - held.from.y;
+        if (!held.ghost) {
+          if (Math.hypot(dx, dy) < 6) return;
+          held.moved = true;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          const box = event.currentTarget.getBoundingClientRect();
+          held.ghost = event.currentTarget.cloneNode(true) as HTMLElement;
+          held.ghost.classList.add("is-ghost");
+          Object.assign(held.ghost.style, { position: "fixed", left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px`, pointerEvents: "none", zIndex: "50" });
+          event.currentTarget.closest<HTMLElement>(".wb")?.appendChild(held.ghost);
+          event.currentTarget.classList.add("is-lifted");
+          // WHY: while a card is held, the lanes it can go to stay as they are and the rest dim, so nobody drops it where nothing would happen
+          for (const one of document.querySelectorAll<HTMLElement>(".w-col[data-lane]")) {
+            const result = dropOf(task, one.dataset.lane ?? "");
+            if (result !== null) one.dataset.drop = typeof result === "function" ? "can" : "no";
+          }
+        }
+        held.ghost.style.transform = `translate(${dx}px, ${dy}px) rotate(1.5deg)`;
+        const lane = laneAt(event.clientX, event.clientY);
+        if (lane !== held.over) {
+          held.over?.removeAttribute("data-over");
+          if (lane?.dataset.drop === "can") lane.setAttribute("data-over", "");
+          held.over = lane;
+        }
+      },
+      onPointerUp: (event: ReactPointerEvent<HTMLElement>) => {
+        const lane = held.over?.dataset.lane;
+        for (const one of document.querySelectorAll<HTMLElement>(".w-col[data-lane]")) {
+          one.removeAttribute("data-over");
+          one.removeAttribute("data-drop");
+        }
+        held.ghost?.remove();
+        event.currentTarget.classList.remove("is-lifted");
+        held.ghost = null;
+        held.over = null;
+        held.from = null;
+        const result = held.moved && lane ? dropOf(task, lane) : null;
+        if (typeof result === "string") return toast(result);
+        if (typeof result === "function") result();
+      },
+      onClickCapture: (event: ReactMouseEvent<HTMLElement>) => {
+        if (!held.moved) return;
+        held.moved = false;
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+  };
+
+  const ticket = (task: TaskRow, placed = false) => {
     const list = view.lists.find((one) => one.id === task.list);
     const action = actionOf(task);
     const children = kids.get(task.id) ?? [];
     return (
-      <article key={task.id} className={`w-ticket${task.id === selected ? " is-sel" : ""}`} onClick={() => go({ task: task.id })}>
+      <article key={task.id} className={`w-ticket${task.id === selected ? " is-sel" : ""}`} data-paper={list?.tint ?? "lemon"} data-glide={task.id} onClick={() => go({ task: task.id })} {...(placed ? {} : drag(task))}>
         <div className="w-hd">
-          <Ring state={task.state} need={task.need} />
+          <Ring state={task.state} need={task.need} {...(task.plan ? { fill: task.plan.done / task.plan.total } : {})} />
           <strong>{task.title}</strong>
         </div>
         {task.plan ? (
@@ -302,7 +1056,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
           {view.lists.length > 1 && list?.name}
           <span className="w-grow" />
           {task.plan ? `${task.plan.done} of ${task.plan.total}` : task.closedAt ? <span className="w-when">{clock(task.closedAt)}</span> : task.due ? due(task.due) : task.priority === "high" ? "High" : null}
-          {action && canDo ? <span className="button small">{action}</span> : faces(task, children)}
+          {action && canDo ? <span className="button small">{action}</span> : placed && task.holder && task.state === "working" && !task.plan ? null : faces(task, children)}
         </footer>
       </article>
     );
@@ -312,17 +1066,18 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
     .filter((member) => member.kind === "agent" && member.status === "active" && !member.live && now - (member.seenAt ?? 0) > QUIET_MS)
     .map((member) => ({ member, waiting: view.tasks.filter((task) => (task.holder?.id === member.id && task.state === "working") || (task.for?.id === member.id && task.state === "open")) }))
     .filter((one) => one.waiting.length > 0);
+  const quietNames = quiet.length > 2 ? `${quiet[0]!.member.name}, ${quiet[1]!.member.name} and ${quiet.length - 2} more` : quiet.map(({ member }) => member.name).join(" and ");
+  const quietWaiting = [...new Map(quiet.flatMap(({ waiting }) => waiting).map((task) => [task.id, task])).values()];
   const nudge = () => `Carry on with my Whiteboard tasks on "${view.title}". Find what's for you with wb_tasks_find, do it, and wait with wb_task_wait until it says idle. The guide: ${location.origin}/skill.md`;
   const needs = needing(view).length;
-  const agents = view.members.filter((member) => member.kind === "agent" && member.status === "active");
   const notices = [
-    ...(canDo && view.members.some((member) => member.status === "pending") ? [<Joins key="joins" view={view} act={act} />] : []),
+    ...(canDo && !stage && view.members.some((member) => member.status === "pending") ? [<Joins key="joins" view={view} act={act} most={2} onMore={() => go({ sheet: "share" })} />] : []),
     ...(!demo && welcome && welcome !== "done"
       ? [
           <div className="w-task w-strip" key="welcome">
             <span className="w-t is-wrap">
               <strong>{welcome} made this board for you</strong>
-              <span>Tasks an agent adds wait for your OK before other agents can take them, and its questions wait for your answer.</span>
+              <span>When an agent adds a task, no other agent can take it until you OK it. Agents' questions wait for your answer.</span>
             </span>
             <span className="w-pair">
               <button type="button" className="small" onClick={() => (once(`wb:welcome:${view.id}`).done(), setWelcome("done"))}>
@@ -332,41 +1087,30 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
           </div>
         ]
       : []),
-    ...quiet.map(({ member, waiting }) => (
-      <div className="w-task w-strip" key={`quiet-${member.id}`}>
-        <Face who={member} tip={false} />
-        <span className="w-t is-wrap">
-          <strong>{member.name} isn't listening</strong>
-          <span>
-            {waiting.length === 1 ? `"${waiting[0]!.title}" waits for it.` : `${waiting.length} tasks wait for it.`} Paste it a prompt to carry on.
-          </span>
-        </span>
-        <span className="w-pair">
-          <button type="button" className="small" onClick={() => void navigator.clipboard.writeText(nudge()).then(() => toast(`Copied. Paste it to ${member.name}.`))}>
-            Copy a prompt
-          </button>
-        </span>
-      </div>
-    )),
-    ...(!asked && needs > 0 && "Notification" in window
+    // WHY: agents that stopped listening share one row, so five of them don't push the board off the screen
+    ...(quiet.length
       ? [
-          <div className="w-task w-strip" key="notify">
+          <div className="w-task w-strip" key="quiet">
+            <span className="w-faces">
+              {quiet.slice(0, 3).map(({ member }) => (
+                <Face key={member.id} who={member} tip={false} />
+              ))}
+            </span>
             <span className="w-t is-wrap">
-              <strong>Get a notification when something needs you</strong>
-              <span>Agents work while you're elsewhere. This browser can tell you when one asks for you.</span>
+              <strong>{quietNames} {quiet.length === 1 ? "isn't" : "aren't"} checking for tasks</strong>
+              <span>
+                {quietWaiting.length === 1 ? `"${quietWaiting[0]!.title}" is waiting for ${quiet.length === 1 ? "it" : "them"}` : `${quietWaiting.length} tasks are waiting for ${quiet.length === 1 ? "it" : "them"}`}. Send {quiet.length === 1 ? "it" : "them"} a prompt to get {quiet.length === 1 ? "it" : "them"} going again.
+              </span>
             </span>
             <span className="w-pair">
-              <button type="button" className="small ghost" onClick={() => (notNow(), setAsked(true))}>
-                Not now
-              </button>
-              <button type="button" className="small" onClick={() => void askToNotify().then(() => setAsked(true))}>
-                Turn on
+              <button type="button" className="small" onClick={() => void navigator.clipboard.writeText(nudge()).then(() => toast(quiet.length === 1 ? `Copied. Send it to ${quiet[0]!.member.name}.` : "Copied. Send it to each of them."))}>
+                Copy a prompt
               </button>
             </span>
           </div>
         ]
       : []),
-    ...(!demo && secret && !fresh && !saved
+    ...(!demo && secret && !stage && !saved
       ? [
           <div className="w-task w-strip" key="save">
             <span className="w-t is-wrap">
@@ -383,11 +1127,235 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
             </span>
           </div>
         ]
+      : []),
+    ...(!asked && needs > 0 && "Notification" in window
+      ? [
+          <div className="w-task w-strip" key="notify">
+            <span className="w-t is-wrap">
+              <strong>Get a notification when something needs you</strong>
+              <span>Agents keep working while you're away. Your browser can tell you when one needs you.</span>
+            </span>
+            <span className="w-pair">
+              <button type="button" className="small ghost" onClick={() => (notNow(), setAsked(true))}>
+                Not now
+              </button>
+              <button type="button" className="small" onClick={() =>
+                  void askToNotify().then((granted) => {
+                    setAsked(true);
+                    if (granted) void subscribePush(view.id, (subscription) => act("POST", "/push", { subscription })).catch(() => undefined);
+                  })
+                }>
+                Turn on
+              </button>
+            </span>
+          </div>
+        ]
       : [])
   ];
 
+  // WHY: the list's top (search on a phone, the list tabs and faces, and the add card) is the same in both views, so a task is made and found the same way on the canvas
+  const top = (
+    <>
+      {searching && (
+        <label className="w-find is-open w-only-phone">
+          <Icon name="search" size={16} />
+          <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search tasks" aria-label="Search tasks" enterKeyHint="search" autoCapitalize="none" />
+          <button type="button" className="icon ghost" aria-label="Close search" onClick={() => (setQuery(""), setSearching(false))}>
+            <Icon name="close" size={16} />
+          </button>
+        </label>
+      )}
+
+      {(naming === "list" || view.lists.length > 1 || (!fresh && crew.length > 1)) && (
+        <div className="w-tags">
+          {(view.lists.length > 1 || naming === "list") && (
+          <button type="button" className={`w-tag${tag ? "" : " is-on"}`} aria-pressed={!tag} onClick={() => setTag(null)}>
+            All <i>{total}</i>
+          </button>
+          )}
+          {view.lists.length > 1 &&
+            chips.map((list) =>
+              naming === "rename" && list.id === tag ? (
+                <form
+                  key={list.id}
+                  className="w-tag w-rename"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const name = new FormData(event.currentTarget).get("name");
+                    setNaming(null);
+                    if (typeof name === "string" && name.trim() && name.trim() !== list.name) void act("PATCH", `/lists/${list.id}`, { name: name.trim() });
+                  }}
+                >
+                  <input name="name" defaultValue={list.name} maxLength={LIMITS.listName} aria-label="List name" autoFocus onFocus={(event) => event.currentTarget.select()} onBlur={(event) => event.currentTarget.form?.requestSubmit()} />
+                </form>
+              ) : (
+              <button type="button" key={list.id} className={`w-tag${tag === list.id ? " is-on" : ""}`} aria-pressed={tag === list.id} onClick={() => setTag(tag === list.id ? null : list.id)}>
+                <Dot tint={list.tint} />
+                {list.name}
+                {list.private && <Icon name="lock" size={14} />} <i>{list.open}</i>
+              </button>
+              )
+            )}
+          {moreLists.length > 0 && (
+            <Menu
+              label="More lists"
+              className="w-tag"
+              items={moreLists.map((list) => ({ label: list.name, lead: <Dot tint={list.tint} />, hint: String(list.open), run: () => setTag(list.id) }))}
+              button={
+                <>
+                  {moreLists.length} more
+                  <Icon name="down" size={16} />
+                </>
+              }
+            />
+          )}
+          {canDo && (view.lists.length > 1 || naming === "list") &&
+            (naming === "list" ? (
+              <form
+                className="w-tag w-rename"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const name = new FormData(event.currentTarget).get("name");
+                  setNaming(null);
+                  // WHY: the new list opens at once, so it shows and the next task added goes into it
+                  if (typeof name === "string" && name.trim()) void act<{ id: string }>("POST", "/lists", { name: name.trim(), tint: TINTS[view.lists.length % TINTS.length] }).then((made) => made && setTag(made.id));
+                }}
+              >
+                <input name="name" maxLength={LIMITS.listName} placeholder="List name" aria-label="List name" autoFocus onBlur={(event) => event.currentTarget.form?.requestSubmit()} />
+              </form>
+            ) : (
+              <button type="button" className="w-tag is-icon" aria-label="New list" data-tip="New list" onClick={() => setNaming("list")}>
+                <Icon name="plus" size={16} />
+              </button>
+            ))}
+          {tag && canDo && (
+            <Menu
+              label="List menu"
+              className="w-tag is-icon"
+              items={[
+                { label: "Rename", run: () => setNaming("rename") },
+                ...(view.lists.find((list) => list.id === tag)?.level === "manage" ? [{ label: "Sharing and fields", run: () => setListSheet(tag) }] : []),
+                { label: "Review finished tasks", on: Boolean(view.lists.find((list) => list.id === tag)?.review), run: () => void act("PATCH", `/lists/${tag}`, { review: !view.lists.find((list) => list.id === tag)?.review }) },
+                "line",
+                ...TINTS.map((tint) => ({ label: TINT_NAMES[tint], lead: <Dot tint={tint} />, on: view.lists.find((list) => list.id === tag)?.tint === tint, run: () => void act("PATCH", `/lists/${tag}`, { tint }) })),
+                ...(tag !== "general" && manage
+                  ? (["line", { label: "Remove this list", danger: true, run: () => ask({ title: `Remove ${listName(view, tag)}?`, text: "Move its tasks to General, or delete them with the list. Agents that can only see this list stop seeing them.", yes: "Delete its tasks too", run: () => void act("DELETE", `/lists/${tag}?tasks=delete`).then(() => setTag(null)), also: { label: "Move to General", run: () => void act("DELETE", `/lists/${tag}`).then(() => setTag(null)) } }) }] as (MenuItem | "line")[])
+                  : [])
+              ]}
+              button={<Icon name="dots" size={16} />}
+            />
+          )}
+          {crew.length > 1 && (
+            <span className="w-crew">
+              {crew.map(({ member, line }) => (
+                <button type="button" key={member.id} className={`w-crew-face${who === member.id ? " is-on" : ""}`} aria-pressed={who === member.id} aria-label={`${member.you ? "You" : member.name}: ${line}`} data-tip={`${member.you ? "You" : member.name}: ${line}`} onClick={() => setWho(who === member.id ? null : member.id)}>
+                  <Face who={member} live={member.kind === "agent" && member.live} tip={false} />
+                </button>
+              ))}
+            </span>
+          )}
+        </div>
+      )}
+      {picked && (
+        <p className="w-meta w-picked-who">
+          <span className="w-grow">
+            {picked.member.you ? "Yours" : picked.member.name}. {picked.line}
+          </span>
+          <button type="button" className="ghost small" onClick={() => setWho(null)}>
+            Show everyone
+          </button>
+        </p>
+      )}
+
+      {canDo && !stage && (
+        // WHY: everything a new task needs sits in one card, as in Construct: the words first, then who it's for, its list and when it starts, which open once there are words to add
+        <form onSubmit={add} className={`w-new${typing ? " is-typing" : ""}`}>
+          <label className="w-new-row">
+            {typing ? <Ring state={after ? "blocked" : "open"} /> : <Icon name="plus" />}
+            <textarea
+              ref={addInput}
+              className="w-bare"
+              aria-label="Add a task"
+              placeholder={fresh ? "What needs doing?" : tag ? `Add a task to ${listName(view, tag)}` : "Add a task"}
+              value={title}
+              maxLength={LIMITS.title + LIMITS.post}
+              rows={Math.min(6, Math.max(1, title.split("\n").length))}
+              enterKeyHint="done"
+              onChange={(event) => setTitle(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && title) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setTitle("");
+                  setGiveTo(null);
+                  setAddList(null);
+                  setAfter(null);
+                }
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void add();
+                }
+              }}
+            />
+            {!title && !fresh && <kbd className="w-hide-phone">N</kbd>}
+          </label>
+          <div className="w-new-more" inert={!typing}>
+            <div>
+              <div className="w-new-opts">
+                <Menu
+                  label="Who it's for"
+                  className="w-pick"
+                  items={[{ label: "Anyone", lead: <Anyone />, on: !target.for, run: () => setGiveTo("") }, ...people.map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, hint: member.you ? "You" : member.kind === "agent" ? "Agent" : "", on: target.for === member.id, run: () => setGiveTo(member.id) }))]}
+                  button={
+                    <>
+                      {giving ? <Face who={giving} size="sm" tip={false} /> : <Anyone />}
+                      <span className="w-clip">{giving ? (giving.you ? "You" : giving.name) : "Anyone"}</span>
+                      <Icon name="down" size={14} />
+                    </>
+                  }
+                />
+                <Menu
+                  label="List"
+                  className="w-pick"
+                  items={[
+                    ...view.lists.map((list) => ({ label: list.name, lead: <Dot tint={list.tint} />, on: (target.list ?? "general") === list.id, run: () => setAddList(list.id) })),
+                    ...(view.lists.length < LIMITS.lists ? (["line", { label: "New list", lead: <Icon name="plus" size={16} />, run: () => (setAddList(null), setNaming("list")) }] as (MenuItem | "line")[]) : [])
+                  ]}
+                  button={
+                    <>
+                      <Dot tint={view.lists.find((list) => list.id === (target.list ?? "general"))?.tint ?? "sea"} />
+                      <span className="w-clip">{listName(view, target.list ?? "general")}</span>
+                      <Icon name="down" size={14} />
+                    </>
+                  }
+                />
+                {openTasks.length > 0 && (
+                  <Menu
+                    label="When it starts"
+                    className={`w-pick${after ? "" : " is-quiet"}`}
+                    items={[{ label: "Starts now", on: !after, run: () => setAfter(null) }, ...openTasks.slice(0, 30).map((task) => ({ label: `After ${task.title}`, on: after === task.id, run: () => setAfter(task.id) }))]}
+                    button={
+                      <>
+                        <span className="w-clip">{after ? `After ${view.tasks.find((task) => task.id === after)?.title ?? "a task"}` : "Starts now"}</span>
+                        <Icon name="down" size={14} />
+                      </>
+                    }
+                  />
+                )}
+                <button type="submit" className="small primary w-new-go" disabled={!parsed.head}>
+                  Add
+                </button>
+              </div>
+            </div>
+          </div>
+        </form>
+      )}
+    </>
+  );
+
   return (
-    <div className={`wb w-app${selected ? " on-task" : ""}${demo ? " is-embed" : ""}${mode === "columns" ? " is-columns" : ""}`}>
+    <div ref={app} className={`wb w-app${selected ? " on-task" : ""}${demo ? " is-embed" : ""}${mode === "columns" ? " is-columns" : ""}`}>
+      <Glide watch={[view, tasks, unfold, showClosed]} root={app} />
       <header className="w-top">
         <a
           className="w-brand"
@@ -425,7 +1393,20 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
             }
           />
         )}
-        <Segmented className="w-hide-phone" label="View" name={demo ? "view-demo" : "view"} value={mode} options={[["list", "List"], ["columns", "Columns"]]} onChange={(next) => go({ mode: next })} />
+        {!fresh && <Segmented className="w-hide-phone" label="View" name={demo ? "view-demo" : "view"} value={mode} options={[["list", "List"], ["columns", "Canvas"]]} onChange={(next) => go({ mode: next })} />}
+        {!fresh && mode === "columns" && (
+          <Menu
+            label="Group by"
+            className="ghost small w-hide-phone"
+            items={laneItems}
+            button={
+              <>
+                {lanes === "who" ? "By who" : lanes === "list" ? "By list" : "By state"}
+                <Icon name="down" size={16} />
+              </>
+            }
+          />
+        )}
         <span className="w-grow" />
         {view.paused &&
           (manage ? (
@@ -439,15 +1420,17 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
               Agents are paused
             </span>
           ))}
-        <button type="button" className="icon ghost w-only-phone" aria-label="Search tasks" onClick={() => setSearching(!searching)}>
-          <Icon name="search" />
-        </button>
-        <label className="w-find w-hide-phone">
+        {!fresh && (
+          <button type="button" className="icon ghost w-only-phone" aria-label="Search tasks" onClick={() => setSearching(!searching)}>
+            <Icon name="search" />
+          </button>
+        )}
+        <label className="w-find w-hide-phone" hidden={fresh}>
           <Icon name="search" size={16} />
-          <input ref={findInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or jump to" aria-label="Search tasks" onKeyDown={(event) => event.key === "Enter" && shown[0] && go({ task: shown[0].id })} />
+          <input ref={findInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or jump to" aria-label="Search tasks" enterKeyHint="search" autoCapitalize="none" onKeyDown={(event) => event.key === "Enter" && shown[0] && go({ task: shown[0].id })} />
           <kbd>⌘K</kbd>
         </label>
-        <button type="button" className="button w-share" aria-label={`Share. ${view.members.filter((member) => member.kind === "person").length} people and ${view.members.filter((member) => member.kind === "agent").length} agents are on this board`} onClick={() => go({ sheet: "share" })}>
+        <button type="button" className="button w-share" aria-label={`Share. ${many(view.members.filter((member) => member.kind === "person").length, "person", "people")} and ${many(view.members.filter((member) => member.kind === "agent").length, "agent", "agents")} on this board`} onClick={() => go({ sheet: "share" })}>
           <span className="w-faces is-stack">
             {[view.me, ...view.members.filter((member) => !member.you && member.status === "active").sort((a, b) => Number(b.live) - Number(a.live))].slice(0, 3).map((member) => (
               <Face key={member.id} who={member} live={member.kind === "agent" && member.live} tip={false} />
@@ -458,209 +1441,111 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         <Menu label="Board menu" className="icon ghost" align="right" items={moreMenu} button={<Icon name="dots" />} />
       </header>
 
-      {notices.length > 0 && <div className="w-notice">{notices}</div>}
-
       <div className="w-body">
+        {canvasOn && (
+          <Tools
+            tool={tool}
+            onTool={setTool}
+            canDo={canDo}
+            onNote={callNew}
+            onTidy={() => void tidy()}
+            untidy={untidy.length + strayed.length > 0}
+            camera={canvas.camera}
+          />
+        )}
+        {canvasOn && (
+          <div ref={cvTop} className="w-cv-top">
+            {top}
+          </div>
+        )}
         {mode === "columns" && !fresh ? (
-          <main className="w-cols">
-            {(["needs", "working", "next", "closed"] as Group[]).map((group) => (
-              <section className="w-col" key={group}>
-                <header>
-                  <b>{TITLES[group]}</b>
-                  {groups[group].length}
-                </header>
-                <div className="w-stack">{groups[group].length ? groups[group].map(ticket) : <p className="w-none">{EMPTY[group]}</p>}</div>
-              </section>
-            ))}
-          </main>
-        ) : (
-          <main className="w-list" style={fresh ? { paddingTop: 48 } : undefined}>
-            {fresh && secret && (
-              <section className="w-sheet w-ready">
-                <h1>Your board is ready</h1>
-                <label className="w-field w-big">
-                  <input
-                    className="w-bare"
-                    defaultValue={view.title === "Untitled board" ? "" : view.title}
-                    maxLength={LIMITS.boardTitle}
-                    placeholder="Name this board"
-                    aria-label="Board name"
-                    autoFocus={!demo}
-                    onKeyDown={(event) => event.key === "Enter" && (event.currentTarget.closest("section")?.querySelector<HTMLInputElement>("input[aria-label='Your name']")?.focus(), event.preventDefault())}
-                    onBlur={(event) => {
-                      const next = event.target.value.trim();
-                      if (next && next !== view.title) void act("PATCH", "/board", { title: next });
-                    }}
-                  />
-                </label>
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <Popover label="Change your face" className="w-face-button" tip="Change your face" button={<Face who={view.me} size="lg" tip={false} />}>
-                    {() => <LookPicker look={view.me.look} kind="person" onChange={(look) => void act("PATCH", "/members/me", { look })} />}
-                  </Popover>
-                  <label className="w-field w-grow" style={{ paddingRight: 16 }}>
-                    <input
-                      className="w-bare"
-                      defaultValue={view.me.name === "Owner" ? myName.get() : view.me.name}
-                      maxLength={LIMITS.name}
-                      placeholder="Your name, so agents know who's asking"
-                      aria-label="Your name"
-                      onKeyDown={(event) => event.key === "Enter" && (addInput.current?.focus(), event.preventDefault())}
-                      onBlur={(event) => {
-                        const name = event.target.value.trim();
-                        if (!name || name === view.me.name) return;
-                        myName.set(name);
-                        void act("PATCH", "/members/me", { name });
-                      }}
-                    />
-                  </label>
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div className="w-field">
-                    <span className="w-mono">
-                      {location.host}/b/{view.id}#{"•".repeat(22)}
-                    </span>
-                    <button type="button" className="icon ghost" aria-label="Open on your phone" data-tip="Open on your phone" onClick={() => setSheet("phone")}>
-                      <Icon name="phone" />
-                    </button>
-                    <button type="button" className="small primary" onClick={() => (copy(link), keepLink())}>
-                      {copied ? "Copied" : "Copy link"}
-                    </button>
-                  </div>
-                  <p className="w-meta">This link is the only way back in. It's already gone from the address bar, so copy it or open it on your phone.</p>
-                </div>
-              </section>
-            )}
-
-            {searching && (
-              <label className="w-find is-open w-only-phone">
-                <Icon name="search" size={16} />
-                <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search tasks" aria-label="Search tasks" />
-                <button type="button" className="icon ghost" aria-label="Close search" onClick={() => (setQuery(""), setSearching(false))}>
-                  <Icon name="close" size={16} />
-                </button>
-              </label>
-            )}
-
-            {!fresh && (view.lists.length > 1 || naming === "list") && (
-              <div className="w-tags">
-                <button type="button" className={`w-tag${tag ? "" : " is-on"}`} aria-pressed={!tag} onClick={() => setTag(null)}>
-                  All <i>{total}</i>
-                </button>
-                {view.lists.length > 1 &&
-                  view.lists.map((list) => (
-                    <button type="button" key={list.id} className={`w-tag${tag === list.id ? " is-on" : ""}`} aria-pressed={tag === list.id} onClick={() => setTag(tag === list.id ? null : list.id)}>
-                      <Dot tint={list.tint} />
-                      {list.name} <i>{list.open}</i>
-                    </button>
-                  ))}
-                {canDo &&
-                  (naming === "list" ? (
-                    <form
-                      className="w-tag w-rename"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        const name = new FormData(event.currentTarget).get("name");
-                        setNaming(null);
-                        if (typeof name === "string" && name.trim()) void act("POST", "/lists", { name: name.trim(), tint: TINTS[view.lists.length % TINTS.length] });
-                      }}
-                    >
-                      <input name="name" maxLength={LIMITS.listName} placeholder="List name" aria-label="List name" autoFocus onBlur={(event) => event.currentTarget.form?.requestSubmit()} />
-                    </form>
-                  ) : (
-                    <button type="button" className="w-tag is-icon" aria-label="New list" data-tip="New list" onClick={() => setNaming("list")}>
-                      <Icon name="plus" size={16} />
-                    </button>
-                  ))}
-                {tag && tag !== "general" && manage && (
-                  <Menu
-                    label="List menu"
-                    className="w-tag is-icon"
-                    items={[
-                      { label: "Remove this list", hint: "Tasks move to General", danger: true, run: () => ask({ title: `Remove ${listName(view, tag)}?`, text: "Its tasks move to General. Agents limited to this list stop seeing them.", yes: "Remove list", run: () => void act("DELETE", `/lists/${tag}`).then(() => setTag(null)) }) }
-                    ]}
-                    button={<Icon name="dots" size={16} />}
-                  />
-                )}
-              </div>
-            )}
-
-            {canDo && (
-              <form onSubmit={add}>
-                <label className={`w-add${fresh ? " is-first" : ""}`}>
-                  <Icon name="plus" />
-                  <input ref={addInput} className="w-bare" aria-label="Add a task" placeholder={fresh ? "What needs doing?" : tag ? `Add a task to ${listName(view, tag)}` : "Add a task"} value={title} maxLength={LIMITS.title} onChange={(event) => setTitle(event.target.value)} autoFocus={false} />
-                  <kbd className="w-hide-phone">{fresh || title ? "Enter" : "N"}</kbd>
-                </label>
-              </form>
-            )}
-
-            {fresh ? (
-              <>
-                {canDo && (
-                  <section>
-                    <h2 className="w-group">
-                      <b>Or start from one of these</b>
-                    </h2>
-                    <div className="w-tasks">
-                      {STARTERS.map(([name, done]) => (
-                        <div className="w-task" key={name}>
-                          <Ring state="open" label="Not added yet" />
-                          <div className="w-t">
-                            <strong>{name}</strong>
-                            <span>
-                              Done when {done[0]!.toLowerCase()}
-                              {done.slice(1)}
-                            </span>
-                          </div>
-                          <button type="button" className="small" onClick={() => void act("POST", "/tasks", { title: name, done_when: done })}>
-                            Add
-                          </button>
+          canvasOn ? (
+            <main key="columns" className="w-cols is-canvas" ref={cols} data-tool={tool} {...panning} onPointerMove={pointed} onPointerLeave={() => presence?.point(null)}>
+              <div className="w-world">
+                <div className="w-space">
+                  {frames.map((frame, index) => {
+                    const lane = laneList[index]!;
+                    return (
+                      <section className="w-col" key={lane.id} data-lane={lane.id} style={{ left: frame.x, top: frame.y, width: frame.w, height: frame.h }}>
+                        <header data-glide={`lane-${lane.id}`} {...(canDo ? lift(frame) : {})}>
+                          {lane.lead}
+                          <b>{lane.title}</b>
+                          {lane.tasks.length}
+                        </header>
+                        <div className="w-stack">
+                          {lane.tasks.length ? (
+                            lane.tasks.map((task) => {
+                              const spot = frame.spots.get(task.id) ?? { x: 0, y: 0 };
+                              return (
+                                <div key={task.id} className="w-at" style={{ left: NOTE.pad + spot.x, top: NOTE.pad + spot.y }} {...carry(task, frame, spot, canDo && tool === "select")}>
+                                  {ticket(task, true)}
+                                  {task.holder && task.state === "working" && !task.plan && <Pin who={task.holder} />}
+                                  {task.id === selected && canDo && bar(task)}
+                                </div>
+                              );
+                            })
+                          ) : (
+                            <p className="w-none">{lane.empty}</p>
+                          )}
                         </div>
-                      ))}
-                    </div>
+                      </section>
+                    );
+                  })}
+                  <Arrows frames={frames} tasks={view.tasks} />
+                </div>
+                {presence && <Cursors camera={canvas.camera} frames={frames} seen={presence.seen} who={(id) => view.members.find((member) => member.id === id)} />}
+              </div>
+            </main>
+          ) : (
+            <div className="w-cols-page">
+              {top}
+              <main key="columns" className={`w-cols${lanes === "state" ? "" : " is-wide"}`} ref={cols} style={lanes === "state" ? undefined : { gridTemplateColumns: `repeat(${laneList.length}, minmax(260px, 1fr))` }}>
+                {laneList.map((lane) => (
+                  <section className="w-col" key={lane.id} data-lane={lane.id}>
+                    <header data-glide={`lane-${lane.id}`}>
+                      {lane.lead}
+                      <b>{lane.title}</b>
+                      {lane.tasks.length}
+                    </header>
+                    <div className="w-stack">{lane.tasks.length ? lane.tasks.map((task) => ticket(task)) : <p className="w-none">{lane.empty}</p>}</div>
                   </section>
-                )}
-                {agents.length > 0 ? (
-                  <div className="w-row w-next">
-                    <span className="w-faces">
-                      {agents.slice(0, 3).map((member) => (
-                        <Face key={member.id} who={member} live={member.live} tip={false} />
-                      ))}
-                    </span>
-                    <span className="w-t">
-                      <strong>{agents.length === 1 ? `${agents[0]!.name} is here` : `${agents.length} agents are here`}</strong>
-                      <span>Add a task above and {agents.length === 1 ? "it" : "they"} can start on it</span>
-                    </span>
-                  </div>
-                ) : (
-                  <div className="w-row w-next">
-                    <span className="w-t">
-                      <strong>Then connect an agent</strong>
-                      <span>It joins from one pasted message, once you allow it</span>
-                    </span>
-                    <button type="button" className="small" onClick={() => go({ sheet: "connect" })}>
-                      Connect an agent
-                    </button>
-                  </div>
-                )}
-              </>
-            ) : (
+                ))}
+              </main>
+            </div>
+          )
+        ) : (
+          <main key="list" className="w-list" style={stage ? { paddingTop: 32 } : undefined}>
+            {stage && canDo && <Setup view={view} act={act} stage={stage} onStage={toStage} link={link} onCopied={keepLink} onPhone={() => setSheet("phone")} onMore={() => window.open("/agents#other", "_blank", "noopener")} />}
+
+            {top}
+
+            {!stage && (
               <>
                 {section("needs")}
                 {section("working")}
                 {section("next")}
-                {!groups.needs.length && !groups.working.length && !groups.next.length && <p className="w-none">{query ? `Nothing matches "${query}".` : tag ? `Nothing open on ${listName(view, tag)}.` : "Nothing open. Add a task above."}</p>}
-                {(groups.closed.length > 0 || earlier) && (
-                  <div>
+                {!groups.needs.length && !groups.working.length && !groups.next.length && !(query && (groups.closed.length || found.length)) && <p className="w-none">{query ? `Nothing matches "${query}".` : tag ? `Nothing open on ${listName(view, tag)}.` : "Nothing open. Add a task above."}</p>}
+                {query.trim() ? (
+                  (groups.closed.length > 0 || found.length > 0) && (
+                    <section>
+                      <h2 className="w-group">
+                        <b>Closed</b>
+                        {groups.closed.length + found.filter((task) => !groups.closed.some((one) => one.id === task.id)).length}
+                      </h2>
+                      <div className="w-tasks">{[...groups.closed, ...found.filter((task) => !groups.closed.some((one) => one.id === task.id) && (!tag || task.list === tag))].map((task) => plan(task))}</div>
+                    </section>
+                  )
+                ) : (groups.closed.length > 0 || earlier) && (
+                  <div data-glide="closed">
                     <button type="button" className="ghost small w-fold" aria-expanded={showClosed} onClick={() => setShowClosed(!showClosed)}>
                       <Icon name={showClosed ? "down" : "right"} size={16} />
                       {tag || query ? `${groups.closed.length} closed today` : closedCount ? `${closedCount} today` : "Closed"}
                     </button>
                     {showClosed && (
                       <>
-                        <div className="w-tasks" style={{ marginTop: 8 }}>
-                          {groups.closed.map(row)}
-                          {earlier?.filter((task) => (!tag || task.list === tag) && (!query || task.title.toLowerCase().includes(query.toLowerCase()))).map(row)}
+                        <div className="w-tasks w-unfolded" style={{ marginTop: 8 }}>
+                          {groups.closed.map((task) => plan(task))}
+                          {earlier?.filter((task) => (!tag || task.list === tag) && (!query || task.title.toLowerCase().includes(query.toLowerCase()))).map((task) => row(task))}
                         </div>
                         {!earlier && (
                           <button type="button" className="ghost small w-fold" style={{ marginTop: 4 }} onClick={() => void loadEarlier()}>
@@ -678,7 +1563,28 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         )}
 
         {selected && <TaskPane key={selected} view={view} detail={detail} id={selected} act={act} close={() => go({ task: null })} open={(task) => go({ task })} ask={ask} fetcher={fetcher} />}
+        {notices.length > 0 && <Notes>{notices}</Notes>}
       </div>
+
+      {chosen.size > 0 && (
+        <div className="w-bulk" ref={bulkLeaving} role="toolbar" aria-label={`${chosen.size} selected`}>
+          <strong>{chosen.size} selected</strong>
+          <span className="w-grow" />
+          <button type="button" className="small" onClick={() => bulk((task) => !task.plan && !task.need && ["open", "working", "blocked"].includes(task.state), (task) => act("POST", `/tasks/${task.id}/decide`, { answer: "done" }))}>
+            Done
+          </button>
+          <Menu label="Give the selected tasks to" className="small" up items={view.members.filter((member) => member.status === "active" && member.role !== "view").map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, run: () => bulk((task) => !task.plan, (task) => act("PATCH", `/tasks/${task.id}`, { for: member.id })) }))} button="Give" />
+          {view.lists.length > 1 && <Menu label="Move the selected tasks to" className="small" up items={view.lists.map((list) => ({ label: list.name, lead: <Dot tint={list.tint} />, run: () => bulk((task) => !task.parent, (task) => act("PATCH", `/tasks/${task.id}`, { list: list.id })) }))} button="Move" />}
+          <button type="button" className="small" onClick={() => ask({ title: `Stop ${many(chosen.size, "task", "tasks")}?`, text: "Anyone working on them will stop. You can reopen them later.", yes: "Stop", run: () => bulk((task) => !["done", "failed", "stopped"].includes(task.state), (task) => act("POST", `/tasks/${task.id}/decide`, { answer: "stop" })) })}>
+            Stop
+          </button>
+          <button type="button" className="icon ghost small" aria-label="Clear the selection" onClick={() => setChosen(new Set())}>
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      )}
+
+      {listSheet && view.lists.some((list) => list.id === listSheet) && <ListSheet view={view} list={view.lists.find((list) => list.id === listSheet)!} act={act} onClose={() => setListSheet(null)} />}
 
       {sheet === "phone" && (
         <Sheet label="Open on your phone" onClose={() => (keepLink(), setSheet(null))} narrow>
@@ -691,7 +1597,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, a
         </Sheet>
       )}
       {sheet === "keys" && (
-        <Sheet label="Keyboard shortcuts" onClose={() => setSheet(null)} narrow>
+        <Sheet label="Keyboard shortcuts" onClose={() => setSheet(null)} narrow instant>
           <SheetHead title="Keyboard shortcuts" onClose={() => setSheet(null)} />
           <div>
             {SHORTCUTS.map(([keys, does]) => (

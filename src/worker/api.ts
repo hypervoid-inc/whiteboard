@@ -1,14 +1,16 @@
 import { Hono, type Context } from "hono";
-import { GUIDE_VERSION, boardOf, isRefusal, personToken, type Refusal } from "../shared/contract.ts";
+import { GUIDE_VERSION, LIMITS, boardOf, isRefusal, personToken, type Refusal } from "../shared/contract.ts";
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS } from "../shared/look.ts";
 import { TOOLS } from "../shared/tools.ts";
 import { type Args, refusal } from "./input.ts";
 import { NO_KEY, bearer, call, fileResponse, input, isAgent, isStoredFile, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
+import { readClient } from "./oauth.ts";
+import { a2a } from "./a2a.ts";
 
 type C = Context<{ Bindings: Env }>;
 
 const ctxOf = (c: C) => c.executionCtx as unknown as ExecutionContext;
-const HTTP_WAIT_MOST = 300;
+const HTTP_WAIT_MOST = LIMITS.waitHttp;
 
 async function read(c: C, extra: Args = {}): Promise<Args | Refusal> {
   const args = await input(c.req.raw);
@@ -24,10 +26,51 @@ const op = (name: string, extra?: (c: C) => Args) => async (c: C) => {
   return say(shaped(token, name, await call(ctxOf(c), token, name, args)));
 };
 
+const KEEP_ALIVE_MS = 30_000;
+const QUICK_MS = 1_000;
+
+// WHY: many HTTP clients give up when nothing comes back for a few minutes, so a wait that is still waiting after a second answers 200 at once and sends a space every 30 seconds, which JSON parsers skip, before its answer; anything settled sooner keeps its own status
+function held(waitUntil: (work: Promise<unknown>) => void, work: Promise<unknown>): Response {
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+  const encoder = new TextEncoder();
+  let closed = false;
+  const left = () => {
+    closed = true;
+    clearInterval(ping);
+    void writer.abort().catch(() => undefined);
+  };
+  const ping = setInterval(() => {
+    if (!closed) void writer.write(encoder.encode(" ")).catch(left);
+  }, KEEP_ALIVE_MS);
+  waitUntil(
+    work
+      .then((said) => (closed ? undefined : writer.write(encoder.encode(JSON.stringify(said)))))
+      .catch(left)
+      .finally(() => {
+        clearInterval(ping);
+        if (!closed) return writer.close().catch(left);
+        return undefined;
+      })
+  );
+  return new Response(readable, { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+}
+
+const LATER = Symbol("later");
+
+const waitRoute = async (c: C) => {
+  const args = await read(c);
+  if (isRefusal(args)) return say(args);
+  const work = runTool(c.req.raw, ctxOf(c), bearer(c.req.raw), "wb_task_wait", args, HTTP_WAIT_MOST, c.req.raw.signal);
+  const quick = await Promise.race([work, new Promise<typeof LATER>((resolve) => setTimeout(() => resolve(LATER), QUICK_MS))]);
+  return quick === LATER ? held((promise) => c.executionCtx.waitUntil(promise), work) : say(quick);
+};
+
 const tool = (name: string, extra?: (c: C) => Args) => async (c: C) => {
   const args = await read(c, extra?.(c));
   if (isRefusal(args)) return say(args);
-  return say(await runTool(c.req.raw, ctxOf(c), bearer(c.req.raw), name, args, HTTP_WAIT_MOST, c.req.raw.signal));
+  const got = await runTool(c.req.raw, ctxOf(c), bearer(c.req.raw), name, args, HTTP_WAIT_MOST, c.req.raw.signal);
+  return isStoredFile(got) ? fileResponse(got) : say(got);
 };
 
 const id = (c: C) => ({ id: c.req.param("id") });
@@ -43,6 +86,7 @@ function coded(value: unknown, separator: string): { board: string; code: string
 const BAD_LINK = refusal("not_allowed", "That link isn't good.", "Ask whoever sent it for a new one.");
 
 export const api = new Hono<{ Bindings: Env }>()
+  .route("/a2a", a2a)
   .post("/boards", async (c) => {
     const args = await read(c);
     if (isRefusal(args)) return say(args);
@@ -78,7 +122,7 @@ export const api = new Hono<{ Bindings: Env }>()
     if (!at) return say(refusal("not_allowed", "That code isn't good.", "Ask your person for a new message from Connect an agent on the board."));
     const got = await stubOf(ctxOf(c), at.board).join(at.code, typeof args.name === "string" ? args.name : undefined, typeof args.host === "string" ? args.host : undefined, saidApp(c.req.raw, args));
     if (isRefusal(got)) return say(got);
-    if ((c.req.header("accept") ?? "").includes("json")) return say({ key: got.key, board: got.board, mcp: `${new URL(c.req.url).origin}/mcp`, next: "Tell your person you're ready. Your first call works once they allow you." });
+    if ((c.req.header("accept") ?? "").includes("json")) return say({ key: got.key, board: got.board, mcp: `${new URL(c.req.url).origin}/mcp`, next: "Reply to your person, then call wb_task_wait: it answers as soon as they allow you onto the board." });
     return c.text(`${got.key}\n`, 200, { "Cache-Control": "no-store" });
   })
   .post("/live", async (c) => {
@@ -95,6 +139,7 @@ export const api = new Hono<{ Bindings: Env }>()
   .get("/board", op("view"))
   .patch("/board", op("board_edit"))
   .delete("/board", op("board_delete"))
+  .patch("/frames", op("frame"))
   .get("/tasks", tool("wb_tasks_find"))
   .post("/tasks", tool("wb_task_add"))
   .post("/tasks/take", tool("wb_task_take"))
@@ -112,18 +157,57 @@ export const api = new Hono<{ Bindings: Env }>()
   .post("/tasks/:id/settle", tool("wb_task_settle", id))
   .post("/tasks/:id/ask", tool("wb_task_ask", id))
   .post("/tasks/:id/decide", op("decide", id))
-  .get("/wait", tool("wb_task_wait"))
+  .get("/wait", waitRoute)
+  // WHY: a runner or a setup script checks a key without doing anything with it: 204 if it works, 401 if not
+  .get("/key", async (c) => {
+    const token = bearer(c.req.raw);
+    if (!token || !isAgent(token)) return say(NO_KEY);
+    const got = await call(ctxOf(c), token, "ping");
+    return isRefusal(got) ? say(got) : new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+  })
   .post("/feedback", tool("wb_feedback"))
   .post("/lists", op("list_add"))
   .patch("/lists/:id", op("list_edit", id))
+  .post("/lists/:id/share", op("list_share", id))
   .delete("/lists/:id", op("list_remove", id))
   .post("/invites", op("invite"))
   .post("/invites/clear", op("invites_clear"))
   .post("/agents", op("connect"))
+  .post("/agents/cloud", op("cloud_add", (c) => ({ origin: new URL(c.req.url).origin })))
   .post("/joins/:id", op("join_answer", id))
   .patch("/members/:id", op("member_edit", id))
   .delete("/members/:id", op("member_remove", id))
-  .all("*", () => say(refusal("not_found", "There's no call at that address.", "The whole API is at /openapi.json.")));
+  .post("/members/:id/key", op("member_key", id))
+  .get("/push/key", (c) => c.json({ key: c.env.VAPID_PUBLIC ?? null }, 200, { "Cache-Control": "public, max-age=3600" }))
+  .post("/push", op("push_add", (c) => ({ origin: new URL(c.req.url).origin })))
+  // WHY: a button on a notification answers with the one-time token it carried, so it works once and needs no key on the device's lock screen
+  .post("/notify/act", async (c) => {
+    const args = await read(c);
+    if (isRefusal(args) || typeof args.token !== "string" || !/^[A-Za-z0-9]{10}\.[1-9A-HJ-NP-Za-km-z]{32}$/.test(args.token)) return say(refusal("invalid", "That button isn't good.", "Open the task on the board."));
+    return say(await stubOf(ctxOf(c), args.token.slice(0, 10)).noticeAct(args.token));
+  })
+  // WHY: the sign-in page checks the app before showing it, and the Allow it sends carries the app's details only after they're checked here
+  .get("/oauth/client", async (c) => {
+    const client = await readClient(c.env.WB_SECRET, c.req.query("client_id"));
+    if (!client || !client.uris.includes(c.req.query("redirect_uri") ?? "")) return say(refusal("invalid", "That app isn't registered with that address.", "Sign in again from the app."));
+    return c.json({ name: client.name });
+  })
+  .post("/oauth/allow", async (c) => {
+    const token = bearer(c.req.raw);
+    if (!token) return say(NO_KEY);
+    const args = await read(c);
+    if (isRefusal(args)) return say(args);
+    const client = await readClient(c.env.WB_SECRET, args.client_id);
+    if (!client || typeof args.redirect_uri !== "string" || !client.uris.includes(args.redirect_uri)) return say(refusal("invalid", "That app isn't registered with that address.", "Sign in again from the app."));
+    if (args.code_challenge_method !== "S256") return say(refusal("invalid", "Only S256 code challenges are taken.", "Sign in again from the app."));
+    return say(await call(ctxOf(c), token, "oauth_allow", { client: client.name, client_id: args.client_id, redirect: args.redirect_uri, challenge: args.code_challenge, ...(Array.isArray(args.lists) ? { lists: args.lists } : {}) }));
+  })
+  .all("*", () => say(refusal("not_found", "There's no call at that address.", "The whole API is at /openapi.json.")))
+  // WHY: a call that breaks inside still answers as a refusal with a code and a next, never as a bare server error
+  .onError((error) => {
+    console.error(JSON.stringify({ event: "call_failed", error: String(error) }));
+    return say(refusal("unavailable", "Whiteboard had a problem just now.", "Call again in a minute.", 60));
+  });
 
 export function openapi(origin: string) {
   const paths: Record<string, Record<string, unknown>> = {};

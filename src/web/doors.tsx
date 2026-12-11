@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { LIMITS, type Who } from "../shared/contract.ts";
+import { LIMITS, personToken, type Who } from "../shared/contract.ts";
 import { randomLook } from "../shared/look.ts";
-import { Refused, api, myName, once, remember } from "./api.ts";
+import { Refused, api, known, myName, once, remember } from "./api.ts";
 import { Face, Mark } from "./ui.tsx";
 
 export function Stage({ children }: { children: ReactNode }) {
@@ -37,6 +37,7 @@ interface Preview {
   title: string;
   by?: Who;
   members: Who[];
+  everyone?: number;
   tasks: number;
   questions: number;
 }
@@ -53,23 +54,26 @@ export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: str
   useEffect(() => {
     api<Preview>("POST", `/${kind}`, { code, peek: true })
       .then(setPreview)
-      .catch((caught: unknown) => setError(caught instanceof Refused ? `${caught.message} ${caught.next}` : "That link isn't good."));
+      .catch((caught: unknown) => setError(caught instanceof Refused ? `${caught.message} ${caught.next}` : "This link doesn't work."));
   }, [kind, code]);
 
   if (error) return <Notice title="This link can't be used" text={error} />;
   if (preview === null) return <div className="wb w-stage" />;
 
   const by = preview.by;
+  const faces = (kind === "claim" && by ? [by] : preview.members).slice(0, 6);
+  const beyond = kind === "claim" ? 0 : (preview.everyone ?? preview.members.length) - faces.length;
   const waiting = [preview.tasks ? plural(preview.tasks, "task", "tasks") : "", preview.questions ? plural(preview.questions, "question for you", "questions for you") : ""].filter(Boolean).join(" and ");
-  const lede = kind === "claim" ? `${by?.name ?? "An agent"} made this board for you${waiting ? `. It has ${waiting}` : ""}. Opening it makes it yours, and this link then stops working for anyone else.` : `${by?.name ?? "Someone"} invited you. Joining gives you a link of your own.`;
+  const lede = kind === "claim" ? `${by?.name ?? "An agent"} made this board for you${waiting ? `. It has ${waiting}` : ""}. Open it to make it yours. After that, this link won't work for anyone else.` : `${by?.name ?? "Someone"} invited you. When you join, you get your own link to this board.`;
 
   return (
     <Stage>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="w-faces is-door">
-          {(kind === "claim" && by ? [by] : preview.members).slice(0, 6).map((who) => (
+          {faces.map((who) => (
             <Face key={who.id} who={who} size="lg" tip />
           ))}
+          {beyond > 0 && <span className="w-beyond">+{beyond}</span>}
         </div>
         <h1>{preview.title}</h1>
         <p className="w-dim">{lede}</p>
@@ -95,13 +99,80 @@ export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: str
             <Face who={{ kind: "person", name: name || "You", look }} size="lg" tip={false} />
           </button>
           <label className="w-field w-grow" style={{ paddingRight: 16 }}>
-            <input className="w-bare" value={name} maxLength={LIMITS.name} placeholder="Your name" autoFocus aria-label="Your name" onChange={(event) => setName(event.target.value)} />
+            <input className="w-bare" value={name} maxLength={LIMITS.name} placeholder="Your name" autoFocus aria-label="Your name" autoComplete="name" autoCapitalize="words" enterKeyHint="go" onChange={(event) => setName(event.target.value)} />
           </label>
         </div>
         <button type="submit" className="primary block" disabled={busy}>
           {kind === "claim" ? "Open my board" : "Join the board"}
         </button>
       </form>
+    </Stage>
+  );
+}
+
+// WHY: a chat app signs in to a board this browser already holds; the person picks which, and their Allow here is the agent's Allow on that board
+export function Consent() {
+  const query = new URLSearchParams(location.search);
+  const [clientId = "", redirect = "", state = "", challenge = "", method = ""] = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method"].map((key) => query.get(key) ?? "");
+  const [app, setApp] = useState<string | null>(null);
+  const [wrong, setWrong] = useState<string | null>(null);
+  const boards = known();
+  const [board, setBoard] = useState(boards[0]?.id ?? "");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (query.get("response_type") !== "code" || !challenge || method !== "S256") return void setWrong("This app tried to sign in in a way Whiteboard doesn't support.");
+    api<{ name: string }>("GET", `/oauth/client?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirect)}`)
+      .then((got) => setApp(got.name))
+      .catch((error: unknown) => setWrong(error instanceof Refused ? error.message : "Whiteboard didn't answer."));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const back = (params: Record<string, string>) => {
+    const url = new URL(redirect);
+    for (const [key, value] of Object.entries({ ...params, ...(state ? { state } : {}) })) url.searchParams.set(key, value);
+    location.href = url.toString();
+  };
+  if (wrong) return <Notice title="This sign-in didn't work" text={`${wrong} Start again from the app.`} />;
+  if (!boards.length) return <Notice title="Open a board here first" text="An app can only connect to a board you've opened in this browser. Open your board's link here, then sign in from the app again." />;
+  if (!app) return <Stage>{null}</Stage>;
+  const picked = boards.find((one) => one.id === board);
+  return (
+    <Stage>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <h1>{app} wants to work on a board</h1>
+        <p className="w-dim">Once you allow it, it joins as an agent. You can remove it in Share at any time.</p>
+      </div>
+      <div role="radiogroup" aria-label="Board" style={{ display: "flex", flexDirection: "column" }}>
+        {boards.map((one) => (
+          <label className="w-row" key={one.id} style={{ cursor: "pointer" }}>
+            <input type="radio" name="board" checked={board === one.id} onChange={() => setBoard(one.id)} />
+            <span className="w-t">
+              <strong>{one.title || "Untitled board"}</strong>
+            </span>
+          </label>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <button type="button" onClick={() => back({ error: "access_denied" })}>
+          Not now
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={!picked || busy}
+          onClick={() => {
+            if (!picked) return;
+            setBusy(true);
+            api<{ code: string }>("POST", "/oauth/allow", { client_id: clientId, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: method }, personToken(picked.id, picked.secret))
+              .then((got) => back({ code: got.code }))
+              .catch((error: unknown) => {
+                setBusy(false);
+                setWrong(error instanceof Refused ? error.message : "Whiteboard didn't answer.");
+              });
+          }}
+        >
+          Allow
+        </button>
+      </div>
     </Stage>
   );
 }

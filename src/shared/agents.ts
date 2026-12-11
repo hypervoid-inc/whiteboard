@@ -1,6 +1,7 @@
 // WHY: an agent says what app it is when it joins, and an MCP client says so again when it connects, so the board can show the app's own name and mark instead of a stranger called Agent. Both are the agent's word, never proof.
 export const MARKS = ["claude", "chatgpt", "codex", "cursor", "gemini", "grok", "copilot", "vscode", "antigravity", "cline", "opencode", "zed", "kiro", "devin", "perplexity", "construct"] as const;
 export type MarkId = (typeof MARKS)[number];
+export const MARK_NAMES: Record<MarkId, string> = { claude: "Claude", chatgpt: "ChatGPT", codex: "Codex", cursor: "Cursor", gemini: "Gemini", grok: "Grok", copilot: "Copilot", vscode: "VS Code", antigravity: "Antigravity", cline: "Cline", opencode: "OpenCode", zed: "Zed", kiro: "Kiro", devin: "Devin", perplexity: "Perplexity", construct: "Construct Computer" };
 
 export interface AgentApp {
   name: string;
@@ -21,7 +22,7 @@ const APPS: readonly (readonly [string[], string, MarkId?])[] = [
   [["grok", "xai"], "Grok", "grok"],
   [["copilot"], "Copilot", "copilot"],
   [["visual studio code", "vscode", "vs code"], "VS Code", "vscode"],
-  [["construct"], "Construct", "construct"],
+  [["construct computer", "construct"], "Construct Computer", "construct"],
   [["cline"], "Cline", "cline"],
   [["zed"], "Zed", "zed"],
   [["kiro"], "Kiro", "kiro"],

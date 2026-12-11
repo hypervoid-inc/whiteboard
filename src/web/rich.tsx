@@ -46,7 +46,16 @@ function inline(text: string, names: string[], key: string): ReactNode[] {
   });
 }
 
-type Block = { kind: "p"; lines: string[] } | { kind: "h"; text: string } | { kind: "ul" | "ol"; items: string[] } | { kind: "code"; text: string } | { kind: "quote"; lines: string[] };
+type Item = { text: string; depth: number };
+type Block = { kind: "p"; lines: string[] } | { kind: "h"; text: string } | { kind: "ul" | "ol"; items: Item[]; start: number } | { kind: "code"; text: string } | { kind: "quote"; lines: string[] } | { kind: "table"; rows: string[][] };
+
+const cells = (line: string) =>
+  line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
 
 function blocks(text: string): Block[] {
   const out: Block[] = [];
@@ -65,14 +74,21 @@ function blocks(text: string): Block[] {
       out.push({ kind: "h", text: heading[1]! });
       continue;
     }
-    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
-    const number = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if (/^\s*\|.*\|/.test(line)) {
+      const last = out.at(-1);
+      if (/^\s*\|?\s*:?-{2,}/.test(line)) continue;
+      if (last?.kind === "table") last.rows.push(cells(line));
+      else out.push({ kind: "table", rows: [cells(line)] });
+      continue;
+    }
+    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+    const number = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(line);
     if (bullet || number) {
       const kind = bullet ? "ul" : "ol";
       const last = out.at(-1);
-      const item = (bullet ?? number)![1]!;
+      const item = { text: bullet ? bullet[2]! : number![3]!, depth: Math.min(3, Math.floor((bullet ?? number)![1]!.replace(/\t/g, "  ").length / 2)) };
       if (last && last.kind === kind) last.items.push(item);
-      else out.push({ kind, items: [item] });
+      else out.push({ kind, items: [item], start: number ? Number(number[2]) : 1 });
       continue;
     }
     const quote = /^>\s?(.*)$/.exec(line);
@@ -98,12 +114,39 @@ export function Rich({ text, mentions = [] }: { text: string; mentions?: Who[] }
         if (block.kind === "code") return <pre key={key}>{block.text}</pre>;
         if (block.kind === "h") return <p key={key} className="w-rich-h">{inline(block.text, names, key)}</p>;
         if (block.kind === "quote") return <blockquote key={key}>{inline(block.lines.join("\n"), names, key)}</blockquote>;
+        if (block.kind === "table") {
+          const [head, ...rows] = block.rows;
+          return (
+            <div key={key} className="w-rich-table">
+              <table>
+                <thead>
+                  <tr>
+                    {head!.map((cell, at) => (
+                      <th key={at}>{inline(cell, names, `${key}-h${at}`)}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row, at) => (
+                    <tr key={at}>
+                      {row.map((cell, col) => (
+                        <td key={col}>{inline(cell, names, `${key}-${at}-${col}`)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
         if ("items" in block) {
           const List = block.kind;
           return (
-            <List key={key}>
+            <List key={key} {...(block.kind === "ol" && block.start !== 1 ? { start: block.start } : {})}>
               {block.items.map((item, at) => (
-                <li key={at}>{inline(item, names, `${key}-${at}`)}</li>
+                <li key={at} style={item.depth ? { marginLeft: item.depth * 20 } : undefined}>
+                  {inline(item.text, names, `${key}-${at}`)}
+                </li>
               ))}
             </List>
           );

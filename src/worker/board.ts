@@ -1,10 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
-import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, LIMITS, PEOPLE, PEOPLE_WORDS, TINTS, UNNAMED, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Decision, type Kind, type ListRow, type MemberRow, type Need, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
+import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, LANE_KEY, LIMITS, POINTER_SAID, STATE_LANES, isRefusal, PEOPLE, PEOPLE_WORDS, TINTS, UNNAMED, cut, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Data, type Decision, FIELD_TYPES, LEVELS, atLevel, type Level, type ListField, type AskField, type FieldType, type Kind, type ListRow, type Show, type MemberRow, type Need, type Place, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
 import { appOf, isMark } from "../shared/agents.ts";
 import { LOOK_TINTS, lookFor, randomLook, validLook, type Look } from "../shared/look.ts";
 import { hash, joinCode, memberId, secret, shortId, taskId } from "./ids.ts";
-import { Refused, count, flag, isRecord, oneLine, plain, refusal, refuse, strings, text, type Args } from "./input.ts";
+import { Refused, bool, count, flag, isRecord, oneLine, plain, refusal, refuse, strings, text, type Args } from "./input.ts";
+import { routineBrief } from "../shared/guide.ts";
+import { HOOK_EVENT, Hooks, SUB_LEAST_MS, SUB_MOST_MS, SUB_USUAL_MS, hookSecret, hookUrl, isHookSecret, isRoutine, isRoutineToken, verifyHook, type HookRow } from "./hooks.ts";
 import { migrate, type MigrationStep } from "./migrate.ts";
+import { seal, unseal } from "./seal.ts";
+import { challengeOf } from "./oauth.ts";
+import { push, subscriptionOf } from "./push.ts";
+import { CHECK_MS, CHECKS_MOST, CLOUD_NAMES, CLOUD_SERVICES, CloudError, FIRST_CHECK_MS, RUN_MS, SERVICES, keptOf, type CloudService, type Kept } from "./cloud.ts";
+import { cloudBrief } from "../shared/guide.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -13,6 +20,9 @@ const LEASE = LIMITS.leaseSeconds * 1000;
 const GENERAL = "general";
 const LIVE_MS = 90_000;
 const KEPT_EVENTS = 5000;
+const FILE_NAME = 80;
+const QUIET_MS = 2 * HOUR;
+const STATE_NAMES = ["open", "blocked", "working", "needs-person", "done", "failed", "stopped"];
 
 const steps: MigrationStep[] = [
   (sql) =>
@@ -33,7 +43,26 @@ const steps: MigrationStep[] = [
     `),
   (sql) => void sql.exec("ALTER TABLE members ADD COLUMN look TEXT; ALTER TABLE members ADD COLUMN client TEXT;"),
   (sql) => void sql.exec("ALTER TABLE members ADD COLUMN mark TEXT;"),
-  (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN summary TEXT; CREATE TABLE files (id TEXT PRIMARY KEY, task TEXT NOT NULL, post INTEGER NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, by TEXT, at INTEGER NOT NULL); CREATE INDEX files_task ON files (task, post);")
+  (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN summary TEXT; CREATE TABLE files (id TEXT PRIMARY KEY, task TEXT NOT NULL, post INTEGER NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, by TEXT, at INTEGER NOT NULL); CREATE INDEX files_task ON files (task, post);"),
+  (sql) =>
+    void sql.exec(
+      "ALTER TABLE members ADD COLUMN hook_url TEXT; ALTER TABLE members ADD COLUMN hook_secret TEXT; ALTER TABLE members ADD COLUMN hook_sub TEXT; ALTER TABLE members ADD COLUMN hook_until INTEGER; ALTER TABLE members ADD COLUMN hook_fails INTEGER NOT NULL DEFAULT 0; ALTER TABLE members ADD COLUMN hook_failed_at INTEGER; ALTER TABLE members ADD COLUMN hook_ok_at INTEGER; ALTER TABLE tasks ADD COLUMN nudged_at INTEGER;"
+    ),
+  (sql) =>
+    void sql.exec(
+      "ALTER TABLE tasks ADD COLUMN show TEXT; ALTER TABLE tasks ADD COLUMN next_step TEXT; ALTER TABLE tasks ADD COLUMN chain TEXT; ALTER TABLE tasks ADD COLUMN check_ INTEGER NOT NULL DEFAULT 0; ALTER TABLE tasks ADD COLUMN fixes TEXT; ALTER TABLE tasks ADD COLUMN offer_at INTEGER; ALTER TABLE posts ADD COLUMN data TEXT; ALTER TABLE lists ADD COLUMN review INTEGER NOT NULL DEFAULT 0;"
+    ),
+  (sql) =>
+    void sql.exec(
+      "CREATE TABLE grants (list TEXT NOT NULL, member TEXT NOT NULL, level TEXT NOT NULL, PRIMARY KEY (list, member)); ALTER TABLE lists ADD COLUMN private_ INTEGER NOT NULL DEFAULT 0; ALTER TABLE lists ADD COLUMN fields TEXT; ALTER TABLE tasks ADD COLUMN owner TEXT; ALTER TABLE tasks ADD COLUMN private_ INTEGER NOT NULL DEFAULT 0; ALTER TABLE tasks ADD COLUMN fields TEXT; ALTER TABLE members ADD COLUMN sponsor TEXT;"
+    ),
+  (sql) =>
+    void sql.exec(
+      "ALTER TABLE invites ADD COLUMN member TEXT; ALTER TABLE members ADD COLUMN cloud TEXT; CREATE TABLE runs (task TEXT PRIMARY KEY, member TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, until INTEGER NOT NULL, run TEXT, link TEXT, checks INTEGER NOT NULL DEFAULT 0, next_at INTEGER, ended_at INTEGER, started_at INTEGER NOT NULL); CREATE TABLE oauth (code_hash TEXT PRIMARY KEY, member TEXT NOT NULL, challenge TEXT NOT NULL, redirect TEXT NOT NULL, client TEXT NOT NULL, until INTEGER NOT NULL);"
+    ),
+  (sql) => void sql.exec("ALTER TABLE members ADD COLUMN push TEXT; CREATE TABLE notices (token_hash TEXT PRIMARY KEY, member TEXT NOT NULL, task TEXT NOT NULL, answer TEXT NOT NULL, extra TEXT, until INTEGER NOT NULL);"),
+  (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN place TEXT;"),
+  (sql) => void sql.exec("CREATE TABLE frames (lane TEXT PRIMARY KEY, x INTEGER NOT NULL, y INTEGER NOT NULL);")
 ];
 
 // WHY: a socket can close between being listed and being written to; a failed notice must never fail the call that caused it
@@ -66,16 +95,68 @@ function bytesOf(file: Args): Uint8Array | null {
   }
 }
 
+// WHY: a file's kind is read from its extension, so shortening a long name keeps the extension and cuts the part before it
+function fileName(given: unknown): string {
+  const whole = oneLine(given, 400).replace(/[\\/]/g, "-");
+  if (whole.length <= FILE_NAME) return whole;
+  const dot = whole.lastIndexOf(".");
+  const ext = dot > 0 && whole.length - dot <= 6 ? whole.slice(dot) : "";
+  return `${cut(whole.slice(0, whole.length - ext.length), FILE_NAME - ext.length).trimEnd()}${ext}`;
+}
+
 type Stored = Exclude<State, "blocked">;
 
 type Meta = { board: string; title: string; created_at: number; opened_at: number | null; active_at: number; paused: number; review: number; claim_hash: string | null; task_seq: number };
-type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null; look: string | null; client: string | null; mark: string | null };
-type Member = Omit<MemberDb, "lists"> & { lists: string[] | null };
-type ListDb = { id: string; name: string; tint: Tint; pos: number };
-type TaskDb = { id: string; n: number; title: string; list: string; state: Stored; for_: string | null; holder: string | null; epoch: number; lease_until: number | null; parent: string | null; done_when: string | null; due: string | null; priority: Priority | null; added_by: string; ok_by: string | null; need: "review" | "answer" | null; ask: string | null; asked_by: string | null; asked_at: number | null; result: string | null; checked: string | null; version: number; result_by: string | null; result_at: number | null; why: string | null; approved_by: string | null; approved_version: number | null; approved_at: number | null; note: string | null; summary: string | null; created_at: number; updated_at: number; closed_at: number | null };
-type PostDb = { seq: number; task: string; by: string | null; kind: PostKind; text: string; mentions: string | null; ref: string | null; at: number };
+type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null; look: string | null; client: string | null; mark: string | null } & HookRow & { hook_ok_at: number | null; sponsor: string | null; cloud: string | null; push: string | null };
+type Member = Omit<MemberDb, "lists"> & { lists: string[] | null; levels?: Map<string, Level>; only?: string };
+type CloudDb = { service: CloudService; sealed: string | null; origin: string } & Omit<Kept, "key">;
+type RunDb = { task: string; member: string; token_hash: string; until: number; run: string | null; link: string | null; checks: number; next_at: number | null; ended_at: number | null; started_at: number };
+type Notice = { member: string; task: string; title: string; body: string; actions: { action: string; title: string; answer: string; extra?: Args }[] };
+type PushDb = { e: string; s: string; o: string }[];
+
+// WHY: a key a cloud session got for one task can read, post in and settle that task, and nothing else
+const RUN_OPS = new Set(["read", "reply", "settle", "ask", "file", "ping", "hello", "since"]);
+type ListDb = { id: string; name: string; tint: Tint; pos: number; review: number; private_: number; fields: string | null };
+type TaskDb = { id: string; n: number; title: string; list: string; state: Stored; for_: string | null; holder: string | null; epoch: number; lease_until: number | null; parent: string | null; done_when: string | null; due: string | null; priority: Priority | null; added_by: string; ok_by: string | null; need: "review" | "answer" | "stuck" | null; ask: string | null; asked_by: string | null; asked_at: number | null; result: string | null; checked: string | null; version: number; result_by: string | null; result_at: number | null; why: string | null; approved_by: string | null; approved_version: number | null; approved_at: number | null; note: string | null; summary: string | null; created_at: number; updated_at: number; closed_at: number | null; nudged_at: number | null; show: string | null; next_step: string | null; chain: string | null; check_: number; fixes: string | null; offer_at: number | null; owner: string | null; private_: number; fields: string | null; place: string | null };
+type PostDb = { seq: number; task: string; by: string | null; kind: PostKind; text: string; mentions: string | null; ref: string | null; at: number; data: string | null };
+type AskDb = { question: string; choices: string[]; multi?: true; fields?: AskField[]; recommend?: string; board?: true };
+
+// WHY: a note's place on the canvas is a frame's name and a spot inside it, in whole pixels, small enough that nothing can be parked out of reach
+function placeOf(given: unknown): string | null {
+  if (given === undefined || given === null || given === "") return null;
+  if (!isRecord(given)) refuse("invalid", "place takes an object.", "Send place as { lane, x, y }, or null to clear it.");
+  const lane = typeof given.lane === "string" ? given.lane : "";
+  if (!LANE_KEY.test(lane)) refuse("invalid", "place.lane names a frame, like state:working.", "Send lane as state:, who: or list: followed by the frame's id.");
+  const spot = [given.x, given.y].map((value) => (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= LIMITS.placeMost ? value : refuse("invalid", `place.x and place.y take whole numbers from 0 to ${LIMITS.placeMost}.`, "Send both as whole numbers.")));
+  return JSON.stringify({ lane, x: spot[0], y: spot[1], ...(given.gap === true ? { gap: true } : {}) });
+}
+
+// WHY: a table an agent posts must stay small and flat enough to draw, so it's checked once here and stored as written
+function dataOf(given: unknown): string | null {
+  if (given === undefined || given === null) return null;
+  const rows = Array.isArray(given) ? given : [given];
+  if (!rows.length || rows.some((row) => !isRecord(row))) refuse("invalid", "data takes an object, or a list of objects with the same keys.", 'Send data like [{ "plan": "Team", "price": 12 }].');
+  if (rows.length > LIMITS.dataRows) refuse("invalid", `data takes up to ${LIMITS.dataRows} rows; yours has ${rows.length}.`, "Send the first rows and attach the rest as a CSV file.");
+  const raw = JSON.stringify(given);
+  if (raw.length > LIMITS.dataChars) refuse("invalid", `data takes up to ${LIMITS.dataChars.toLocaleString("en-US")} characters as JSON.`, "Attach it as a file instead.");
+  return raw;
+}
+
+// WHY: a question's form says what a person fills in; each field has a plain name and one of five kinds
+function fieldsOf(given: unknown): AskField[] {
+  if (given === undefined) return [];
+  if (!Array.isArray(given) || given.length > LIMITS.fields) refuse("invalid", `fields takes a list of up to ${LIMITS.fields} fields.`, 'Send fields like [{ "name": "Budget", "type": "number" }].');
+  return given.map((field, index) => {
+    if (!isRecord(field)) refuse("invalid", `Field ${index + 1} isn't an object.`, "Send each field as { name, type, options, required }.");
+    const name = oneLine(text(field, "name", 40, true), 40);
+    const type = (FIELD_TYPES as readonly string[]).includes(String(field.type)) ? (field.type as FieldType) : refuse("invalid", `Field ${index + 1} has type ${quote(String(field.type))}.`, `Use one of: ${FIELD_TYPES.join(", ")}.`);
+    const options = type === "choice" ? strings(field, "options", LIMITS.choices).map((one) => oneLine(one, LIMITS.choice)) : [];
+    if (type === "choice" && options.length < 2) refuse("invalid", `Field ${quote(name)} is a choice with fewer than 2 options.`, "Send options with 2 or more.");
+    return { name, type, ...(options.length ? { options } : {}), ...(flag(field, "required") ? { required: true as const } : {}) };
+  });
+}
 type EventDb = { seq: number; at: number; task: string | null; kind: string; to_: string | null; list: string | null; text: string };
-type Socket = { member: string; kind: Kind; lists: string[] | null };
+type Socket = { member: string; kind: Kind; lists: string[] | null; sees?: true };
 
 interface Spare {
   code: string;
@@ -84,6 +165,9 @@ interface Spare {
   joinHash: string;
   key: string;
   keyHash: string;
+  hook?: { member: string; secret: string | null; sealed: string };
+  cloud?: { member: string; sealed: string | null };
+  push?: { member: string; sealed: string; endpoint: string };
 }
 
 interface Op {
@@ -97,6 +181,11 @@ interface Op {
 }
 
 const NO_SPARE: Spare = { code: "", codeHash: "", join: "", joinHash: "", key: "", keyHash: "" };
+// WHY: a mark a person picked for an agent is kept as "set:<app>" so the agent's own word, said again on every connect, never replaces it
+const markOf = (stored: string | null) => {
+  const mark = stored?.startsWith("set:") ? stored.slice(4) : stored;
+  return isMark(mark) ? { mark } : {};
+};
 
 const ROLES: readonly Role[] = ["view", "do", "manage"];
 const atLeast = (role: Role, least: Role) => ROLES.indexOf(role) >= ROLES.indexOf(least);
@@ -104,6 +193,7 @@ export interface Preview {
   title: string;
   by?: Who;
   members: Who[];
+  everyone: number;
   tasks: number;
   questions: number;
 }
@@ -121,6 +211,31 @@ export class Board extends DurableObject<Env> {
   #made: boolean;
   #joins: number[] = [];
   #tickets = new Map<string, { member: string; until: number }>();
+  #pointed = new Map<string, number>();
+  #renewed = new Map<string, number>();
+  #mind = false;
+  #notices: Notice[] = [];
+  #hooks = new Hooks({
+    board: () => this.meta()?.board ?? "",
+    local: this.local,
+    row: (member) => this.one<HookRow & Record<string, SqlStorageValue>>("SELECT hook_url, hook_secret, hook_sub, hook_until, hook_fails, hook_failed_at FROM members WHERE id = ? AND status != 'removed'", member),
+    open: (member, sealed) => unseal(this.env.WB_SECRET, `hook:${member}`, sealed),
+    result: (member, url, ok) =>
+      ok
+        ? this.exec("UPDATE members SET hook_ok_at = ?, hook_fails = 0, hook_failed_at = NULL WHERE id = ? AND hook_url = ?", Date.now(), member, url)
+        : this.exec("UPDATE members SET hook_fails = hook_fails + 1, hook_failed_at = ? WHERE id = ? AND hook_url = ?", Date.now(), member, url),
+    expired: (member, url) => this.exec("UPDATE members SET hook_url = NULL, hook_secret = NULL, hook_sub = NULL, hook_until = NULL WHERE id = ? AND hook_url = ?", member, url),
+    later: (work) => this.ctx.waitUntil(work),
+    awake: (member) => {
+      const seen = this.one<{ seen_at: number | null }>("SELECT seen_at FROM members WHERE id = ?", member)?.seen_at;
+      return this.ctx.getWebSockets(member).length > 0 || (seen != null && Date.now() - seen < LIVE_MS);
+    },
+    brief: () => routineBrief(this.meta()?.board ?? "")
+  });
+
+  private get local(): boolean {
+    return this.env.ENVIRONMENT === "development" || this.env.ENVIRONMENT === "test";
+  }
 
   // WHY: anyone can ask about any board id, so an id nobody made a board at must store nothing; tables appear only when a board is made
   constructor(ctx: DurableObjectState, env: Env) {
@@ -149,14 +264,17 @@ export class Board extends DurableObject<Env> {
     this.#changed = false;
     this.#pointers.clear();
     this.#whos.clear();
+    this.#notices = [];
     try {
       const result = this.ctx.storage.transactionSync(work);
       this.flush();
+      if (this.#notices.length) this.ctx.waitUntil(this.sendNotices(this.#notices.splice(0)).catch(() => undefined));
       return result;
     } catch (error) {
       if (!(error instanceof Refused)) throw error;
       this.#changed = false;
       this.#pointers.clear();
+      this.#notices = [];
       if (error.after) {
         this.ctx.storage.transactionSync(error.after);
         this.flush();
@@ -168,10 +286,15 @@ export class Board extends DurableObject<Env> {
   private flush() {
     if (this.#changed) for (const socket of this.ctx.getWebSockets("person")) send(socket, '{"type":"changed"}');
     if (!this.#pointers.size) return;
+    const targets = [...this.#pointers];
+    const reaches = (member: string, lists: string[] | null) => targets.some((target) => target === "*" || target === member || (target.startsWith("list:") && (!lists || lists.includes(target.slice(5)))));
     for (const socket of this.ctx.getWebSockets("agent")) {
       const held = socket.deserializeAttachment() as Socket;
-      const hit = [...this.#pointers].some((target) => target === "*" || target === held.member || (target.startsWith("list:") && (!held.lists || held.lists.includes(target.slice(5)))));
-      if (hit) send(socket, '{"type":"pointer"}');
+      if (reaches(held.member, held.lists)) send(socket, '{"type":"pointer"}');
+    }
+    if (this.#made) {
+      const cursor = this.cursor();
+      for (const row of this.all<{ id: string; lists: string | null }>("SELECT id, lists FROM members WHERE kind = 'agent' AND status != 'removed' AND hook_url IS NOT NULL")) if (reaches(row.id, parse(row.lists))) this.#hooks.send(row.id, cursor);
     }
     this.#changed = false;
     this.#pointers.clear();
@@ -212,6 +335,7 @@ export class Board extends DurableObject<Env> {
       title: meta.title,
       ...(by ? { by: this.who("id" in by ? by.id : by.created_by) } : {}),
       members,
+      everyone: this.one<{ n: number }>("SELECT COUNT(*) AS n FROM members WHERE status = 'active'")!.n,
       tasks: tally("closed_at IS NULL AND id NOT IN (SELECT DISTINCT parent FROM tasks WHERE parent IS NOT NULL)"),
       questions: tally("state = 'needs-person' AND need = 'answer'")
     };
@@ -247,8 +371,18 @@ export class Board extends DurableObject<Env> {
       return refusal("not_allowed", `That code isn't good: it was used, it ran out after ${LIMITS.joinMinutes} minutes, or it was mistyped.`, "Ask your person for a new message from Connect an agent on the board.");
     }
     return this.run(() => {
-      const invite = this.one<{ id: string; lists: string | null; place: string | null }>("SELECT id, lists, place FROM invites WHERE hash = ? AND used_by IS NULL", codeHash);
+      const invite = this.one<{ id: string; lists: string | null; place: string | null; member: string | null; created_by: string }>("SELECT id, lists, place, member, created_by FROM invites WHERE hash = ? AND used_by IS NULL", codeHash);
       if (!invite) refuse("not_allowed", "That code was just used.", "Ask your person for a new message from Connect an agent on the board.");
+      if (invite.member) {
+        const same = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'active'", invite.member);
+        if (!same) refuse("not_allowed", "The agent this code reconnects was removed.", "Ask your person for a new message from Connect an agent on the board.");
+        this.exec("UPDATE members SET token_hash = ?, host = COALESCE(?, host), seen_at = ? WHERE id = ?", keyHash, oneLine(host, 40) || null, now, same.id);
+        this.exec("UPDATE invites SET used_by = ? WHERE id = ?", same.id, invite.id);
+        this.identify(same.id, agent);
+        this.event("allowed", null, same.id, `You're back on ${quote(meta.title)} as ${same.name}, with your lists and tasks. Find your work with wb_tasks_find { "mine": true } and { "ready": true }.`);
+        this.#changed = true;
+        return { key, board: meta.title };
+      }
       this.room("agent");
       const id = memberId("agent");
       this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, host, created_at) VALUES (?, 'agent', ?, 'do', 'pending', ?, ?, ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || appOf(agent)?.name || "Agent"), keyHash, invite.lists, invite.place ?? "terminal", oneLine(host, 40) || null, now);
@@ -282,13 +416,31 @@ export class Board extends DurableObject<Env> {
   async call(token: string, op: string, input?: unknown): Promise<unknown> {
     const handler = OPS[op];
     const [tokenHash, leaked, spare] = await Promise.all([hash(token), Promise.all((JSON.stringify(input ?? null).match(KEY_SHAPE) ?? []).map((key) => hash(key))), handler?.mints ? this.spare() : NO_SPARE]);
+    const hook = op === "member_edit" ? await this.hookFor(input).catch(() => null) : undefined;
+    if (hook === null) return refusal("unavailable", "Whiteboard can't keep a webhook's secret just now.", "Try again later.");
+    if (hook) spare.hook = hook;
+    if (op === "push_add") {
+      const who = this.#made ? this.one<{ id: string }>("SELECT id FROM members WHERE token_hash = ? AND kind = 'person'", tokenHash) : undefined;
+      const sub = subscriptionOf(isRecord(input) ? input.subscription : null);
+      if (who && sub) {
+        const sealed = await seal(this.env.WB_SECRET, `push:${who.id}`, JSON.stringify(sub)).catch(() => null);
+        if (!sealed) return refusal("unavailable", "Whiteboard can't keep this device's notifications just now.", "Try again later.");
+        spare.push = { member: who.id, sealed, endpoint: await hash(sub.endpoint) };
+      }
+    }
+    if (op === "cloud_add") {
+      const cloud = await this.cloudFor(input).catch(() => null);
+      if (!cloud) return refusal("unavailable", "Whiteboard can't keep a cloud agent's key just now.", "Try again later.");
+      spare.cloud = cloud;
+    }
     const result = this.run(() => {
-      const me = this.actor(tokenHash, op === "since");
+      const me = this.actor(tokenHash, op === "since" || op === "ping");
       if (!handler) refuse("invalid", `There's no call named ${op}.`, "Read the guide at /skill.md.");
+      if (me.only && !RUN_OPS.has(op)) refuse("not_allowed", "This key works only on the task it came with.", `Read, post in and settle ${me.only}.`);
       this.throttle(me, Boolean(handler.write));
       const meta = this.meta()!;
       if (handler.write && leaked.length) {
-        refuse("invalid", "That contains a key, so nothing was posted and the key no longer works.", "Never put a key in a task. Ask your person to connect you again.", undefined, () => {
+        refuse("invalid", "That contains a key, so nothing was posted. If it was a real key, it no longer works.", "Never put a key in a task. If it was your own, ask your person to connect you again.", undefined, () => {
           for (const one of leaked) {
             const member = this.one<{ id: string }>("SELECT id FROM members WHERE token_hash = ? AND kind = 'agent'", one);
             if (member) this.drop(member.id);
@@ -297,7 +449,7 @@ export class Board extends DurableObject<Env> {
       }
       if (handler.person && me.kind !== "person") refuse("not_allowed", "Only a person can do that.", "Ask your person in the task's thread, or with wb_task_ask.");
       if (handler.role && !atLeast(me.role, handler.role)) refuse("not_allowed", handler.role === "manage" ? "Only someone who can manage this board can do that." : "You can view this board, not change it.", "Ask the board's owner.");
-      if (handler.starts && me.kind === "agent" && meta.paused) refuse("not_allowed", "A person paused all agents on this board.", "Start nothing new. Finish or hand back what you hold, then wait: wb_task_wait tells you when stop is over.");
+      if (handler.starts && me.kind === "agent" && meta.paused) refuse("not_allowed", "A person paused all agents on this board.", "Start nothing new. Finish or hand back what you hold, then end your loop, or wait: wb_task_wait answers as soon as a person lets agents work again.");
       if (handler.grows && this.ctx.storage.sql.databaseSize > LIMITS.boardBytes) refuse("full", "This board is full.", "Ask its owner to remove old tasks.");
       const now = Date.now();
       if (now - meta.active_at > HOUR) this.exec("UPDATE meta SET active_at = ? WHERE id = 1", now);
@@ -305,7 +457,217 @@ export class Board extends DurableObject<Env> {
       return handler.run(this, me, isRecord(input) ? input : {}, spare);
     });
     if (this.#erase) await this.erase();
+    if (this.#mind) await this.schedule();
+    this.runs();
     return result;
+  }
+
+  private async cloudFor(input: unknown): Promise<Spare["cloud"]> {
+    const member = memberId("agent");
+    const key = isRecord(input) && typeof input.key === "string" ? input.key.trim() : "";
+    return { member, sealed: key ? await seal(this.env.WB_SECRET, `cloud:${member}`, key) : null };
+  }
+
+  // WHY: a person hears about what waits on them even with no tab open, on each device they turned it on for; what they can answer in one press comes as buttons
+  private notice(to: string | null, task: TaskDb, title: string, body: string, actions: Notice["actions"] = []) {
+    if (!to || to === PEOPLE) return;
+    const row = this.one<{ kind: Kind; push: string | null }>("SELECT kind, push FROM members WHERE id = ? AND status = 'active'", to);
+    if (row?.kind !== "person" || !row.push) return;
+    this.#notices.push({ member: to, task: task.id, title, body, actions });
+  }
+
+  private async sendNotices(list: Notice[]) {
+    const meta = this.meta();
+    if (!meta || !this.env.VAPID_PUBLIC || !this.env.VAPID_PRIVATE) return;
+    for (const notice of list) {
+      const devices = JSON.parse(this.one<{ push: string | null }>("SELECT push FROM members WHERE id = ?", notice.member)?.push ?? "[]") as PushDb;
+      if (!devices.length) continue;
+      const tokens = await Promise.all(notice.actions.map(async (action) => {
+        const token = `${meta.board}.${secret()}`;
+        return { action, token, tokenHash: await hash(token) };
+      }));
+      this.ctx.storage.transactionSync(() => {
+        for (const one of tokens) this.exec("INSERT INTO notices (token_hash, member, task, answer, extra, until) VALUES (?, ?, ?, ?, ?, ?)", one.tokenHash, notice.member, notice.task, one.action.answer, one.action.extra ? JSON.stringify(one.action.extra) : null, Date.now() + 3 * DAY);
+      });
+      const gone: string[] = [];
+      for (const device of devices) {
+        const sub = await unseal(this.env.WB_SECRET, `push:${notice.member}`, device.s).then((opened) => JSON.parse(opened) as Parameters<typeof push>[0]).catch(() => null);
+        if (!sub) continue;
+        const message = { title: notice.title, body: notice.body, url: `${device.o}/b/${meta.board}/t/${notice.task}`, tag: notice.task, actions: tokens.map((one) => ({ action: one.action.action, title: one.action.title })), act: Object.fromEntries(tokens.map((one) => [one.action.action, one.token])) };
+        if ((await push(sub, message, { publicKey: this.env.VAPID_PUBLIC, privateKey: this.env.VAPID_PRIVATE })) === "gone") gone.push(device.e);
+      }
+      if (gone.length) this.ctx.storage.transactionSync(() => this.exec("UPDATE members SET push = ? WHERE id = ?", JSON.stringify(devices.filter((device) => !gone.includes(device.e))), notice.member));
+    }
+  }
+
+  pushAdd(me: Member, args: Args, spare: Spare) {
+    if (!spare.push || spare.push.member !== me.id) refuse("invalid", "That isn't a push subscription this board can use.", "Turn notifications on again.");
+    const origin = text(args, "origin", 200, true)!;
+    const devices = (JSON.parse(me.push ?? "[]") as PushDb).filter((device) => device.e !== spare.push!.endpoint);
+    const kept = [...devices, { e: spare.push.endpoint, s: spare.push.sealed, o: origin }].slice(-5);
+    this.exec("UPDATE members SET push = ? WHERE id = ?", JSON.stringify(kept), me.id);
+    return { ok: true };
+  }
+
+  async noticeAct(token: string): Promise<{ ok: true } | Refusal> {
+    const tokenHash = await hash(token);
+    return this.run(() => {
+      const row = this.one<{ member: string; task: string; answer: string; extra: string | null; until: number }>("SELECT * FROM notices WHERE token_hash = ?", tokenHash);
+      if (!row) return refusal("not_allowed", "That button was already used.", "Open the task on the board.");
+      this.exec("DELETE FROM notices WHERE member = ? AND task = ?", row.member, row.task);
+      if (row.until < Date.now()) return refusal("not_allowed", "That notification is too old to answer from.", "Open the task on the board.");
+      const member = this.memberOf(row.member);
+      if (member.status !== "active") return refusal("key_revoked", "You're no longer on this board.", "Stop.");
+      this.decide(member, { id: row.task, answer: row.answer, ...(row.extra ? (JSON.parse(row.extra) as Args) : {}) });
+      return { ok: true as const };
+    });
+  }
+
+  // WHY: a person adds a cloud agent once, with the vendor's key; it's sealed to that agent and never comes back to a browser
+  cloudAdd(me: Member, args: Args, spare: Spare) {
+    const service = text(args, "service", 20, true) as CloudService;
+    if (!CLOUD_SERVICES.includes(service)) refuse("invalid", `service takes ${CLOUD_SERVICES.join(", ")}.`, "Pick one of those.");
+    const kept = keptOf(service, args, this.local);
+    if (typeof kept === "string") refuse("invalid", kept, "Check it and add the agent again.");
+    if (!spare.cloud) refuse("unavailable", "Whiteboard couldn't keep the key.", "Try again.");
+    const origin = text(args, "origin", 200, true)!;
+    this.room("agent");
+    const cloud: CloudDb = { service, sealed: spare.cloud.sealed, origin, ...(kept.url ? { url: kept.url } : {}), ...(kept.org ? { org: kept.org } : {}), ...(kept.repo ? { repo: kept.repo } : {}), ...(kept.branch ? { branch: kept.branch } : {}) };
+    this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at, sponsor, client, cloud) VALUES (?, 'agent', ?, 'do', 'active', NULL, ?, 'cloud', ?, ?, ?, ?)", spare.cloud.member, this.unique(plain(args.name, LIMITS.name) || CLOUD_NAMES[service]), this.scope(args), Date.now(), me.id, CLOUD_NAMES[service], JSON.stringify(cloud));
+    this.dress();
+    this.#changed = true;
+    return { ok: true, id: spare.cloud.member };
+  }
+
+  // WHY: after every change, a task given to a cloud agent that is ready and has no session starts one; sessions whose task moved on end
+  private runs() {
+    if (!this.#made || !this.meta()) return;
+    const now = Date.now();
+    this.ctx.storage.sql.exec("UPDATE runs SET ended_at = ? WHERE ended_at IS NULL AND (until < ? OR task NOT IN (SELECT id FROM tasks WHERE state = 'working' AND holder = runs.member))", now, now);
+    // WHY: a session ends when its task leaves its hands; when a person's answer or change request hands the task back, a fresh session picks it up
+    const due = this.all<TaskDb & { cloud_member: string }>("SELECT t.*, m.id AS cloud_member FROM tasks t JOIN members m ON m.id = COALESCE(t.holder, t.for_) WHERE m.cloud IS NOT NULL AND m.status = 'active' AND ((t.state = 'open' AND t.for_ = m.id) OR (t.state = 'working' AND t.holder = m.id)) AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.task = t.id AND r.ended_at IS NULL)");
+    const meta = this.meta();
+    if (!meta || meta.paused) return;
+    for (const task of due) {
+      const member = this.memberOf(task.cloud_member);
+      if (this.kids(task.id) || (task.state === "open" && !this.takeable(member, task, this.blockers(task.id).length > 0))) continue;
+      this.ctx.waitUntil(this.startRun(task.id, member.id).catch(() => undefined));
+    }
+  }
+
+  private async startRun(runTask: string, runMember: string) {
+    const meta = this.meta()!;
+    const token = `${KEY_PREFIX}${meta.board}_${secret()}`;
+    const tokenHash = await hash(token);
+    const started = this.run(() => {
+      const task = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ? AND ((state = 'open' AND for_ = ?) OR (state = 'working' AND holder = ?))", runTask, runMember, runMember);
+      if (!task || this.one("SELECT 1 AS x FROM runs WHERE task = ? AND ended_at IS NULL", runTask)) refuse("invalid", "Already started.", "Nothing to do.");
+      const now = Date.now();
+      const resumed = task.state === "working";
+      this.exec("UPDATE tasks SET state = 'working', holder = ?, epoch = epoch + ?, lease_until = ?, updated_at = ? WHERE id = ?", runMember, resumed ? 0 : 1, now + RUN_MS, now, task.id);
+      this.exec("INSERT INTO runs (task, member, token_hash, until, started_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(task) DO UPDATE SET member = excluded.member, token_hash = excluded.token_hash, until = excluded.until, run = NULL, link = NULL, checks = 0, next_at = NULL, ended_at = NULL, started_at = excluded.started_at", task.id, runMember, tokenHash, now + RUN_MS, now);
+      const first = this.one<{ text: string; by: string }>("SELECT text, by FROM posts WHERE task = ? AND kind = 'post' AND by IS NOT NULL ORDER BY seq LIMIT 1", task.id);
+      const asker = this.who(task.owner ?? task.added_by);
+      return { task: { ...task, epoch: task.epoch + (resumed ? 0 : 1) }, asker: asker.name, words: first && this.who(first.by).kind === "person" ? first.text : undefined };
+    });
+    if (isRefusal(started)) return;
+    const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", runMember)!;
+    const cloud = JSON.parse(member.cloud!) as CloudDb;
+    const service = SERVICES[cloud.service];
+    const brief = cloudBrief({ origin: cloud.origin, board: meta.board, id: started.task.id, title: started.task.title, asker: started.asker, ...(started.task.done_when ? { doneWhen: started.task.done_when } : {}), ...(started.words ? { words: started.words } : {}), token, secret: cloud.service === "devin", lease: started.task.epoch });
+    try {
+      const key = cloud.sealed ? await unseal(this.env.WB_SECRET, `cloud:${member.id}`, cloud.sealed) : undefined;
+      const made = await service.start({ ...cloud, ...(key ? { key } : {}) }, brief, { id: started.task.id, title: started.task.title }, token);
+      this.run(() => {
+        this.exec("UPDATE runs SET run = ?, link = ?, next_at = ? WHERE task = ? AND token_hash = ?", made.run ? JSON.stringify(made.run) : null, made.link ?? null, service.check && made.run ? Date.now() + FIRST_CHECK_MS : null, started.task.id, tokenHash);
+        this.line(started.task.id, `${member.name} started working on this in the cloud${made.link ? `: ${made.link}` : ""}`);
+        if (made.link) this.exec("UPDATE tasks SET show = COALESCE(show, ?) WHERE id = ?", JSON.stringify({ url: made.link }), started.task.id);
+      });
+      await this.schedule();
+    } catch (error) {
+      const why = error instanceof CloudError ? error.message : "couldn't be started";
+      this.run(() => this.handBack(started.task.id, member, `${CLOUD_NAMES[cloud.service]} ${why}`));
+    }
+  }
+
+  // WHY: a cloud session that can't start, or ends without settling, hands its task back to Up next with the reason, so nothing waits on a session that isn't there
+  private handBack(runTask: string, member: MemberDb, why: string) {
+    const now = Date.now();
+    this.exec("UPDATE runs SET ended_at = ? WHERE task = ? AND ended_at IS NULL", now, runTask);
+    const task = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", runTask);
+    if (!task || task.holder !== member.id || isClosed(task.state)) return;
+    this.exec("UPDATE tasks SET state = 'open', holder = NULL, for_ = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, runTask);
+    this.line(runTask, `${member.name} couldn't finish this (${why}), so it's back in Up next`);
+    this.ready({ ...task, state: "open", holder: null, for_: null });
+  }
+
+  // WHY: a vendor that reports how its session went is asked 5 minutes after the start, then every 10, and what it says settles the task when the agent itself didn't
+  private async checkRuns(now: number) {
+    for (const run of this.all<RunDb>("SELECT * FROM runs WHERE ended_at IS NULL AND next_at IS NOT NULL AND next_at <= ?", now)) {
+      const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", run.member);
+      const cloud = member?.cloud ? (JSON.parse(member.cloud) as CloudDb) : null;
+      const check = cloud ? SERVICES[cloud.service].check : undefined;
+      if (!member || !cloud || !check || !run.run) continue;
+      const ran = await (async () => {
+        const key = cloud.sealed ? await unseal(this.env.WB_SECRET, `cloud:${member.id}`, cloud.sealed) : undefined;
+        return check({ ...cloud, ...(key ? { key } : {}) }, JSON.parse(run.run!) as Record<string, string>);
+      })().catch(() => ({ state: "running" as const }));
+      this.run(() => {
+        const at = Date.now();
+        const task = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", run.task);
+        if (!task || task.holder !== member.id || task.state !== "working") return void this.exec("UPDATE runs SET ended_at = ? WHERE task = ?", at, run.task);
+        if (ran.state === "done") {
+          const result = ran.result ?? (ran.link ? `Finished: ${ran.link}` : `${member.name} finished its session.`);
+          this.exec("UPDATE tasks SET state = 'done', result = ?, version = version + 1, result_by = ?, result_at = ?, show = COALESCE(?, show), lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", result, member.id, at, ran.link ? JSON.stringify({ url: ran.link }) : null, at, at, task.id);
+          this.line(task.id, result, member.id, "result");
+          this.exec("UPDATE runs SET ended_at = ? WHERE task = ?", at, task.id);
+          this.closed({ ...task, state: "done" });
+        } else if (ran.state === "failed") {
+          this.exec("UPDATE tasks SET state = 'failed', why = ?, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", ran.result ?? "The session failed.", at, at, task.id);
+          this.line(task.id, ran.result ?? "The session failed.", member.id, "result");
+          this.exec("UPDATE runs SET ended_at = ? WHERE task = ?", at, task.id);
+          this.closed({ ...task, state: "failed" });
+        } else if (run.checks + 1 >= CHECKS_MOST) this.handBack(task.id, member, "ran out of time");
+        else this.exec("UPDATE runs SET checks = checks + 1, next_at = ? WHERE task = ?", at + CHECK_MS, task.id);
+      });
+    }
+  }
+
+  // WHY: a hook's secret is made and sealed before the transaction, since sealing waits on crypto; it's used only if the edit sets a hook on that same agent
+  private async hookFor(input: unknown): Promise<Spare["hook"] | undefined> {
+    if (!isRecord(input) || typeof input.hook !== "string" || !input.hook.trim() || typeof input.id !== "string") return undefined;
+    if (isRoutine(input.hook.trim())) return isRoutineToken(input.token) ? { member: input.id, secret: null, sealed: await seal(this.env.WB_SECRET, `hook:${input.id}`, input.token) } : undefined;
+    const made = hookSecret();
+    return { member: input.id, secret: made, sealed: await seal(this.env.WB_SECRET, `hook:${input.id}`, made) };
+  }
+
+  // WHY: one alarm serves both the board's deletion date and the minder, so it's set to whichever comes first
+  private async schedule() {
+    this.#mind = false;
+    const meta = this.meta();
+    if (!meta) return;
+    const at = this.nextAlarm(meta, Date.now());
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || at < current) await this.ctx.storage.setAlarm(at);
+  }
+
+  private nextAlarm(meta: Meta, now: number): number {
+    const deletion = meta.opened_at ? meta.active_at + LIMITS.idleDays * DAY : meta.created_at + LIMITS.unopenedDays * DAY;
+    const quiet = this.one<{ at: number | null }>("SELECT MIN(updated_at) AS at FROM tasks t WHERE state = 'working' AND (nudged_at IS NULL OR nudged_at < updated_at) AND EXISTS (SELECT 1 FROM members m WHERE m.id = t.holder AND m.kind = 'agent')")?.at;
+    const check = this.one<{ at: number | null }>("SELECT MIN(next_at) AS at FROM runs WHERE ended_at IS NULL")?.at;
+    return Math.max(now + 1000, Math.min(deletion, quiet ? quiet + QUIET_MS : deletion, check ?? deletion));
+  }
+
+  // WHY: an agent that holds a task and goes quiet for 2 hours is asked how it's going, once, in the task and on its wait, so a stuck task shows before anyone has to look
+  private mind(now: number) {
+    this.run(() => {
+      for (const task of this.all<TaskDb>("SELECT t.* FROM tasks t WHERE state = 'working' AND updated_at < ? AND (nudged_at IS NULL OR nudged_at < updated_at) AND EXISTS (SELECT 1 FROM members m WHERE m.id = t.holder AND m.kind = 'agent' AND m.status = 'active')", now - QUIET_MS)) {
+        const holder = this.who(task.holder);
+        this.exec("UPDATE tasks SET nudged_at = ? WHERE id = ?", now, task.id);
+        this.line(task.id, `How is this going, ${holder.name}? It's been quiet for 2 hours`, null, "line", [holder.id]);
+        this.event("mention", task, holder.id, `${task.id} ${quote(task.title)} has been quiet for 2 hours. Post where it stands, settle it, or hand it back.`);
+      }
+    });
   }
 
   private async spare(): Promise<Spare> {
@@ -333,12 +695,39 @@ export class Board extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
-  webSocketMessage() {}
+  // WHY: a person's pointer goes to the other people who have the canvas in front of them and to nobody else: never an agent, and never a screen that hasn't said it is looking. It is a frame's name and two whole numbers, checked, and who sent it comes from the connection. Nothing is stored. A sender nobody is looking at is told so and stops, so one person alone on a board costs nothing
+  webSocketMessage(socket: WebSocket, said: string | ArrayBuffer) {
+    if (typeof said !== "string" || said.length > 80) return;
+    const held = socket.deserializeAttachment() as Socket | null;
+    if (held?.kind !== "person") return;
+    const lookers = () => this.ctx.getWebSockets("person").filter((other) => other !== socket && (other.deserializeAttachment() as Socket).sees && (other.deserializeAttachment() as Socket).member !== held.member);
+    if (said === "see" || said === "unsee") {
+      socket.serializeAttachment({ member: held.member, kind: held.kind, lists: held.lists, ...(said === "see" ? { sees: true as const } : {}) });
+      for (const other of lookers()) send(other, said === "see" ? '{"type":"look"}' : JSON.stringify({ type: "at", who: held.member }));
+      return;
+    }
+    const at = said === "at" ? null : POINTER_SAID.exec(said);
+    if (!held.sees || (said !== "at" && !at)) return;
+    const now = Date.now();
+    if (now - (this.#pointed.get(held.member) ?? 0) < 50) return;
+    this.#pointed.set(held.member, now);
+    // WHY: a private list's frame is never named to someone who may not have the list
+    if (at?.[1]?.startsWith("list:") && this.one<{ private_: number }>("SELECT private_ FROM lists WHERE id = ?", at[1].slice(5))?.private_ !== 0) return;
+    const others = lookers();
+    if (!others.length) return send(socket, '{"type":"alone"}');
+    const note = JSON.stringify(at ? { type: "at", who: held.member, lane: at[1], x: Number(at[2]), y: Number(at[3]) } : { type: "at", who: held.member });
+    for (const other of others) send(other, note);
+  }
 
   webSocketClose(socket: WebSocket) {
     const held = socket.deserializeAttachment() as Socket | null;
     shut(socket, "bye");
-    if (held?.kind === "person") for (const other of this.ctx.getWebSockets("person")) if (other !== socket) send(other, '{"type":"changed"}');
+    if (held?.kind !== "person") return;
+    for (const other of this.ctx.getWebSockets("person")) {
+      if (other === socket) continue;
+      send(other, '{"type":"changed"}');
+      if (held.sees && (other.deserializeAttachment() as Socket).sees) send(other, JSON.stringify({ type: "at", who: held.member }));
+    }
   }
 
   async alarm() {
@@ -347,7 +736,9 @@ export class Board extends DurableObject<Env> {
     const now = Date.now();
     const unopened = !meta.opened_at && now - meta.created_at >= LIMITS.unopenedDays * DAY;
     if (unopened || now - meta.active_at >= LIMITS.idleDays * DAY) return this.erase();
-    await this.ctx.storage.setAlarm(meta.opened_at ? meta.active_at + LIMITS.idleDays * DAY : meta.created_at + LIMITS.unopenedDays * DAY);
+    this.mind(now);
+    await this.checkRuns(now);
+    await this.ctx.storage.setAlarm(this.nextAlarm(this.meta()!, Date.now()));
   }
 
   private async erase() {
@@ -361,13 +752,19 @@ export class Board extends DurableObject<Env> {
   private actor(tokenHash: string, pendingOk = false): Member {
     const meta = this.meta();
     if (!meta) refuse("board_gone", "This board was deleted.", "Stop.");
-    const row = this.one<MemberDb>("SELECT * FROM members WHERE token_hash = ?", tokenHash);
-    if (!row || row.status === "removed") refuse("key_revoked", "That key no longer works on this board.", "Stop and tell your person.");
+    const run = this.one<RunDb>("SELECT * FROM runs WHERE token_hash = ?", tokenHash);
+    const row = run ? (run.ended_at === null && run.until > Date.now() ? this.one<MemberDb>("SELECT * FROM members WHERE id = ?", run.member) : undefined) : this.one<MemberDb>("SELECT * FROM members WHERE token_hash = ?", tokenHash);
+    if (!row || row.status === "removed") refuse("key_revoked", run ? "That key was for one session, which has ended." : "That key no longer works on this board.", "Stop and tell your person.");
     if (row.status === "pending" && !pendingOk) refuse("not_allowed", "No person has allowed you on this board yet.", "Reply to your person, then call wb_task_wait: it answers as soon as they allow you.");
     const now = Date.now();
     if (!row.seen_at || now - row.seen_at > 30_000) this.exec("UPDATE members SET seen_at = ? WHERE id = ?", now, row.id);
+    // WHY: any call an agent makes shows it's alive, so it renews every hold it has that hasn't lapsed, at most every 30 seconds
+    if (row.kind === "agent" && row.status === "active" && now - (this.#renewed.get(row.id) ?? 0) > 30_000) {
+      this.#renewed.set(row.id, now);
+      this.exec("UPDATE tasks SET lease_until = MAX(lease_until, ?) WHERE holder = ? AND state = 'working' AND lease_until IS NOT NULL AND lease_until >= ?", now + LEASE, row.id, now);
+    }
     if (row.kind === "person" && !meta.opened_at) this.exec("UPDATE meta SET opened_at = ?, active_at = ? WHERE id = 1", now, now);
-    return { ...row, lists: parse(row.lists) };
+    return { ...row, lists: parse(row.lists), ...(run ? { only: run.task } : {}) };
   }
 
   private throttle(me: Member, write: boolean) {
@@ -386,11 +783,17 @@ export class Board extends DurableObject<Env> {
   }
 
   private sweep(now: number) {
+    for (const offer of this.all<{ id: string; added_by: string }>("SELECT id, added_by FROM tasks WHERE offer_at IS NOT NULL AND offer_at < ? AND ok_by IS NULL AND closed_at IS NULL", now - LIMITS.offerDays * DAY)) this.remove(this.memberOf(offer.added_by), { id: offer.id });
     for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'working' AND lease_until IS NOT NULL AND lease_until < ?", now)) {
       this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
-      this.line(task.id, `${this.who(task.holder).name}'s hold lapsed`);
+      this.line(task.id, `${this.who(task.holder).name} stopped responding, so this is back in Up next`);
       this.ready({ ...task, state: "open", holder: null });
     }
+  }
+
+  private memberOf(id: string): Member {
+    const row = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", id)!;
+    return { ...row, lists: parse(row.lists) };
   }
 
   private who(id: string | null): Who {
@@ -405,7 +808,7 @@ export class Board extends DurableObject<Env> {
       return people;
     }
     const row = this.one<{ id: string; kind: Kind; name: string; look: string | null; mark: string | null }>("SELECT id, kind, name, look, mark FROM members WHERE id = ?", id);
-    const who: Who = row ? { id: row.id, kind: row.kind, name: row.name, look: this.lookOf(row), ...(isMark(row.mark) ? { mark: row.mark } : {}) } : { id, kind: "person", name: "Someone", look: NOBODY };
+    const who: Who = row ? { id: row.id, kind: row.kind, name: row.name, look: this.lookOf(row), ...markOf(row.mark) } : { id, kind: "person", name: "Someone", look: NOBODY };
     this.#whos.set(id, who);
     return who;
   }
@@ -427,7 +830,7 @@ export class Board extends DurableObject<Env> {
   private identify(id: string, said: unknown) {
     const app = appOf(said);
     if (!app) return;
-    this.exec("UPDATE members SET client = ?, mark = CASE WHEN mark = 'off' THEN 'off' ELSE ? END WHERE id = ? AND kind = 'agent'", app.name, app.mark ?? null, id);
+    this.exec("UPDATE members SET client = ?, mark = CASE WHEN mark = 'off' OR mark LIKE 'set:%' THEN mark ELSE ? END WHERE id = ? AND kind = 'agent'", app.name, app.mark ?? null, id);
     this.#changed = true;
   }
 
@@ -435,7 +838,9 @@ export class Board extends DurableObject<Env> {
     const taken = new Set(this.all<{ name: string }>("SELECT name FROM members WHERE status != 'removed'").map((row) => row.name.toLowerCase()));
     if (!taken.has(name.toLowerCase())) return name;
     for (let n = 2; ; n++) {
-      const next = `${name.slice(0, LIMITS.name - String(n).length - 1)} ${n}`;
+      const room = LIMITS.name - String(n).length - 1;
+      const short = name.length <= room ? name : cut(name, room).replace(/[\s._'-]+[^\s._'-]*$/, "") || cut(name, room);
+      const next = `${short} ${n}`;
       if (!taken.has(next.toLowerCase())) return next;
     }
   }
@@ -446,8 +851,8 @@ export class Board extends DurableObject<Env> {
     if (have >= most) refuse("full", `This board already has ${most} ${kind === "agent" ? "agents" : "people"}.`, "Ask the board's owner to remove one first.");
   }
 
-  private line(task: string, words: string, by: string | null = null, kind: PostKind = "line", mentions: string[] = [], ref: string | null = null): number {
-    this.exec("INSERT INTO posts (task, by, kind, text, mentions, ref, at) VALUES (?, ?, ?, ?, ?, ?, ?)", task, by, kind, words, mentions.length ? JSON.stringify(mentions) : null, ref, Date.now());
+  private line(task: string, words: string, by: string | null = null, kind: PostKind = "line", mentions: string[] = [], ref: string | null = null, data: string | null = null): number {
+    this.exec("INSERT INTO posts (task, by, kind, text, mentions, ref, at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", task, by, kind, words, mentions.length ? JSON.stringify(mentions) : null, ref, Date.now(), data);
     this.#changed = true;
     return this.one<{ seq: number }>("SELECT last_insert_rowid() AS seq")!.seq;
   }
@@ -484,12 +889,44 @@ export class Board extends DurableObject<Env> {
     return this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE parent = ?", id)!.n;
   }
 
+  // WHY: a list without a grant follows the board role; a private list shows only to the people given it and the board's managers; a grant always wins
+  private level(me: Member, list: string): Level {
+    me.levels ??= new Map();
+    const known = me.levels.get(list);
+    if (known) return known;
+    const grant = this.one<{ level: Level }>("SELECT level FROM grants WHERE list = ? AND member = ?", list, me.id)?.level;
+    const row = this.one<{ private_: number }>("SELECT private_ FROM lists WHERE id = ?", list);
+    const level: Level = grant ?? (row?.private_ ? (me.kind === "person" && me.role === "manage" ? "manage" : "none") : me.role === "manage" ? "manage" : me.role === "do" ? "do" : "view");
+    me.levels.set(list, level);
+    return level;
+  }
+
+  // WHY: someone tied to a task always sees it; anyone else needs the list, and a private task shows only to whoever is tied to it
   private sees(me: Member, task: TaskDb): boolean {
-    return me.kind === "person" || !me.lists || me.lists.includes(task.list) || task.for_ === me.id || task.holder === me.id || task.added_by === me.id;
+    const tied = task.for_ === me.id || task.holder === me.id || task.added_by === me.id || task.owner === me.id;
+    if (task.private_) return tied;
+    if (tied) return true;
+    if (!atLevel(this.level(me, task.list), "view")) return false;
+    return me.kind === "person" || !me.lists || me.lists.includes(task.list);
+  }
+
+  private can(me: Member, task: TaskDb, least: Level, doing: string) {
+    const tied = task.holder === me.id || task.for_ === me.id;
+    if (tied && atLevel(least, "do") && atLevel(this.level(me, task.list), "view")) return;
+    if (!atLevel(this.level(me, task.list), least)) refuse("not_allowed", `You can't ${doing} on ${this.list(task.list).name}.`, "Ask someone who manages that list to share it with you.");
+  }
+
+  // WHY: only the task's own person, or someone who manages its list, approves, answers or OKs it
+  private decides(me: Member, task: TaskDb): boolean {
+    if (me.kind !== "person") return false;
+    if (this.level(me, task.list) === "manage") return true;
+    if (task.owner) return task.owner === me.id;
+    return task.added_by === me.id || task.for_ === me.id;
   }
 
   private takeable(me: Member, task: TaskDb, blocked: boolean): boolean {
     if (task.state !== "open" || blocked) return false;
+    if (task.for_ !== me.id && !atLevel(this.level(me, task.list), "do")) return false;
     if (task.for_ === PEOPLE) return me.kind === "person";
     if (task.for_ && task.for_ !== me.id) return false;
     if (me.kind === "agent" && me.lists && !me.lists.includes(task.list) && task.for_ !== me.id) return false;
@@ -501,14 +938,20 @@ export class Board extends DurableObject<Env> {
     for (const dep of this.all<{ task: string; on_: string }>("SELECT d.task, d.on_ FROM deps d JOIN tasks t ON t.id = d.on_ WHERE t.state != 'done'")) open.set(dep.task, [...(open.get(dep.task) ?? []), dep.on_]);
     const plans = new Map(this.all<{ parent: string; total: number; done: number }>("SELECT parent, COUNT(*) AS total, SUM(state = 'done') AS done FROM tasks WHERE parent IS NOT NULL GROUP BY parent").map((plan) => [plan.parent, { done: plan.done, total: plan.total }]));
     const settled = new Set(this.all<TaskDb>("SELECT * FROM tasks WHERE id IN (SELECT DISTINCT parent FROM tasks WHERE parent IS NOT NULL)").filter((plan) => this.okd(plan)).map((plan) => plan.id));
-    return tasks.map((task) => ({ ...this.shape(me, task, [...(open.get(task.id) ?? []), ...(task.parent ? (open.get(task.parent) ?? []) : [])], plans.get(task.id), !task.parent || settled.has(task.parent)), ...(task.note ? { note: task.note } : {}) }));
+    const failed = new Set(this.all<{ id: string }>("SELECT id FROM tasks WHERE state = 'failed'").map((row) => row.id));
+    return tasks.map((task) => {
+      const blockedBy = [...(open.get(task.id) ?? []), ...(task.parent ? (open.get(task.parent) ?? []) : [])];
+      return { ...this.shape(me, task, blockedBy, plans.get(task.id), !task.parent || settled.has(task.parent), blockedBy.find((id) => failed.has(id))), ...(task.note ? { note: task.note } : {}) };
+    });
   }
 
-  private shape(me: Member, task: TaskDb, blockedBy: string[], plan: { done: number; total: number } | undefined, planOkd: boolean): TaskRow {
+  private shape(me: Member, task: TaskDb, blockedBy: string[], plan: { done: number; total: number } | undefined, planOkd: boolean, stuckOn?: string): TaskRow {
     const closed = isClosed(task.state);
-    const waitsOk = !closed && planOkd && !task.ok_by && this.who(task.added_by).kind === "agent" && task.for_ !== PEOPLE && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
-    const need: Need | undefined = task.state === "needs-person" ? (task.need ?? "review") : waitsOk ? "ok" : undefined;
-    const ask = task.ask ? (JSON.parse(task.ask) as { question: string }) : undefined;
+    const waitsOk = !closed && planOkd && !task.ok_by && !task.offer_at && this.who(task.added_by).kind === "agent" && task.for_ !== PEOPLE && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
+    // WHY: a task waiting on one that failed will never start on its own, so it rises to a person with what it waits on named
+    const need: Need | undefined = task.state === "needs-person" ? (task.need ?? "review") : task.offer_at && task.state === "open" && !task.ok_by ? "offer" : stuckOn && task.state === "open" ? "stuck" : waitsOk ? "ok" : undefined;
+    const ask = task.ask ? (JSON.parse(task.ask) as AskDb) : undefined;
+    const show = task.show ? (JSON.parse(task.show) as Show) : undefined;
     return {
       id: task.id,
       n: task.n,
@@ -527,7 +970,15 @@ export class Board extends DurableObject<Env> {
       blockedBy,
       ...(task.due ? { due: task.due } : {}),
       ...(task.priority ? { priority: task.priority } : {}),
-      ...(need === "answer" && ask ? { question: ask.question } : {}),
+      ...(need === "answer" && ask ? { question: ask.question, ...(ask.choices.length && !ask.multi && !ask.fields?.length ? { choices: ask.choices } : {}) } : {}),
+      ...(need === "stuck" && stuckOn ? { stuckOn: this.one<{ title: string }>("SELECT title FROM tasks WHERE id = ?", stuckOn)?.title ?? stuckOn } : {}),
+      ...(task.next_step && task.state === "working" ? { next: task.next_step } : {}),
+      ...(show ? { show } : {}),
+      ...(task.check_ ? { check: true as const } : {}),
+      ...(task.owner ? { owner: this.who(task.owner) } : {}),
+      ...(task.private_ ? { private: true as const } : {}),
+      ...(task.fields ? { values: JSON.parse(task.fields) as Record<string, string | number | boolean> } : {}),
+      ...(task.place && me.kind === "person" ? { place: JSON.parse(task.place) as Place } : {}),
       ...(task.result ? { result: task.summary ?? headline(task.result), version: task.version } : {}),
       ...(task.why ? { why: headline(task.why) } : {}),
       ...(me.kind === "agent" && !plan && this.takeable(me, task, blockedBy.length > 0) ? { ready: true } : {}),
@@ -537,7 +988,7 @@ export class Board extends DurableObject<Env> {
   }
 
   private task(me: Member, id: unknown): TaskDb {
-    const task = typeof id === "string" ? this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id.trim()) : undefined;
+    const task = typeof id === "string" && (!me.only || id.trim() === me.only) ? this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id.trim()) : undefined;
     if (!task || !this.sees(me, task)) refuse("not_found", `No task has the id ${typeof id === "string" ? id : "you sent"} on this board.`, "Find tasks with wb_tasks_find.");
     return task;
   }
@@ -547,7 +998,7 @@ export class Board extends DurableObject<Env> {
     if (PEOPLE_WORDS.includes(name.toLowerCase())) return this.who(PEOPLE);
     const active = this.all<{ id: string; name: string }>("SELECT id, name FROM members WHERE status = 'active'");
     const found = active.find((row) => row.id === name) ?? active.find((row) => row.name.toLowerCase() === name.toLowerCase());
-    if (!found) refuse("invalid", `No one on this board is called ${quote(name)}.`, `Use one of: ${active.map((row) => row.name).join(", ")}.`);
+    if (!found) refuse("invalid", `No one on this board is called ${quote(name)}.`, `Use ${[...active.map((row) => row.name), "me"].join(", ")}, or person for your person.`);
     return this.who(found.id);
   }
 
@@ -565,17 +1016,20 @@ export class Board extends DurableObject<Env> {
       kind: row.kind,
       name: row.name,
       look: this.lookOf(row),
-      ...(isMark(row.mark) ? { mark: row.mark } : {}),
+      ...markOf(row.mark),
       role: row.role,
       status: row.status === "pending" ? "pending" : "active",
       lists: parse(row.lists),
       ...(row.place ? { where: row.place } : {}),
       ...(row.host ? { host: row.host } : {}),
       ...(row.client ? { client: row.client } : {}),
-      live: live.has(row.id) || (row.kind === "agent" && row.seen_at !== null && now - row.seen_at < LIVE_MS),
+      // WHY: a cloud agent is started the moment a task reaches it, so it always counts as listening
+      live: live.has(row.id) || Boolean(row.cloud) || (row.kind === "agent" && row.seen_at !== null && now - row.seen_at < LIVE_MS),
+      ...(row.cloud ? { cloud: CLOUD_NAMES[(JSON.parse(row.cloud) as CloudDb).service] } : {}),
       ...(row.seen_at ? { seenAt: row.seen_at } : {}),
       ...(row.status === "pending" ? { askedAt: row.created_at } : {}),
-      ...(row.id === me.id ? { you: true as const } : {})
+      ...(row.id === me.id ? { you: true as const } : {}),
+      ...(me.role === "manage" && row.hook_url ? { hook: { url: row.hook_url, ...(isRoutine(row.hook_url) ? { routine: true as const } : {}), ...(row.hook_ok_at ? { okAt: row.hook_ok_at } : {}), ...(row.hook_fails >= 3 ? { failing: true as const } : {}), ...(row.hook_sub ? { agentSet: true as const } : {}) } } : {})
     };
   }
 
@@ -586,10 +1040,25 @@ export class Board extends DurableObject<Env> {
     const live = new Set(this.ctx.getWebSockets().map((socket) => (socket.deserializeAttachment() as Socket).member));
     const members = this.all<MemberDb>("SELECT * FROM members WHERE status != 'removed' ORDER BY kind DESC, created_at").map((row) => this.memberRow(me, row, live));
     const counts = new Map(this.all<{ list: string; n: number }>("SELECT list, COUNT(*) AS n FROM tasks WHERE closed_at IS NULL AND parent IS NULL GROUP BY list").map((row) => [row.list, row.n]));
-    const lists: ListRow[] = this.all<ListDb>("SELECT * FROM lists ORDER BY pos").map((row) => ({ id: row.id, name: row.name, tint: row.tint, open: counts.get(row.id) ?? 0 }));
+    const lists: ListRow[] = this.all<ListDb>("SELECT * FROM lists ORDER BY pos")
+      .map((row) => ({ row, level: this.level(me, row.id) }))
+      .filter(({ row, level }) => atLevel(level, "view") || tasks.some((task) => task.list === row.id))
+      .map(({ row, level }) => ({
+        id: row.id,
+        name: row.name,
+        tint: row.tint,
+        open: counts.get(row.id) ?? 0,
+        level,
+        ...(row.review ? { review: true as const } : {}),
+        ...(row.private_ ? { private: true as const } : {}),
+        ...(row.fields ? { fields: JSON.parse(row.fields) as ListField[] } : {}),
+        ...(level === "manage" ? { grants: this.all<{ member: string; level: Level }>("SELECT member, level FROM grants WHERE list = ?", row.id) } : {})
+      }));
+    // WHY: where people put the frames is part of how they arranged the canvas, so only people get it, and never the frame of a list they can't see
+    const frames = me.kind === "person" ? this.all<{ lane: string; x: number; y: number }>("SELECT lane, x, y FROM frames").filter((row) => !row.lane.startsWith("list:") || lists.some((list) => list.id === row.lane.slice(5))) : [];
     const closed = { done: 0, failed: 0, stopped: 0 };
     for (const task of tasks) if (!task.parent && (task.state === "done" || task.state === "failed" || task.state === "stopped")) closed[task.state]++;
-    return { id: meta.board, title: meta.title, paused: Boolean(meta.paused), review: Boolean(meta.review), claimed: !meta.claim_hash, me: members.find((row) => row.id === me.id)!, members, lists, tasks: this.rows(me, tasks), closed, invites: me.role === "manage" ? this.one<{ n: number }>("SELECT COUNT(*) AS n FROM invites WHERE kind = 'person' AND used_by IS NULL AND expires_at > ?", Date.now())!.n : 0, cursor: this.cursor() };
+    return { id: meta.board, title: meta.title, paused: Boolean(meta.paused), review: Boolean(meta.review), claimed: !meta.claim_hash, me: members.find((row) => row.id === me.id)!, members, lists, tasks: this.rows(me, tasks), closed, invites: me.role === "manage" ? this.one<{ n: number }>("SELECT COUNT(*) AS n FROM invites WHERE kind = 'person' AND used_by IS NULL AND expires_at > ?", Date.now())!.n : 0, cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}), ...(frames.length ? { frames: Object.fromEntries(frames.map((row) => [row.lane, { x: row.x, y: row.y }])) } : {}) };
   }
 
   private names(): Record<string, string> {
@@ -600,32 +1069,42 @@ export class Board extends DurableObject<Env> {
     return this.one<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events")?.seq ?? 0;
   }
 
+  // WHY: every answer an agent reads says how much is waiting for it: tasks given to it that it hasn't taken, and mentions of it it hasn't read
+  private pending(me: Member): number {
+    if (me.kind !== "agent") return 0;
+    const given = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks t WHERE t.for_ = ? AND t.state = 'open' AND NOT EXISTS (SELECT 1 FROM deps d JOIN tasks b ON b.id = d.on_ WHERE d.task = t.id AND b.state != 'done')", me.id)!.n;
+    const mentioned = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM posts p WHERE p.mentions LIKE ? AND p.seq > COALESCE((SELECT post FROM seen s WHERE s.member = ? AND s.task = p.task), 0)", `%"${me.id}"%`, me.id)!.n;
+    return given + mentioned;
+  }
+
   find(me: Member, args: Args) {
     const states = strings(args, "state", 7);
+    const unknown = states.find((state) => !STATE_NAMES.includes(state));
+    if (unknown) refuse("invalid", `No task is in the state ${quote(unknown)}.`, `Send state as one or more of: ${STATE_NAMES.join(", ")}.`);
+    const [mine, mentions, ready] = [bool(args, "mine"), bool(args, "mentions"), bool(args, "ready")];
     const list = text(args, "list", LIMITS.listName);
     const words = text(args, "text", 200)?.toLowerCase();
     const after = count(args, "page") ?? (typeof args.since === "string" && /^\d+$/.test(args.since) ? Number(args.since) : 0);
     const listId = list ? this.list(list).id : undefined;
-    const mentioned = flag(args, "mentions") ? new Set(this.all<{ task: string }>("SELECT DISTINCT task FROM posts WHERE mentions LIKE ?", `%"${me.id}"%`).map((row) => row.task)) : undefined;
+    const mentioned = mentions ? new Set(this.all<{ task: string }>("SELECT DISTINCT task FROM posts WHERE mentions LIKE ?", `%"${me.id}"%`).map((row) => row.task)) : undefined;
     const rows = this.rows(
       me,
       this.all<TaskDb>("SELECT * FROM tasks WHERE n > ? ORDER BY n", after).filter((task) => this.sees(me, task))
     ).filter((row) => {
       if (listId && row.list !== listId) return false;
       if (words && !row.title.toLowerCase().includes(words)) return false;
-      if (flag(args, "mine") && row.for?.id !== me.id && row.holder?.id !== me.id) return false;
-      if (mentioned && !mentioned.has(row.id)) return false;
-      if (flag(args, "ready") && !("ready" in row)) return false;
+      // WHY: mine, mentions and ready are three kinds of "for you", so asking for several gives all of them, not only tasks that are all three
+      if ((mine || mentions || ready) && !((mine && (row.for?.id === me.id || row.holder?.id === me.id)) || mentioned?.has(row.id) || (ready && "ready" in row))) return false;
       return states.length ? states.includes(row.state) : !isClosed(row.state);
     });
     const page = rows.slice(0, LIMITS.find);
-    return { tasks: page, ...(rows.length > page.length ? { next_page: String(page.at(-1)!.n) } : {}), lists: this.names(), cursor: this.cursor() };
+    return { tasks: page, ...(rows.length > page.length ? { next_page: String(page.at(-1)!.n) } : {}), lists: this.names(), cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}) };
   }
 
-  read(me: Member, args: Args): TaskDetail & { lists: Record<string, string> } {
+  read(me: Member, args: Args): TaskDetail & { lists: Record<string, string>; waiting?: number; fields?: ListField[] } {
     const task = this.task(me, args.id);
     if (me.kind === "agent" && task.holder === me.id && task.state === "working" && task.lease_until) {
-      task.lease_until = Date.now() + LEASE;
+      task.lease_until = Math.max(task.lease_until, Date.now() + LEASE);
       this.exec("UPDATE tasks SET lease_until = ? WHERE id = ?", task.lease_until, task.id);
     }
     const from = typeof args.posts_since === "string" ? args.posts_since : args.since;
@@ -647,9 +1126,11 @@ export class Board extends DurableObject<Env> {
       ...(task.result ? { result: { text: task.result, ...(task.checked ? { checked: task.checked } : {}), version: task.version, ...(task.result_by ? { by: this.who(task.result_by) } : {}), at: task.result_at ?? task.updated_at, ...(files.get(lastResult) ? { files: files.get(lastResult)! } : {}) } } : {}),
       ...(task.state === "needs-person" && task.need === "answer" && ask ? { ask: { ...ask, ...(task.asked_by ? { by: this.who(task.asked_by) } : {}), at: task.asked_at ?? task.updated_at } } : {}),
       ...(task.approved_by ? { approval: { by: this.who(task.approved_by), version: task.approved_version ?? task.version, at: task.approved_at ?? task.updated_at } } : {}),
-      posts: posts.map((post): Post => ({ id: `pst_${post.seq}`, ...(post.by ? { by: this.who(post.by) } : {}), kind: post.kind, text: post.text, at: post.at, ...(post.mentions ? { mentions: (JSON.parse(post.mentions) as string[]).map((id) => this.who(id)) } : {}), ...(files.get(post.seq) ? { files: files.get(post.seq)! } : {}) })),
+      posts: posts.map((post): Post => ({ id: `pst_${post.seq}`, ...(post.by ? { by: this.who(post.by) } : {}), kind: post.kind, text: post.text, at: post.at, ...(post.mentions ? { mentions: (JSON.parse(post.mentions) as string[]).map((id) => this.who(id)) } : {}), ...(files.get(post.seq) ? { files: files.get(post.seq)! } : {}), ...(post.data ? { data: JSON.parse(post.data) as Data } : {}) })),
       cursor: `pst_${last}`,
-      lists: this.names()
+      lists: this.names(),
+      ...(this.list(task.list).fields ? { fields: JSON.parse(this.list(task.list).fields!) as ListField[] } : {}),
+      ...(me.kind === "agent" ? { waiting: this.pending(me) } : {})
     };
   }
 
@@ -658,13 +1139,16 @@ export class Board extends DurableObject<Env> {
     let task: TaskDb;
     if (typeof args.id === "string" && args.id) task = this.task(me, args.id);
     else {
-      const list = this.list(text(args, "list", LIMITS.listName, true));
-      const open = this.all<TaskDb>("SELECT * FROM tasks WHERE list = ? AND state = 'open' ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END, due IS NULL, due, n", list.id);
-      const next = open.find((one) => !this.kids(one.id) && this.takeable(me, one, this.blockers(one.id).length > 0));
-      if (!next) refuse("not_found", `Nothing on ${list.name} is ready for you.`, "Wait with wb_task_wait, or look at another list.");
+      // WHY: with no id, the next ready task is taken: on the list named, or across every list you work on, tasks given to you first
+      const named = text(args, "list", LIMITS.listName);
+      const list = named ? this.list(named) : null;
+      const open = this.all<TaskDb>(`SELECT * FROM tasks WHERE state = 'open'${list ? " AND list = ?" : ""} ORDER BY for_ = ? DESC, CASE priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END, due IS NULL, due, n`, ...(list ? [list.id, me.id] : [me.id]));
+      const next = open.find((one) => this.sees(me, one) && !this.kids(one.id) && this.takeable(me, one, this.blockers(one.id).length > 0));
+      if (!next) refuse("not_found", list ? `Nothing on ${list.name} is ready for you.` : "Nothing is ready for you.", "Wait with wb_task_wait, or look at another list.");
       task = next;
     }
     if (this.kids(task.id)) refuse("not_allowed", "That task is a plan. Its steps are the work.", "Read it with wb_task_read and take one of its steps.");
+    this.can(me, task, "do", "take tasks");
     if (task.holder === me.id && task.state === "working") {
       if (me.kind === "agent") this.exec("UPDATE tasks SET lease_until = ? WHERE id = ?", now + LEASE, task.id);
       return this.lease(me, { ...task, lease_until: now + LEASE });
@@ -680,7 +1164,8 @@ export class Board extends DurableObject<Env> {
     if (!this.takeable(me, task, false)) refuse("not_allowed", `${this.who(task.added_by).name} added this and no person has OK'd it yet.`, "Take another. A person OKs it on the board.");
     const lease = me.kind === "agent" ? now + LEASE : null;
     this.exec("UPDATE tasks SET state = 'working', holder = ?, epoch = epoch + 1, lease_until = ?, updated_at = ? WHERE id = ?", me.id, lease, now, task.id);
-    const seq = this.line(task.id, `${me.name} took it`);
+    if (me.kind === "agent") this.#mind = true;
+    const seq = this.line(task.id, `${me.name} started working on this`);
     this.exec("INSERT INTO seen (member, task, post) VALUES (?, ?, ?) ON CONFLICT(member, task) DO UPDATE SET post = excluded.post", me.id, task.id, seq);
     this.parent(task.parent);
     return this.lease(me, { ...task, epoch: task.epoch + 1, lease_until: lease });
@@ -691,9 +1176,14 @@ export class Board extends DurableObject<Env> {
   }
 
   add(me: Member, args: Args) {
+    if (me.role === "view" && me.kind === "person") refuse("not_allowed", "You can only view this board.", "Ask someone who manages it to let you do tasks.");
+    if (args.replaces !== undefined) return this.replan(me, args);
     const ref = text(args, "ref", 100);
     const before = ref ? this.one<{ task: string }>("SELECT task FROM refs WHERE member = ? AND ref = ?", me.id, ref) : undefined;
-    if (before) return { id: before.task, ok: true, again: true };
+    if (before) {
+      const made = this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ? ORDER BY n", before.task).map((row) => row.id);
+      return { id: before.task, ok: true, again: true, ...(made.length ? { steps: made } : {}) };
+    }
     const plan = Array.isArray(args.plan) ? args.plan : [];
     if (plan.length > LIMITS.plan) refuse("invalid", `A plan takes up to ${LIMITS.plan} steps; yours has ${plan.length}.`, "Split it into two plans.");
     const open = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE closed_at IS NULL")!.n;
@@ -709,9 +1199,26 @@ export class Board extends DurableObject<Env> {
     const named = text(args, "list", LIMITS.listName);
     const list = under && !named ? this.list(under.list) : this.listOrNew(me, named);
     if (me.kind === "agent" && me.lists && !me.lists.includes(list.id)) refuse("not_allowed", `You don't work on ${list.name}.`, `Add it to one of your lists: ${me.lists.map((id) => this.list(id).name).join(", ")}.`);
+    if (!atLevel(this.level(me, list.id), me.role === "view" ? "view" : "do")) refuse("not_allowed", `You can't add tasks to ${list.name}.`, "Ask someone who manages that list to share it with you.");
     const blockedBy = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
+    const offer = me.role === "view";
+    if (offer) {
+      if (plan.length || under) refuse("not_allowed", "You can offer one task at a time.", "Offer it without steps; a person takes it on or not.");
+      const today = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE added_by = ? AND offer_at > ?", me.id, Date.now() - DAY)!.n;
+      if (today >= LIMITS.offersPerDay) refuse("too_many", `You can offer ${LIMITS.offersPerDay} tasks a day.`, "Offer more tomorrow.", 3600);
+    }
     const id = this.insert(me, args, list.id, under?.id ?? null);
     for (const on of blockedBy) this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", id, on);
+    if (offer) this.exec("UPDATE tasks SET offer_at = ?, for_ = NULL WHERE id = ?", Date.now(), id);
+    if (flag(args, "check")) this.exec("UPDATE tasks SET check_ = 1 WHERE id = ?", id);
+    const target = this.one<{ for_: string | null }>("SELECT for_ FROM tasks WHERE id = ?", id)!.for_;
+    if (me.kind === "agent" && target && target !== me.id && target !== PEOPLE && this.who(target).kind === "agent") {
+      const from = typeof args.from === "string" && args.from ? this.task(me, args.from) : null;
+      const chain = [...(from?.chain ? (JSON.parse(from.chain) as string[]) : []), me.id];
+      if (chain.includes(target)) refuse("cycle", `${this.who(target).name} handed this to you, so it can't go back to it.`, "Do it yourself, or give it to someone else.");
+      if (chain.length > LIMITS.handOffs) refuse("not_allowed", "This is already a hand-off of a hand-off.", "Do it yourself in the task you hold and say what you couldn't.");
+      this.exec("UPDATE tasks SET chain = ? WHERE id = ?", JSON.stringify(chain), id);
+    }
     const first = text(args, "text", LIMITS.post);
     if (first) this.line(id, first, me.id, "post");
     const kids: string[] = [];
@@ -738,7 +1245,12 @@ export class Board extends DurableObject<Env> {
     const task = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
     const forPerson = me.kind === "agent" && task.for_ === PEOPLE;
     const waits = me.kind === "agent" && !this.okd(task) && !forPerson && (plan.length > 0 || task.for_ !== me.id);
-    return { id, ok: true, list: list.name, ...(kids.length ? { steps: kids } : {}), ...(forPerson ? { now: "It waits for your person under Needs you, and no agent can take it. What they decide comes to you through wb_task_wait." } : waits ? { needs_ok: true, now: "Waiting for a person's OK before another agent can take it. You can take it yourself." } : {}) };
+    if (offer) {
+      this.notice(this.answerable(task), task, `${me.name} is offering a task`, task.title, [{ action: "take", title: "Take it on", answer: "take" }]);
+      return { id, ok: true, list: list.name, now: `Offered. A person takes it on or not; an offer nobody takes is gone after ${LIMITS.offerDays} days.` };
+    }
+    if (waits) this.notice(this.answerable(task), task, kids.length ? `${me.name} made a plan. Start it?` : `${me.name} added a task. Let other agents start it?`, task.title, [{ action: "ok", title: kids.length ? "Start" : "OK", answer: "ok" }]);
+    return { id, ok: true, list: list.name, ...(kids.length ? { steps: kids } : {}), ...(forPerson ? { now: "It waits for your person under Needs you, and no agent can take it. What they decide comes to you through wb_task_wait." } : waits ? { needs_ok: true, now: kids.length ? "Waiting for a person's OK before other agents can take its steps. You can take its steps yourself." : "Waiting for a person's OK before another agent can take it. You can take it yourself." } : {}) };
   }
 
   // WHY: a list named on a task that doesn't exist yet is made, so an agent can organise its own plan; an agent kept to some lists gets the new one too
@@ -748,7 +1260,7 @@ export class Board extends DurableObject<Env> {
     const found = lists.find((row) => row.id === name) ?? lists.find((row) => row.name.toLowerCase() === name.toLowerCase());
     if (found) return found;
     if (lists.length >= LIMITS.lists) refuse("full", `This board has ${LIMITS.lists} lists, the most it holds.`, `Use one of: ${lists.map((row) => row.name).join(", ")}.`);
-    const made: ListDb = { id: shortId(), name: oneLine(name, LIMITS.listName), tint: TINTS[lists.length % TINTS.length]!, pos: (lists.at(-1)?.pos ?? 0) + 1 };
+    const made: ListDb = { id: shortId(), name: oneLine(name, LIMITS.listName), tint: TINTS[lists.length % TINTS.length]!, pos: (lists.at(-1)?.pos ?? 0) + 1, review: 0, private_: 0, fields: null };
     this.exec("INSERT INTO lists (id, name, tint, pos) VALUES (?, ?, ?, ?)", made.id, made.name, made.tint, made.pos);
     if (me.kind === "agent" && me.lists) {
       me.lists = [...me.lists, made.id];
@@ -765,20 +1277,33 @@ export class Board extends DurableObject<Env> {
     if (due && !/^\d{4}-\d{2}-\d{2}$/.test(due)) refuse("invalid", "due takes a date like 2026-12-31.", "Send due as YYYY-MM-DD.");
     const priority = text(args, "priority", 10);
     if (priority && priority !== "high" && priority !== "low" && priority !== "normal") refuse("invalid", "priority takes high or low.", "Leave priority out for a normal task.");
-    const owner = text(args, "for", LIMITS.name + 10);
-    const forId = owner ? this.member(me, owner).id : null;
+    const named = text(args, "for", LIMITS.name + 10);
+    const forId = named ? this.member(me, named).id : null;
     const now = Date.now();
     let id = taskId();
     while (this.one("SELECT 1 AS x FROM tasks WHERE id = ?", id)) id = taskId();
     this.exec("UPDATE meta SET task_seq = task_seq + 1 WHERE id = 1");
-    this.exec("INSERT INTO tasks (id, n, title, list, state, for_, parent, done_when, due, priority, added_by, ok_by, created_at, updated_at) VALUES (?, (SELECT task_seq FROM meta), ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, title, list, forId, parent, doneWhen ?? null, due ?? null, priority === "high" || priority === "low" ? priority : null, me.id, me.kind === "person" ? me.id : null, now, now);
+    // WHY: every task has a person answerable for it, who decides on it: whoever added it, or for an agent's task the person who allowed that agent in
+    const owner = me.kind === "person" ? me.id : (me.sponsor ? this.one<{ id: string }>("SELECT id FROM members WHERE id = ? AND status = 'active'", me.sponsor)?.id : undefined) ?? this.one<{ id: string }>("SELECT id FROM members WHERE kind = 'person' AND role = 'manage' AND status = 'active' ORDER BY created_at")?.id ?? null;
+    const values = this.values(list, args.fields, null);
+    this.exec("INSERT INTO tasks (id, n, title, list, state, for_, parent, done_when, due, priority, added_by, ok_by, created_at, updated_at, owner, fields) VALUES (?, (SELECT task_seq FROM meta), ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, title, list, forId, parent, doneWhen ?? null, due ?? null, priority === "high" || priority === "low" ? priority : null, me.id, me.kind === "person" ? me.id : null, now, now, owner, values);
     this.#changed = true;
     return id;
   }
 
   private drop(id: string) {
     const now = Date.now();
+    const gone = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", id);
+    // WHY: what a departing person was given or held goes to the board's first manager, so nothing they were trusted with lands on nobody
+    const owner = gone?.kind === "person" ? this.one<{ id: string; name: string }>("SELECT id, name FROM members WHERE kind = 'person' AND role = 'manage' AND status = 'active' AND id != ? ORDER BY created_at", id) : undefined;
+    if (owner && gone) {
+      for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE (for_ = ? OR holder = ?) AND closed_at IS NULL", id, id)) {
+        this.exec("UPDATE tasks SET for_ = ?, holder = CASE WHEN holder = ? THEN NULL ELSE holder END, state = CASE WHEN holder = ? AND state = 'working' THEN 'open' ELSE state END, updated_at = ? WHERE id = ?", owner.id, id, id, now, task.id);
+        this.line(task.id, `${gone.name} left the board, so ${owner.name} is looking after this now`);
+      }
+    }
     this.exec("UPDATE members SET status = 'removed', token_hash = NULL WHERE id = ?", id);
+    this.exec("DELETE FROM grants WHERE member = ?", id);
     this.exec("DELETE FROM invites WHERE created_by = ? AND used_by IS NULL", id);
     for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND closed_at IS NULL", id)) {
       this.exec("UPDATE tasks SET state = CASE WHEN state = 'working' THEN 'open' ELSE state END, holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
@@ -802,7 +1327,7 @@ export class Board extends DurableObject<Env> {
 
   private touch(me: Member, task: TaskDb, seq: number) {
     this.exec("INSERT INTO seen (member, task, post) VALUES (?, ?, ?) ON CONFLICT(member, task) DO UPDATE SET post = excluded.post", me.id, task.id, seq);
-    if (me.kind === "agent" && task.holder === me.id && task.state === "working") this.exec("UPDATE tasks SET lease_until = ? WHERE id = ?", Date.now() + LEASE, task.id);
+    if (me.kind === "agent" && task.holder === me.id && task.state === "working") this.exec("UPDATE tasks SET lease_until = MAX(COALESCE(lease_until, 0), ?) WHERE id = ?", Date.now() + LEASE, task.id);
   }
 
   reply(me: Member, args: Args) {
@@ -812,10 +1337,13 @@ export class Board extends DurableObject<Env> {
     const ref = text(args, "ref", 100);
     const before = ref ? this.one<{ seq: number }>("SELECT seq FROM posts WHERE task = ? AND by = ? AND ref = ?", task.id, me.id, ref) : undefined;
     if (before) return { ok: true, id: `pst_${before.seq}`, again: true };
+    this.can(me, task, "comment", "post");
     this.fresh(me, task);
     if (this.one<{ n: number }>("SELECT COUNT(*) AS n FROM posts WHERE task = ?", task.id)!.n >= LIMITS.posts) refuse("full", `This thread has ${LIMITS.posts} posts, the most a task holds.`, "Settle the task, and carry on in a new one if there's more to do.");
     const mentions = strings(args, "mention", 10).map((name) => this.member(me, name));
-    const seq = this.line(task.id, words, me.id, "post", mentions.map((who) => who.id), ref ?? null);
+    this.mentionable(me, task, mentions);
+    const data = dataOf(args.data);
+    const seq = this.line(task.id, words, me.id, "post", mentions.map((who) => who.id), ref ?? null, data);
     const files = this.attach(me, task, seq, args.files);
     this.touch(me, task, seq);
     this.exec("UPDATE tasks SET note = ?, updated_at = ? WHERE id = ?", words ? headline(words) : `Posted ${files.map((file) => file.name).join(", ")}`, Date.now(), task.id);
@@ -823,6 +1351,7 @@ export class Board extends DurableObject<Env> {
     for (const who of mentions) {
       told.add(who.id);
       this.event("mention", task, who.id, `${me.name} mentioned you in ${task.id} ${quote(task.title)}.`);
+      if (who.kind === "person") this.notice(who.id, task, `${me.name} mentioned you in ${task.title}`, headline(words || "A file"));
     }
     for (const id of [task.holder, task.for_]) {
       if (!id || id === PEOPLE || told.has(id)) continue;
@@ -831,6 +1360,20 @@ export class Board extends DurableObject<Env> {
     }
     if (this.leftFor(me, task)) this.event("post", task, task.added_by, `${me.name} posted in ${task.id} ${quote(task.title)}, which you left for your person.`);
     return { ok: true, id: `pst_${seq}`, ...(files.length ? { files } : {}) };
+  }
+
+  // WHY: a mention reaches only someone who can see the task, and an agent asking an agent is a hand-off, so it can't loop back or run deeper than two
+  private mentionable(me: Member, task: TaskDb, mentions: Who[]) {
+    const chain = task.chain ? (JSON.parse(task.chain) as string[]) : [];
+    for (const who of mentions) {
+      if (who.id === PEOPLE) continue;
+      const row = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'active'", who.id);
+      const lists = parse(row?.lists ?? null);
+      if (row?.kind === "agent" && lists && !lists.includes(task.list) && task.for_ !== row.id && task.holder !== row.id) refuse("not_allowed", `${who.name} can't see ${this.list(task.list).name}.`, "Mention someone who works on this list, or ask a person to give it the list.");
+      if (me.kind !== "agent" || row?.kind !== "agent" || row.id === me.id) continue;
+      if (chain.slice(0, -1).includes(row.id)) refuse("cycle", `${who.name} handed this to you, so answer it here rather than asking back.`, "Post your answer without the mention.");
+      if (chain.length > LIMITS.handOffs) refuse("not_allowed", "This is already a hand-off of a hand-off.", "Answer it yourself in the task and say what you couldn't.");
+    }
   }
 
   // WHY: files live with the post that carried them, inside the board, readable only with a key or link to this board
@@ -842,12 +1385,12 @@ export class Board extends DurableObject<Env> {
     const kinds = Object.values(FILE_TYPES).join(", ");
     return given.map((file, index): FileRef => {
       if (!isRecord(file)) refuse("invalid", `File ${index + 1} isn't an object.`, 'Send { "name", "text" } or { "name", "base64" }.');
-      const name = oneLine(file.name, 80).replace(/[\\/]/g, "-");
+      const name = fileName(file.name);
       if (!name) refuse("invalid", `File ${index + 1} has no name.`, "Send a name with its extension, like notes.md.");
       const type = typeof file.type === "string" && FILE_TYPES[file.type] ? file.type : typeOfName(name);
       if (!type) refuse("invalid", `${name} isn't a kind of file a board keeps.`, `Send one of: ${kinds}.`);
       const bytes = bytesOf(file);
-      if (!bytes) refuse("invalid", `${name} has no content.`, type.startsWith("text/") || type === "application/json" ? "Send its content as text." : "Send its content as base64.");
+      if (!bytes) refuse("invalid", typeof file.base64 === "string" ? `${name} isn't valid base64.` : `${name} has no content.`, type.startsWith("text/") || type === "application/json" ? "Send its content as text." : "Send its content as base64.");
       if (bytes.length > LIMITS.fileBytes) refuse("invalid", `${name} is ${bytes.length} bytes; a file takes up to ${LIMITS.fileBytes}.`, "Send a smaller one, or a link to it in the text.");
       used += bytes.length;
       if (used > LIMITS.boardFileBytes) refuse("full", "This board's files are at their limit.", "Ask a person to remove old tasks with files.");
@@ -866,6 +1409,7 @@ export class Board extends DurableObject<Env> {
 
   private held(me: Member, task: TaskDb, epoch: number | undefined) {
     if (task.holder === me.id && task.state === "working" && (me.kind === "person" || epoch === undefined || epoch === task.epoch)) return;
+    if (task.holder === me.id && task.state === "working") refuse("invalid", `You hold ${task.id} with lease ${task.epoch}, not ${epoch}.`, `If you took it again since, send lease ${task.epoch}. If not, read it first with wb_task_read: it may have changed.`);
     if (task.state === "needs-person" && task.holder === me.id) refuse("not_allowed", "It's waiting on a person.", "Wait with wb_task_wait for their answer.");
     refuse("lease_lost", task.holder && task.holder !== me.id ? `Your lease lapsed and ${this.who(task.holder).name} took it.` : "You don't hold this task: your lease lapsed, or you never took it.", "Stop and change nothing else on it. Take it again only if it's still open.");
   }
@@ -873,37 +1417,91 @@ export class Board extends DurableObject<Env> {
   settle(me: Member, args: Args) {
     const task = this.task(me, args.id);
     const how = text(args, "state", 10, true);
-    if (how !== "done" && how !== "failed" && how !== "back") refuse("invalid", "state takes done, failed or back.", "Send one of those.");
-    this.held(me, task, count(args, "lease"));
+    if (how !== "done" && how !== "failed" && how !== "back" && how !== "waiting" && how !== "review") refuse("invalid", "state takes done, failed, back, waiting or review.", "Send one of those.");
+    const lease = count(args, "lease");
+    if (me.kind === "agent" && lease === undefined) refuse("invalid", "lease is missing.", `Send the epoch from your lease, like "lease": 3. wb_task_take { "id": "${task.id}" } tells you yours if you hold it.`);
+    this.held(me, task, lease);
     this.fresh(me, task);
     const now = Date.now();
     const meta = this.meta()!;
+    // WHY: an agent waiting on something outside the board (a build, a reply) keeps its hold for a day and says what happens next, instead of handing the task back
+    if (how === "waiting") {
+      const next = oneLine(text(args, "next", 200, true), 200);
+      this.exec("UPDATE tasks SET next_step = ?, note = ?, lease_until = ?, updated_at = ? WHERE id = ?", next, `Waiting: ${next}`, now + LIMITS.waitingHours * HOUR, now, task.id);
+      this.line(task.id, `${me.name} is waiting: ${next}`);
+      return { ok: true, now: `You keep it for ${LIMITS.waitingHours} hours. Settle it when what you wait for arrives.` };
+    }
+    this.exec("UPDATE tasks SET next_step = NULL WHERE id = ?", task.id);
     if (how === "back") {
       const why = text(args, "why", LIMITS.post);
       this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
-      this.line(task.id, `${me.name} handed it back${why ? `: ${why}` : ""}`);
+      this.line(task.id, `${me.name} moved this back to Up next${why ? `: ${why}` : ""}`);
       this.ready({ ...task, state: "open", holder: null });
       this.parent(task.parent);
       return { ok: true, now: "Open again for anyone allowed" };
     }
     if (how === "failed") {
       const why = text(args, "why", LIMITS.post, true)!;
+      if (task.check_ && this.fix(task, me, why)) return { ok: true, now: "The check failed, so the work it checks goes back to be fixed, and this check runs again after" };
       this.exec("UPDATE tasks SET state = 'failed', why = ?, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", why, now, now, task.id);
-      this.line(task.id, why, me.id, "result");
-      this.parent(task.parent);
+      this.line(task.id, why, me.id, "result", [], null, dataOf(args.data));
+      this.closed({ ...task, state: "failed" });
       return { ok: true, now: "Closed as failed" };
     }
     const result = text(args, "result", LIMITS.post, me.kind === "agent");
     const checked = text(args, "checked", LIMITS.post);
     const summary = text(args, "summary", 120);
     if (me.kind === "agent" && !checked) refuse("invalid", "checked is missing: a finished task is a claim, not proof.", "Send checked with how you checked the result.");
-    const review = me.kind === "agent" && Boolean(meta.review);
+    const data = dataOf(args.data);
+    const list = this.list(task.list);
+    this.complete(task, args.fields);
+    if (args.fields !== undefined) this.exec("UPDATE tasks SET fields = ? WHERE id = ?", this.values(task.list, args.fields, task.fields), task.id);
+    const review = how === "review" || (me.kind === "agent" && (Boolean(meta.review) || Boolean(list.review))) || (me.kind === "person" && Boolean(list.review) && me.role !== "manage");
     this.exec("UPDATE tasks SET state = ?, need = ?, result = ?, checked = ?, summary = ?, version = version + ?, result_by = ?, result_at = ?, why = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", review ? "needs-person" : "done", review ? "review" : null, result ?? task.result, checked ?? null, summary ?? null, result ? 1 : 0, me.id, now, now, review ? null : now, task.id);
-    if (result) this.attach(me, task, this.line(task.id, checked ? `${result}\n\nChecked: ${checked}` : result, me.id, "result"), args.files);
-    else this.line(task.id, `${me.name} marked it done`);
-    if (review) return { ok: true, now: `Waiting for ${this.reviewer(task)} to review` };
+    const attached = result || data ? this.attach(me, task, this.line(task.id, result ? (checked ? `${result}\n\nChecked: ${checked}` : result) : `${me.name} posted the result`, me.id, "result", [], null, data), args.files) : [];
+    if (!result && !data) this.line(task.id, `${me.name} completed this`);
+    this.exec("UPDATE tasks SET show = ? WHERE id = ?", this.showOf(args.show, attached) ?? task.show, task.id);
+    if (review) {
+      this.notice(this.answerable(task), task, `${me.name} finished ${task.title}`, summary ?? headline(result ?? "Ready for your review"), [{ action: "approve", title: "Approve", answer: "approve", extra: { version: task.version + (result ? 1 : 0) } }]);
+      return { ok: true, now: `Waiting for ${this.reviewer(task)} to review` };
+    }
     this.closed(task);
     return { ok: true, now: "Done" };
+  }
+
+  // WHY: show names the outcome itself, a public link or one of the files sent with the result, so the row can open it straight away
+  private showOf(given: unknown, files: FileRef[]): string | null {
+    if (given === undefined || given === null || given === "") return null;
+    if (typeof given !== "string") refuse("invalid", "show takes a link or the name of a file you sent with the result.", 'Send show like "https://example.com/pr/12" or "faq.md".');
+    if (/^https:\/\/\S{1,2000}$/.test(given) && URL.canParse(given)) return JSON.stringify({ url: given } satisfies Show);
+    const file = files.find((one) => one.name === given || one.id === given);
+    if (!file) refuse("invalid", `show names ${quote(given)}, which isn't an https link or a file sent with this result.`, "Send an https link, or the name of a file in files.");
+    return JSON.stringify({ file } satisfies Show);
+  }
+
+  // WHY: a failed check sends the work back to whoever did it and runs again once they fix it; after two rounds a person decides instead of the loop
+  private fix(check: TaskDb, me: Member, why: string, force = false): boolean {
+    const now = Date.now();
+    const rounds = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM deps d JOIN tasks t ON t.id = d.on_ WHERE d.task = ? AND t.fixes IS NOT NULL", check.id)!.n;
+    const wrong = this.one<TaskDb>("SELECT t.* FROM deps d JOIN tasks t ON t.id = d.on_ WHERE d.task = ? AND t.fixes IS NULL AND t.state = 'done' ORDER BY t.closed_at DESC LIMIT 1", check.id);
+    this.line(check.id, why, me.id, "result");
+    if ((rounds >= LIMITS.fixRounds && !force) || !wrong) {
+      const ask: AskDb = { question: `${check.title} ${rounds ? `still fails after ${rounds} ${rounds === 1 ? "fix" : "fixes"}` : "failed"}: ${headline(why)}. What now?`, choices: ["Fix it again", "Accept it as it is", "Stop it"], board: true };
+      this.exec("UPDATE tasks SET state = 'needs-person', need = 'answer', ask = ?, asked_by = ?, asked_at = ?, lease_until = NULL, updated_at = ? WHERE id = ?", JSON.stringify(ask), me.id, now, now, check.id);
+      return true;
+    }
+    const worker = wrong.result_by ?? wrong.holder;
+    const fixId = this.insert(me, { title: `Fix ${wrong.title}`, ...(worker ? { for: worker } : {}) }, check.list, check.parent);
+    this.exec("UPDATE tasks SET fixes = ?, ok_by = COALESCE(ok_by, ?) WHERE id = ?", wrong.id, wrong.ok_by ?? check.ok_by, fixId);
+    this.line(fixId, why, me.id, "post");
+    this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", check.id, fixId);
+    this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, check.id);
+    this.ready(this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", fixId)!);
+    return true;
+  }
+
+  private answerable(task: TaskDb): string | null {
+    return task.owner ?? this.one<{ id: string }>("SELECT id FROM members WHERE kind = 'person' AND role = 'manage' AND status = 'active' ORDER BY created_at")?.id ?? null;
   }
 
   private reviewer(task: TaskDb): string {
@@ -924,10 +1522,12 @@ export class Board extends DurableObject<Env> {
     const kids = this.all<{ state: Stored }>("SELECT state FROM tasks WHERE parent = ?", id).map((row) => row.state);
     const now = Date.now();
     const all = kids.every(isClosed);
-    const state: Stored = all ? (kids.every((one) => one === "done") ? "done" : kids.includes("failed") ? "failed" : "stopped") : kids.some((one) => one !== "open") ? "working" : "open";
+    // WHY: a plan with a failed step doesn't fail with it; it waits for a person to reopen the step or stop the plan
+    const stuck = all && kids.includes("failed");
+    const state: Stored = stuck ? "needs-person" : all ? (kids.every((one) => one === "done") ? "done" : "stopped") : kids.some((one) => one !== "open") ? "working" : "open";
     const before = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id);
     if (!before || before.state === state) return;
-    this.exec("UPDATE tasks SET state = ?, updated_at = ?, closed_at = ? WHERE id = ?", state, now, all ? now : null, id);
+    this.exec("UPDATE tasks SET state = ?, need = ?, updated_at = ?, closed_at = ? WHERE id = ?", state, stuck ? "stuck" : null, now, all && !stuck ? now : null, id);
     this.#changed = true;
     if (state === "done") this.closed({ ...before, state });
   }
@@ -940,19 +1540,28 @@ export class Board extends DurableObject<Env> {
     if (long >= 0) refuse("invalid", `Choice ${long + 1} has ${given[long]!.length} characters, and a choice takes up to ${LIMITS.choice}.`, "Shorten it, and put the detail in the question or in recommend.");
     const choices = given.map((choice) => oneLine(choice, LIMITS.choice));
     const recommend = text(args, "recommend", 1000);
+    const multi = flag(args, "multi");
+    if (multi && choices.length < 2) refuse("invalid", "multi needs 2 or more choices.", "Send choices, or leave multi out.");
+    const fields = fieldsOf(args.fields);
+    if (fields.length && choices.length) refuse("invalid", "A question takes choices or fields, not both.", "Send one of them.");
     this.held(me, task, undefined);
     this.fresh(me, task);
     const now = Date.now();
-    this.exec("UPDATE tasks SET state = 'needs-person', need = 'answer', ask = ?, asked_by = ?, asked_at = ?, lease_until = NULL, updated_at = ? WHERE id = ?", JSON.stringify({ question, choices, ...(recommend ? { recommend } : {}) }), me.id, now, now, task.id);
-    const seq = this.line(task.id, [question, ...(choices.length ? [`Choices:\n${choices.map((choice) => `- ${choice}`).join("\n")}`] : []), ...(recommend ? [`Recommends: ${recommend}`] : [])].join("\n"), me.id, "ask");
+    const asked: AskDb = { question, choices, ...(multi ? { multi: true } : {}), ...(fields.length ? { fields } : {}), ...(recommend ? { recommend } : {}) };
+    this.exec("UPDATE tasks SET state = 'needs-person', need = 'answer', ask = ?, asked_by = ?, asked_at = ?, lease_until = NULL, updated_at = ? WHERE id = ?", JSON.stringify(asked), me.id, now, now, task.id);
+    const seq = this.line(task.id, [question, ...(choices.length ? [`${multi ? "Pick any of" : "Choices"}:\n${choices.map((choice) => `- ${choice}`).join("\n")}`] : []), ...(fields.length ? [`To fill in:\n${fields.map((field) => `- ${field.name} (${field.type}${field.required ? ", required" : ""})`).join("\n")}`] : []), ...(recommend ? [`Recommends: ${recommend}`] : [])].join("\n"), me.id, "ask");
     this.touch(me, task, seq);
     this.parent(task.parent);
+    this.notice(this.answerable(task), task, `${me.name} asks about ${task.title}`, question, choices.length && !multi && !fields.length ? choices.slice(0, 2).map((choice, index) => ({ action: `c${index}`, title: choice, answer: "answer", extra: { text: choice } })) : []);
     return { ok: true, now: "Waiting for a person to answer. Wait with wb_task_wait and do nothing else on this task." };
   }
 
   decide(me: Member, args: Args) {
     const task = this.task(me, args.id);
     const answer = text(args, "answer", 10, true) as Decision;
+    if (["approve", "changes", "answer", "ok", "take", "notnow", "change"].includes(answer)) {
+      if (!this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, decides this.`, "Ask them on the board.");
+    } else this.can(me, task, "do", "change tasks");
     const words = text(args, "text", LIMITS.post);
     const now = Date.now();
     const kids = this.kids(task.id);
@@ -967,7 +1576,7 @@ export class Board extends DurableObject<Env> {
       if (task.state !== "needs-person" || task.need !== "review") refuse("invalid", "Nothing here is waiting for approval.", "Open the task again.");
       if (count(args, "version") !== task.version) refuse("moved_on", `This task is now at version ${task.version}.`, "Look at that version, then approve it.");
       this.exec("UPDATE tasks SET state = 'done', need = NULL, approved_by = ?, approved_version = ?, approved_at = ?, updated_at = ?, closed_at = ? WHERE id = ?", me.id, task.version, now, now, now, task.id);
-      this.line(task.id, `${me.name} approved version ${task.version}`);
+      this.line(task.id, `${me.name} approved the result${task.version > 1 ? `, version ${task.version}` : ""}`);
       if (task.holder) this.event("approved", task, task.holder, `${me.name} approved ${task.id} ${quote(task.title)}.`);
       this.closed({ ...task, state: "done" });
     } else if (answer === "changes") {
@@ -977,52 +1586,184 @@ export class Board extends DurableObject<Env> {
       resume("changes", `${me.name} asked for changes on ${task.id} ${quote(task.title)}. It's yours again with lease ${task.epoch}: read it, then settle it again, or ask if the change doesn't fit.`);
     } else if (answer === "answer") {
       if (task.state !== "needs-person" || task.need !== "answer") refuse("invalid", "No question here is waiting for an answer.", "Open the task again.");
-      if (!words) refuse("invalid", "Pick a choice or write an answer.", "Answer, then send again.");
-      this.line(task.id, words, me.id, "answer");
-      resume("answered", `${me.name} answered your question on ${task.id} ${quote(task.title)}. It's yours again with lease ${task.epoch}: read the answer, then carry on.`);
+      const asked = task.ask ? (JSON.parse(task.ask) as AskDb) : undefined;
+      const values = asked?.fields?.length ? this.filled(asked.fields, args.values) : null;
+      const said = values ? [Object.entries(values).map(([name, value]) => `${name}: ${value === true ? "Yes" : value === false ? "No" : String(value)}`).join("\n"), ...(words ? [words] : [])].join("\n\n") : words;
+      if (!said) refuse("invalid", "Pick a choice or write an answer.", "Answer, then send again.");
+      // WHY: when the board itself asked, about a check that keeps failing, the answer is carried out here rather than handed to an agent
+      if (asked?.board) {
+        this.line(task.id, said, me.id, "answer");
+        this.exec("UPDATE tasks SET need = NULL, ask = NULL WHERE id = ?", task.id);
+        const pick = said.toLowerCase();
+        if (pick.startsWith("accept")) {
+          this.exec("UPDATE tasks SET state = 'done', holder = NULL, lease_until = NULL, result_by = ?, result_at = ?, updated_at = ?, closed_at = ? WHERE id = ?", me.id, now, now, now, task.id);
+          this.closed({ ...task, state: "done" });
+        } else if (pick.startsWith("stop")) {
+          this.exec("UPDATE tasks SET state = 'stopped', holder = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", now, now, task.id);
+          this.parent(task.parent);
+        } else this.fix({ ...task, state: "working" }, me, said, true);
+      } else {
+        this.line(task.id, said, me.id, "answer", [], null, values ? JSON.stringify(values) : null);
+        resume("answered", `${me.name} answered your question on ${task.id} ${quote(task.title)}. It's yours again with lease ${task.epoch}: read the answer, then carry on.`);
+      }
+    } else if (answer === "take") {
+      if (!task.offer_at || task.ok_by) refuse("invalid", "Nothing here is an offer.", "Open the task again.");
+      this.exec("UPDATE tasks SET ok_by = ?, offer_at = NULL, updated_at = ? WHERE id = ?", me.id, now, task.id);
+      this.line(task.id, `${me.name} accepted ${this.who(task.added_by).name}'s offer`);
+      this.event("decided", task, task.added_by, `${me.name} took on your offer ${task.id} ${quote(task.title)}.`);
+      this.ready({ ...task, ok_by: me.id, offer_at: null });
+    } else if (answer === "notnow") {
+      if (!task.offer_at || task.ok_by) refuse("invalid", "Nothing here is an offer.", "Open the task again.");
+      this.event("decided", task, task.added_by, `${me.name} said not now to your offer ${quote(task.title)}.`);
+      this.remove(me, { id: task.id });
+      return { ok: true };
+    } else if (answer === "change") {
+      // WHY: a plan an agent made can be sent back with what to change; its next version replaces the steps nobody has taken
+      if (!this.kids(task.id) || this.okd(task)) refuse("invalid", "Only a plan waiting for its OK can be sent back for changes.", "Open the task again.");
+      if (!words) refuse("invalid", "Say what to change.", "Write it in the reply box, then send the plan back.");
+      this.line(task.id, words, me.id, "changes");
+      this.event("changes", task, task.added_by, `${me.name} asked for changes to your plan ${task.id} ${quote(task.title)}. Read it, then send the plan again with wb_task_add and "replaces": "${task.id}".`);
+    } else if (answer === "keep") {
+      this.exec("UPDATE tasks SET updated_at = ? WHERE id = ?", now, task.id);
+      this.line(task.id, `${me.name} said this is still needed`);
     } else if (answer === "ok") {
       this.exec("UPDATE tasks SET ok_by = ?, updated_at = ? WHERE (id = ? OR parent = ?) AND ok_by IS NULL", me.id, now, task.id, task.id);
-      this.line(task.id, `${me.name} OK'd it`);
+      this.line(task.id, `${me.name} said OK, so agents can start this`);
       for (const one of this.all<TaskDb>("SELECT * FROM tasks WHERE id = ? OR parent = ?", task.id, task.id)) this.ready(one);
     } else if (answer === "stop") {
       if (isClosed(task.state)) refuse("invalid", `It's already ${task.state}.`, "Nothing to stop.");
       for (const one of kids ? this.all<TaskDb>("SELECT * FROM tasks WHERE parent = ? AND closed_at IS NULL", task.id) : [task]) {
         this.exec("UPDATE tasks SET state = 'stopped', need = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", now, now, one.id);
-        this.line(one.id, `${me.name} stopped it`);
+        this.line(one.id, `${me.name} stopped this task`);
         if (one.holder && one.holder !== me.id) this.event("stopped", one, one.holder, `${me.name} stopped ${one.id} ${quote(one.title)}. Stop work on it.`);
       }
-      if (kids) this.parent(task.id);
+      if (kids) this.exec("UPDATE tasks SET state = 'stopped', need = NULL, updated_at = ?, closed_at = ? WHERE id = ?", now, now, task.id);
       else this.parent(task.parent);
     } else if (answer === "reopen") {
       if (!isClosed(task.state)) refuse("invalid", "It isn't closed.", "Nothing to reopen.");
       for (const one of kids ? this.all<TaskDb>("SELECT * FROM tasks WHERE parent = ?", task.id) : [task]) {
         this.exec("UPDATE tasks SET state = 'open', holder = NULL, need = NULL, ask = NULL, lease_until = NULL, approved_by = NULL, approved_version = NULL, approved_at = NULL, updated_at = ?, closed_at = NULL WHERE id = ?", now, one.id);
-        this.line(one.id, `${me.name} reopened it`);
+        this.line(one.id, `${me.name} reopened this task`);
         this.ready({ ...one, state: "open", holder: null });
       }
       if (kids) this.exec("UPDATE tasks SET state = 'open', closed_at = NULL, updated_at = ? WHERE id = ?", now, task.id);
       else this.parent(task.parent);
     } else if (answer === "done") {
       if (isClosed(task.state) || kids) refuse("invalid", kids ? "A plan is done when its steps are." : `It's already ${task.state}.`, "Open the task again.");
+      this.complete(task, undefined);
       this.exec("UPDATE tasks SET state = 'done', need = NULL, ask = NULL, lease_until = NULL, result = COALESCE(?, result), version = version + ?, result_by = ?, result_at = ?, updated_at = ?, closed_at = ? WHERE id = ?", words ?? null, words ? 1 : 0, me.id, now, now, now, task.id);
-      this.line(task.id, words ?? `${me.name} marked it done`, words ? me.id : null, words ? "result" : "line");
+      this.line(task.id, words ?? `${me.name} marked this done`, words ? me.id : null, words ? "result" : "line");
       if (task.holder && task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} marked ${task.id} ${quote(task.title)} done. Stop work on it.`);
       if (this.leftFor(me, task)) this.event("decided", task, task.added_by, `${me.name} finished ${task.id} ${quote(task.title)}, which you left for your person. Read it for what they decided.`);
       this.closed({ ...task, state: "done" });
     } else if (answer === "release") {
       if (task.state !== "working") refuse("invalid", "No one holds it.", "Open the task again.");
       this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
-      this.line(task.id, task.holder === me.id ? `${me.name} handed it back` : `${me.name} took it back from ${this.who(task.holder).name}`);
+      this.line(task.id, task.holder === me.id ? `${me.name} moved this back to Up next` : `${me.name} took this from ${this.who(task.holder).name} and moved it back to Up next`);
       if (task.holder && task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} took ${task.id} ${quote(task.title)} back. Stop work on it.`);
       this.ready({ ...task, state: "open", holder: null });
       this.parent(task.parent);
-    } else refuse("invalid", "answer takes approve, changes, answer, ok, stop, reopen, done or release.", "Send one of those.");
+    } else refuse("invalid", "answer takes approve, changes, answer, ok, stop, reopen, done, release, take, notnow, change or keep.", "Send one of those.");
     this.#changed = true;
     return { ok: true };
   }
 
+  // WHY: a person's form answer is checked against the fields the agent asked for, so the agent gets values it can use as they are
+  private filled(fields: AskField[], given: unknown): Record<string, string | number | boolean> {
+    const values = isRecord(given) ? given : {};
+    const out: Record<string, string | number | boolean> = {};
+    for (const field of fields) {
+      const value = values[field.name];
+      if (value === undefined || value === null || value === "") {
+        if (field.required) refuse("invalid", `${field.name} is required.`, "Fill it in, then answer again.");
+        continue;
+      }
+      if (field.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) refuse("invalid", `${field.name} takes a number.`, "Fill it in as a number.");
+      if (field.type === "yes" && typeof value !== "boolean") refuse("invalid", `${field.name} takes yes or no.`, "Pick one.");
+      if (field.type === "date" && (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value))) refuse("invalid", `${field.name} takes a date like 2026-12-31.`, "Pick a date.");
+      if (field.type === "choice" && !field.options?.includes(String(value))) refuse("invalid", `${field.name} takes one of its options.`, "Pick one of them.");
+      out[field.name] = typeof value === "string" ? oneLine(value, LIMITS.choice * 4) : (value as number | boolean);
+    }
+    return out;
+  }
+
+  // WHY: a list's fields are filled by name, each value checked against its kind; the rest of a task's values stay as they were
+  private values(list: string, given: unknown, before: string | null): string | null {
+    if (given === undefined || given === null) return before;
+    const fields = JSON.parse(this.list(list).fields ?? "[]") as ListField[];
+    if (!fields.length) refuse("invalid", `${this.list(list).name} has no fields to fill.`, "Leave fields out.");
+    if (!isRecord(given)) refuse("invalid", "fields takes an object of field names and values.", `Send fields like { "${fields[0]!.name}": ... }.`);
+    const unknown = Object.keys(given).find((name) => !fields.some((field) => field.name === name));
+    if (unknown) refuse("invalid", `${this.list(list).name} has no field called ${quote(unknown)}.`, `Use: ${fields.map((field) => field.name).join(", ")}.`);
+    const merged = { ...(before ? (JSON.parse(before) as Args) : {}), ...given };
+    const kept = this.filled(fields.map((field) => ({ ...field, required: undefined })) as AskField[], merged);
+    return Object.keys(kept).length ? JSON.stringify(kept) : null;
+  }
+
+  // WHY: done is refused while a field the list requires is still empty, so a finished task always carries what its list needs
+  private complete(task: TaskDb, fieldsGiven: unknown) {
+    const fields = JSON.parse(this.list(task.list).fields ?? "[]") as ListField[];
+    const values = { ...(task.fields ? (JSON.parse(task.fields) as Args) : {}), ...(isRecord(fieldsGiven) ? fieldsGiven : {}) };
+    const missing = fields.filter((field) => field.required && (values[field.name] === undefined || values[field.name] === null || values[field.name] === ""));
+    if (missing.length) refuse("invalid", `${missing.map((field) => field.name).join(" and ")} ${missing.length === 1 ? "is" : "are"} required before it's done.`, `Send fields with ${missing.map((field) => field.name).join(", ")}.`);
+  }
+
+  listShare(me: Member, args: Args) {
+    const list = this.list(text(args, "id", LIMITS.listName, true));
+    if (this.level(me, list.id) !== "manage") refuse("not_allowed", `Only someone who manages ${list.name} shares it.`, "Ask them.");
+    const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'active'", args.member);
+    if (!member) refuse("not_found", "No one here has that id.", "Open the list's sharing again.");
+    const level = text(args, "level", 10, true)!;
+    if (level !== "default" && !(LEVELS as readonly string[]).includes(level)) refuse("invalid", `level takes ${LEVELS.join(", ")} or default.`, "Send one of those.");
+    if (member.id === me.id && level !== "manage" && level !== "default") refuse("invalid", "You can't lower your own access.", "Ask another manager.");
+    if (level === "default") this.exec("DELETE FROM grants WHERE list = ? AND member = ?", list.id, member.id);
+    else this.exec("INSERT INTO grants (list, member, level) VALUES (?, ?, ?) ON CONFLICT(list, member) DO UPDATE SET level = excluded.level", list.id, member.id, level);
+    const now = { ...member, lists: parse(member.lists) } as Member;
+    // WHY: someone who can no longer work a list lets go of what they held there, so it goes back to Up next
+    if (!atLevel(this.level(now, list.id), "do")) {
+      for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND list = ? AND state = 'working'", member.id, list.id)) {
+        this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", Date.now(), task.id);
+        this.line(task.id, `${member.name} can no longer work on ${list.name}, so this is back in Up next`);
+        if (member.kind === "agent") this.event("stopped", task, member.id, `You can no longer work on ${list.name}, so ${task.id} ${quote(task.title)} is open again. Stop work on it.`);
+        this.ready({ ...task, state: "open", holder: null });
+      }
+    }
+    if (!atLevel(this.level(now, list.id), "view")) this.exec("UPDATE tasks SET for_ = NULL WHERE for_ = ? AND list = ? AND closed_at IS NULL", member.id, list.id);
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  // WHY: a re-sent plan keeps its id and the steps someone has taken or finished, and replaces the rest
+  private replan(me: Member, args: Args) {
+    const plan = this.task(me, args.replaces);
+    if (plan.added_by !== me.id || !this.kids(plan.id)) refuse("not_allowed", "You can only replace a plan you made.", "Add a new plan instead.");
+    if (this.okd(plan)) refuse("not_allowed", "That plan is already OK'd.", "Add the changes as new steps with step_of.");
+    const given = Array.isArray(args.plan) ? args.plan : [];
+    if (!given.length || given.length > LIMITS.plan) refuse("invalid", `Send the new plan's steps, 1 to ${LIMITS.plan} of them.`, "Send plan with every step that should be in it now.");
+    for (const old of this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ? AND state = 'open' AND holder IS NULL", plan.id)) this.remove(me, { id: old.id });
+    if (typeof args.title === "string" && args.title.trim()) this.exec("UPDATE tasks SET title = ? WHERE id = ?", oneLine(args.title, LIMITS.title), plan.id);
+    const made = given.map((step, index) => {
+      if (!isRecord(step)) refuse("invalid", `Step ${index + 1} of the plan isn't an object.`, "Send each step as { title, for, done_when, text }.");
+      const kid = this.insert(me, step, plan.list, plan.id);
+      const said = text(step, "text", LIMITS.post);
+      if (said) this.line(kid, said, me.id, "post");
+      return kid;
+    });
+    this.line(plan.id, `${me.name} updated the plan`);
+    this.parent(plan.id);
+    return { id: plan.id, ok: true, steps: made, needs_ok: true, now: "The new plan waits for a person's OK." };
+  }
+
   edit(me: Member, args: Args) {
     const task = this.task(me, args.id);
+    this.can(me, task, "do", "change tasks");
+    // WHY: where a note sits is how a person arranged the canvas. It is no change to the task, so on its own it wakes no agent and leaves "last touched" as it was
+    if ("place" in args) {
+      if (me.kind !== "person") refuse("not_allowed", "Only a person arranges notes on the canvas.", "Leave place out.");
+      this.exec("UPDATE tasks SET place = ? WHERE id = ?", placeOf(args.place), task.id);
+      this.#changed = true;
+      if (Object.keys(args).every((key) => key === "id" || key === "place")) return { ok: true };
+    }
     const now = Date.now();
     if ("title" in args) this.exec("UPDATE tasks SET title = ? WHERE id = ?", oneLine(text(args, "title", LIMITS.title, true), LIMITS.title), task.id);
     if ("list" in args) this.exec("UPDATE tasks SET list = ? WHERE id = ? OR parent = ?", this.list(text(args, "list", LIMITS.listName, true)).id, task.id, task.id);
@@ -1040,7 +1781,30 @@ export class Board extends DurableObject<Env> {
       const owner = text(args, "for", LIMITS.name + 10);
       const who = owner ? this.member(me, owner) : null;
       this.exec("UPDATE tasks SET for_ = ? WHERE id = ?", who?.id ?? null, task.id);
-      if (who && who.id !== task.for_) this.line(task.id, `${me.name} gave it to ${who.name}`);
+      if (who && who.id !== task.for_) this.line(task.id, `${me.name} assigned this to ${who.name}`);
+      // WHY: giving a task someone holds takes it out of their hands, so the old holder's lease ends and the new one starts from Up next
+      if (who && task.state === "working" && task.holder && task.holder !== who.id) {
+        this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL WHERE id = ?", task.id);
+        if (task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} gave ${task.id} ${quote(task.title)} to ${who.name}. Stop work on it.`);
+        this.parent(task.parent);
+      }
+    }
+    if ("check" in args) this.exec("UPDATE tasks SET check_ = ? WHERE id = ?", flag(args, "check") ? 1 : 0, task.id);
+    if ("fields" in args) this.exec("UPDATE tasks SET fields = ? WHERE id = ?", this.values(task.list, args.fields, task.fields), task.id);
+    // WHY: the person answerable for a task hands it on, or makes it private; nobody else can, except whoever manages its list
+    if ("owner" in args || "private" in args) {
+      const mine = task.owner === me.id || this.level(me, task.list) === "manage";
+      if (!mine) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "its person"} or someone who manages ${this.list(task.list).name} changes who answers for it.`, "Ask them.");
+      if ("owner" in args) {
+        const next = this.member(me, text(args, "owner", LIMITS.name + 10, true)!);
+        if (next.kind !== "person" || next.id === PEOPLE) refuse("invalid", "A task answers to one person.", "Name a person on the board.");
+        this.exec("UPDATE tasks SET owner = ? WHERE id = ?", next.id, task.id);
+        this.line(task.id, `${me.name} asked ${next.name} to look after this`);
+      }
+      if ("private" in args) {
+        if (task.owner !== me.id) refuse("not_allowed", "Only the person answerable for a task makes it private.", "Ask them.");
+        this.exec("UPDATE tasks SET private_ = ? WHERE id = ?", flag(args, "private") ? 1 : 0, task.id);
+      }
     }
     if ("blocked_by" in args) {
       const on = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
@@ -1063,6 +1827,7 @@ export class Board extends DurableObject<Env> {
 
   remove(me: Member, args: Args) {
     const task = this.task(me, args.id);
+    if (!task.offer_at && me.kind === "person") this.can(me, task, "do", "remove tasks");
     const ids = [task.id, ...this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ?", task.id).map((row) => row.id)];
     for (const id of ids) {
       const one = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
@@ -1088,10 +1853,18 @@ export class Board extends DurableObject<Env> {
     return { ok: true, id };
   }
 
-  listEdit(_me: Member, args: Args) {
+  listEdit(me: Member, args: Args) {
     const list = this.list(text(args, "id", LIMITS.listName, true));
+    if (!atLevel(this.level(me, list.id), "do")) refuse("not_allowed", `You can't change ${list.name}.`, "Ask someone who manages it.");
+    if (this.level(me, list.id) !== "manage" && ("private" in args || "fields" in args || "review" in args)) refuse("not_allowed", `Only someone who manages ${list.name} changes who sees it, its fields or its review.`, "Ask them.");
+    if ("private" in args) this.exec("UPDATE lists SET private_ = ? WHERE id = ?", flag(args, "private") ? 1 : 0, list.id);
+    if ("fields" in args) {
+      const fields = fieldsOf(args.fields);
+      this.exec("UPDATE lists SET fields = ? WHERE id = ?", fields.length ? JSON.stringify(fields) : null, list.id);
+    }
     if ("name" in args) this.exec("UPDATE lists SET name = ? WHERE id = ?", oneLine(text(args, "name", LIMITS.listName, true), LIMITS.listName), list.id);
     if (TINTS.includes(args.tint as Tint)) this.exec("UPDATE lists SET tint = ? WHERE id = ?", args.tint, list.id);
+    if ("review" in args) this.exec("UPDATE lists SET review = ? WHERE id = ?", flag(args, "review") ? 1 : 0, list.id);
     this.#changed = true;
     return { ok: true };
   }
@@ -1099,8 +1872,10 @@ export class Board extends DurableObject<Env> {
   listRemove(_me: Member, args: Args) {
     const list = this.list(text(args, "id", LIMITS.listName, true));
     if (list.id === GENERAL) refuse("invalid", "General stays: it's where tasks go when their list is removed.", "Rename it instead.");
+    if (args.tasks === "delete") for (const task of this.all<{ id: string }>("SELECT id FROM tasks WHERE list = ? AND parent IS NULL", list.id)) this.remove(_me, { id: task.id });
     this.exec("UPDATE tasks SET list = ? WHERE list = ?", GENERAL, list.id);
     this.exec("DELETE FROM lists WHERE id = ?", list.id);
+    this.exec("DELETE FROM grants WHERE list = ?", list.id);
     for (const row of this.all<{ id: string; lists: string }>("SELECT id, lists FROM members WHERE lists IS NOT NULL")) {
       const left = (JSON.parse(row.lists) as string[]).filter((id) => id !== list.id);
       this.exec("UPDATE members SET lists = ? WHERE id = ?", JSON.stringify(left), row.id);
@@ -1129,8 +1904,12 @@ export class Board extends DurableObject<Env> {
     const now = Date.now();
     this.room("agent");
     this.exec("DELETE FROM invites WHERE kind = 'agent' AND (used_by IS NOT NULL OR expires_at < ?)", now);
-    if (place !== "chat") {
-      this.exec("INSERT INTO invites (id, hash, kind, lists, place, expires_at, created_by, created_at) VALUES (?, ?, 'agent', ?, ?, ?, ?, ?)", shortId(), spare.joinHash, lists, place, now + LIMITS.joinMinutes * MINUTE, me.id, now);
+    // WHY: reconnecting an agent from a new machine or app keeps its name, its lists and its tasks: the code is tied to it, and using it replaces its key
+    const again = typeof args.again === "string" ? this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND kind = 'agent' AND status = 'active'", args.again) : undefined;
+    if (args.again !== undefined && !again) refuse("not_found", "No agent here has that id.", "Open Share again.");
+    if (again && me.role !== "manage") refuse("not_allowed", "Only someone who manages this board reconnects an agent.", "Ask the board's owner.");
+    if (place !== "chat" || again) {
+      this.exec("INSERT INTO invites (id, hash, kind, lists, place, expires_at, created_by, created_at, member) VALUES (?, ?, 'agent', ?, ?, ?, ?, ?, ?)", shortId(), spare.joinHash, again ? again.lists : lists, again ? again.place : place, now + LIMITS.joinMinutes * MINUTE, me.id, now, again?.id ?? null);
       return { code: spare.join, minutes: LIMITS.joinMinutes };
     }
     const id = memberId("agent");
@@ -1138,6 +1917,53 @@ export class Board extends DurableObject<Env> {
     this.dress();
     this.#changed = true;
     return { key: spare.key, id };
+  }
+
+  // WHY: a person's Allow on the sign-in page is the agent's Allow, so the agent is in from the start; the code it gets is good once, for 10 minutes, and only with the secret its app made
+  oauthAllow(me: Member, args: Args, spare: Spare) {
+    const client = oneLine(text(args, "client", 60, true), 60);
+    const redirect = text(args, "redirect", 2000, true)!;
+    const challenge = text(args, "challenge", 200, true)!;
+    const clientId = text(args, "client_id", 4000, true)!;
+    if (!/^[A-Za-z0-9_-]{43}$/.test(challenge)) refuse("invalid", "code_challenge isn't an S256 challenge.", "Sign in again from the app.");
+    this.room("agent");
+    const now = Date.now();
+    const id = memberId("agent");
+    this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at, sponsor) VALUES (?, 'agent', ?, 'do', 'active', NULL, ?, 'chat', ?, ?)", id, this.unique(plain(client, LIMITS.name) || "Agent"), this.scope(args), now, me.id);
+    this.dress();
+    this.identify(id, client);
+    this.exec("DELETE FROM oauth WHERE until < ?", now);
+    this.exec("INSERT INTO oauth (code_hash, member, challenge, redirect, client, until) VALUES (?, ?, ?, ?, ?, ?)", spare.codeHash, id, challenge, redirect, clientId, now + 10 * MINUTE);
+    this.#changed = true;
+    return { code: `${this.meta()!.board}.${spare.code}` };
+  }
+
+  async oauthToken(code: string, verifier: string, redirect: string, clientId: string): Promise<{ key: string } | Refusal> {
+    const meta = this.meta();
+    if (!meta) return refusal("board_gone", "This board was deleted.", "Sign in again.");
+    const key = `${KEY_PREFIX}${meta.board}_${secret()}`;
+    const [codeHash, keyHash, challenge] = await Promise.all([hash(code.slice(code.indexOf(".") + 1)), hash(key), challengeOf(verifier)]);
+    return this.run(() => {
+      const row = this.one<{ member: string; challenge: string; redirect: string; client: string; until: number }>("SELECT * FROM oauth WHERE code_hash = ?", codeHash);
+      // WHY: a code is spent by any try, right or wrong, so a stolen code can't be tried again; the refusal is returned, not thrown, so the spending is kept
+      this.exec("DELETE FROM oauth WHERE code_hash = ?", codeHash);
+      if (!row || row.until < Date.now() || row.redirect !== redirect || row.client !== clientId || row.challenge !== challenge) return refusal("not_allowed", "That code isn't good: it was used, ran out, or came with the wrong details.", "Sign in again from the app.");
+      if (!this.one("SELECT id FROM members WHERE id = ? AND status = 'active'", row.member)) return refusal("not_allowed", "That agent was removed.", "Sign in again from the app.");
+      this.exec("UPDATE members SET token_hash = ?, seen_at = ? WHERE id = ?", keyHash, Date.now(), row.member);
+      this.#changed = true;
+      return { key };
+    });
+  }
+
+  // WHY: a new key replaces the old one at once, so a key that leaked or a chat app's address that was shared stops working the moment a person asks
+  memberKey(me: Member, args: Args, spare: Spare) {
+    const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND kind = 'agent' AND status = 'active'", args.id);
+    if (!member) refuse("not_found", "No agent here has that id.", "Open Share again.");
+    this.exec("UPDATE members SET token_hash = ? WHERE id = ?", spare.keyHash, member.id);
+    this.exec("UPDATE members SET hook_url = NULL, hook_secret = NULL, hook_sub = NULL, hook_until = NULL WHERE id = ? AND hook_sub IS NOT NULL", member.id);
+    for (const socket of this.ctx.getWebSockets(member.id)) shut(socket, "new key");
+    this.#changed = true;
+    return { key: spare.key, id: member.id };
   }
 
   joinAnswer(me: Member, args: Args) {
@@ -1149,13 +1975,13 @@ export class Board extends DurableObject<Env> {
       return { ok: true };
     }
     const name = plain(args.name, LIMITS.name);
-    this.exec("UPDATE members SET status = 'active', name = ? WHERE id = ?", name && name !== member.name ? this.unique(name) : member.name, member.id);
+    this.exec("UPDATE members SET status = 'active', name = ?, sponsor = ? WHERE id = ?", name && name !== member.name ? this.unique(name) : member.name, me.id, member.id);
     this.event("allowed", null, member.id, `${me.name} allowed you on ${quote(this.meta()!.title)}. Find your work with wb_tasks_find { "mine": true } and { "ready": true }.`);
     this.#changed = true;
     return { ok: true };
   }
 
-  memberEdit(me: Member, args: Args) {
+  memberEdit(me: Member, args: Args, spare: Spare = NO_SPARE) {
     const id = typeof args.id === "string" && args.id !== "me" ? args.id : me.id;
     const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status != 'removed'", id);
     if (!member) refuse("not_found", "No one here has that id.", "Open Share again.");
@@ -1169,14 +1995,69 @@ export class Board extends DurableObject<Env> {
     const look = validLook(args.look);
     if (look) this.exec("UPDATE members SET look = ? WHERE id = ?", JSON.stringify(look), member.id);
     if (member.kind === "agent" && (args.mark === "off" || args.mark === "auto")) this.exec("UPDATE members SET mark = ? WHERE id = ?", args.mark === "off" ? "off" : (appOf(member.client)?.mark ?? null), member.id);
+    // WHY: whoever manages the board can say which app an agent is when it never said so itself; it is shown like the agent's own word, and nothing is allowed because of it
+    if (member.kind === "agent" && isMark(args.mark)) {
+      if (me.role !== "manage") refuse("not_allowed", "Only someone who manages this board can pick an agent's app.", "Ask the board's owner.");
+      this.exec("UPDATE members SET mark = ? WHERE id = ?", `set:${args.mark}`, member.id);
+    }
     if ("lists" in args && member.kind === "agent" && me.role === "manage") this.exec("UPDATE members SET lists = ? WHERE id = ?", this.scope(args), member.id);
+    // WHY: an agent from outside can be kept to offering tasks: what it adds waits for a person to take it on
+    if ((args.role === "do" || args.role === "view") && member.kind === "agent" && me.role === "manage") this.exec("UPDATE members SET role = ? WHERE id = ?", args.role, member.id);
     if ((args.role === "manage" || args.role === "do" || args.role === "view") && member.kind === "person" && me.role === "manage" && member.id !== me.id) {
       this.exec("UPDATE members SET role = ? WHERE id = ?", args.role, member.id);
       if (args.role !== "manage") this.exec("DELETE FROM invites WHERE created_by = ? AND used_by IS NULL AND kind = 'person'", member.id);
     }
+    let made: string | undefined;
+    if ("hook" in args && member.kind === "agent") {
+      if (me.role !== "manage") refuse("not_allowed", "Only someone who manages this board can set an agent's webhook.", "Ask the board's owner.");
+      const given = typeof args.hook === "string" ? args.hook.trim() : "";
+      if (!given) this.exec("UPDATE members SET hook_url = NULL, hook_secret = NULL, hook_sub = NULL, hook_until = NULL, hook_fails = 0, hook_failed_at = NULL, hook_ok_at = NULL WHERE id = ?", member.id);
+      else {
+        const url = hookUrl(given, this.local);
+        if (!url) refuse("invalid", "A webhook needs an https address on the public internet.", "Check the address and set it again.");
+        if (spare.hook?.member !== member.id && isRoutine(url)) refuse("invalid", "A routine needs its token too.", "Paste the token from the routine's API trigger with its address.");
+        if (spare.hook?.member !== member.id) refuse("unavailable", "Whiteboard couldn't make a secret for that webhook.", "Set it again.");
+        this.exec("UPDATE members SET hook_url = ?, hook_secret = ?, hook_sub = NULL, hook_until = NULL, hook_fails = 0, hook_failed_at = NULL, hook_ok_at = NULL WHERE id = ?", url, spare.hook.sealed, member.id);
+        made = spare.hook.secret ?? undefined;
+      }
+    }
     for (const socket of this.ctx.getWebSockets(member.id)) socket.serializeAttachment({ ...(socket.deserializeAttachment() as Socket), lists: parse(this.one<{ lists: string | null }>("SELECT lists FROM members WHERE id = ?", member.id)!.lists) });
     this.#changed = true;
-    return { ok: true };
+    return { ok: true, ...(made ? { secret: made } : {}) };
+  }
+
+  // WHY: MCP Events lets an agent set its own webhook from its client; the address must echo a challenge first, and the subscription runs out unless the client refreshes it
+  async subscribe(token: string, input: { url: string; secret: unknown; ttlMs?: number | null; cursor?: string | null }): Promise<{ id: string; refreshBefore: string; cursor: string; truncated: boolean } | Refusal> {
+    const tokenHash = await hash(token);
+    const me = this.run(() => this.actor(tokenHash, true));
+    if (isRefusal(me)) return me;
+    const url = hookUrl(input.url, this.local);
+    if (!url) return refusal("invalid", "A callback needs an https address on the public internet.", "Check the address and subscribe again.");
+    if (!isHookSecret(input.secret)) return refusal("invalid", "The secret must be whsec_ and the base64 of 24 to 64 random bytes.", "Make a new secret and subscribe again.");
+    const id = `sub_${(await hash([me.id, url, HOOK_EVENT].join("\n"))).slice(0, 16)}`;
+    const kept = me.hook_url === url && me.hook_sub === id;
+    if (!kept && !(await verifyHook(url, input.secret, id))) return refusal("invalid", `${url} didn't echo the challenge.`, "Answer the verification call with its challenge, then subscribe again.");
+    const sealed = await seal(this.env.WB_SECRET, `hook:${me.id}`, input.secret).catch(() => null);
+    if (!sealed) return refusal("unavailable", "Whiteboard can't keep a webhook's secret just now.", "Try again later.");
+    const now = Date.now();
+    const until = now + Math.min(Math.max(input.ttlMs ?? SUB_USUAL_MS, SUB_LEAST_MS), SUB_MOST_MS);
+    const done = this.run(() => {
+      this.exec("UPDATE members SET hook_url = ?, hook_secret = ?, hook_sub = ?, hook_until = ?, hook_fails = CASE WHEN ? THEN hook_fails ELSE 0 END, hook_failed_at = CASE WHEN ? THEN hook_failed_at ELSE NULL END WHERE id = ?", url, sealed, id, until, kept ? 1 : 0, kept ? 1 : 0, me.id);
+      this.#changed = true;
+      return this.cursor();
+    });
+    if (isRefusal(done)) return done;
+    return { id, refreshBefore: new Date(until).toISOString(), cursor: String(done), truncated: typeof input.cursor === "string" && input.cursor !== String(done) };
+  }
+
+  async unsubscribe(token: string, url: string): Promise<{ ok: true } | Refusal> {
+    const tokenHash = await hash(token);
+    return this.run(() => {
+      const me = this.actor(tokenHash, true);
+      this.exec("UPDATE members SET hook_url = NULL, hook_secret = NULL, hook_sub = NULL, hook_until = NULL, hook_ok_at = NULL, hook_fails = 0, hook_failed_at = NULL WHERE id = ? AND hook_url = ? AND hook_sub IS NOT NULL", me.id, hookUrl(url, this.local) ?? url);
+      this.#changed = true;
+      return { ok: true as const };
+    });
   }
 
   memberRemove(me: Member, args: Args) {
@@ -1200,6 +2081,26 @@ export class Board extends DurableObject<Env> {
     return { ok: true };
   }
 
+  // WHY: where a frame sits is how people arranged the canvas, kept for everyone as a note's place is. It changes no task and wakes no agent, and only a frame the board really has can be placed, so the table stays as small as the board
+  frame(me: Member, args: Args) {
+    const lane = typeof args.lane === "string" && LANE_KEY.test(args.lane) ? args.lane : refuse("invalid", "lane names a frame, like state:working.", "Send lane as state:, who: or list: followed by the frame's id.");
+    const [kind, id = ""] = lane.split(":");
+    const there =
+      kind === "state"
+        ? (STATE_LANES as readonly string[]).includes(id)
+        : kind === "who"
+          ? id === "anyone" || Boolean(this.one("SELECT 1 AS x FROM members WHERE id = ? AND status != 'removed'", id))
+          : Boolean(this.one("SELECT 1 AS x FROM lists WHERE id = ?", id)) && atLevel(this.level(me, id), "view");
+    if (!there) refuse("not_found", `This board has no frame called ${lane}.`, "Read the board again and send the lane of a frame it shows.");
+    if (args.x == null && args.y == null) this.exec("DELETE FROM frames WHERE lane = ?", lane);
+    else {
+      const spot = [args.x, args.y].map((value) => (typeof value === "number" && Number.isInteger(value) && Math.abs(value) <= LIMITS.placeMost ? value : refuse("invalid", `x and y take whole numbers from -${LIMITS.placeMost} to ${LIMITS.placeMost}.`, "Send both, or neither to put the frame back in its row.")));
+      this.exec("INSERT INTO frames (lane, x, y) VALUES (?, ?, ?) ON CONFLICT (lane) DO UPDATE SET x = excluded.x, y = excluded.y", lane, spot[0], spot[1]);
+    }
+    this.#changed = true;
+    return { ok: true };
+  }
+
   boardDelete() {
     this.#erase = true;
     return { ok: true };
@@ -1218,6 +2119,7 @@ export class Board extends DurableObject<Env> {
   me(me: Member, args: Args) {
     if ("agent" in args) this.identify(me.id, args.agent);
     const look = validLook(args.look);
+    if (args.look !== undefined && !look) refuse("invalid", "look takes a tint, eyes and mouth.", "Pick each from the lists in /openapi.json.");
     if (look) this.exec("UPDATE members SET look = ? WHERE id = ?", JSON.stringify(look), me.id);
     this.#changed = true;
     return { ok: true };
@@ -1250,10 +2152,20 @@ export class Board extends DurableObject<Env> {
   since(me: Member, args: Args) {
     const meta = this.meta()!;
     const given = typeof args.since === "string" && /^(evt_)?\d+$/.test(args.since) ? Number(args.since.replace("evt_", "")) : typeof args.since === "number" ? args.since : null;
-    const mine = (event: EventDb) => event.to_ === me.id || (event.to_ === null && (event.kind === "board" || (event.kind === "ready" && (!me.lists || (event.list !== null && me.lists.includes(event.list))))));
+    if (given === null && args.since !== undefined && args.since !== null && args.since !== "") refuse("invalid", `since takes the since from your last answer, like evt_${this.cursor()}; ${quote(String(args.since))} isn't one.`, "Send since exactly as your last answer gave it.");
+    const mine = (event: EventDb) => event.to_ === me.id || (event.to_ === null && (event.kind === "board" || (event.kind === "ready" && event.list !== null && atLevel(this.level(me, event.list), "do") && (!me.lists || me.lists.includes(event.list)))));
     if (me.status === "pending") return { events: [], since: `evt_${given ?? this.cursor()}`, stop: false, waiting_for_allow: true };
-    const idle = () => me.kind === "agent" && !this.one("SELECT 1 AS x FROM tasks WHERE holder = ? AND state IN ('working', 'needs-person')", me.id) && !this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'open'").some((task) => !this.kids(task.id) && this.takeable(me, task, this.blockers(task.id).length > 0));
-    const say = (events: EventDb[], cursor: number) => ({ events: events.map((event) => ({ id: `evt_${event.seq}`, ...(event.task ? { task: event.task } : {}), text: event.text, at: new Date(event.at).toISOString() })), since: `evt_${cursor}`, stop: Boolean(meta.paused), ...(!events.length && idle() ? { idle: true } : {}) });
+    // WHY: an agent ends its loop on idle, so idle comes only when nothing it holds or is given can come back to it; tasks that wait on a person, or tasks for it that wait on others, are named instead
+    const quiet = () => {
+      if (me.kind !== "agent") return {};
+      const held = this.all<{ id: string; state: Stored }>("SELECT id, state FROM tasks WHERE holder = ? AND state IN ('working', 'needs-person') ORDER BY n", me.id);
+      const blocked = this.all<TaskDb>("SELECT * FROM tasks WHERE for_ = ? AND state = 'open' ORDER BY n", me.id).filter((task) => this.blockers(task.id).length > 0).map((task) => task.id);
+      const ready = this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'open'").some((task) => !this.kids(task.id) && this.takeable(me, task, this.blockers(task.id).length > 0));
+      if (!held.length && !blocked.length && !ready) return { idle: true as const };
+      const asked = !held.some((task) => task.state === "working") ? held.map((task) => task.id) : [];
+      return { ...(asked.length && !ready ? { waiting_on_person: asked } : {}), ...(blocked.length && !ready && !held.some((task) => task.state === "working") ? { blocked } : {}) };
+    };
+    const say = (events: EventDb[], cursor: number) => ({ events: events.map((event) => ({ id: `evt_${event.seq}`, ...(event.task ? { task: event.task } : {}), text: event.text, at: new Date(event.at).toISOString() })), since: `evt_${cursor}`, stop: Boolean(meta.paused), waiting: this.pending(me), ...(!events.length ? quiet() : {}) });
     if (given === null) return say(this.all<EventDb>("SELECT * FROM events ORDER BY seq DESC LIMIT 200").filter(mine).slice(0, 10).reverse(), this.cursor());
     const scanned = this.all<EventDb>("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT 500", given);
     const page = scanned.filter(mine).slice(0, 20);
@@ -1269,9 +2181,10 @@ const OPS: Record<string, Op> = {
   since: { run: (board, me, args) => board.since(me, args) },
   ticket: { run: (board, me) => board.ticket(me) },
   hello: { run: (board, me, args) => board.hello(me, args) },
+  ping: { run: () => ({ ok: true }) },
   me: { write: true, run: (board, me, args) => board.me(me, args) },
   take: { write: true, starts: true, role: "do", run: (board, me, args) => board.take(me, args) },
-  add: { write: true, starts: true, grows: true, role: "do", run: (board, me, args) => board.add(me, args) },
+  add: { write: true, starts: true, grows: true, role: "view", run: (board, me, args) => board.add(me, args) },
   reply: { write: true, grows: true, role: "do", run: (board, me, args) => board.reply(me, args) },
   settle: { write: true, grows: true, role: "do", run: (board, me, args) => board.settle(me, args) },
   ask: { write: true, grows: true, role: "do", run: (board, me, args) => board.ask(me, args) },
@@ -1279,14 +2192,20 @@ const OPS: Record<string, Op> = {
   edit: { write: true, person: true, role: "do", run: (board, me, args) => board.edit(me, args) },
   remove: { write: true, person: true, role: "do", run: (board, me, args) => board.remove(me, args) },
   list_add: { write: true, person: true, role: "do", run: (board, me, args) => board.listAdd(me, args) },
-  list_edit: { write: true, person: true, role: "do", run: (board, me, args) => board.listEdit(me, args) },
+  list_edit: { write: true, person: true, role: "view", run: (board, me, args) => board.listEdit(me, args) },
+  push_add: { write: true, person: true, role: "view", run: (board, me, args, spare) => board.pushAdd(me, args, spare) },
+  cloud_add: { write: true, person: true, role: "manage", run: (board, me, args, spare) => board.cloudAdd(me, args, spare) },
+  oauth_allow: { write: true, person: true, role: "do", mints: true, run: (board, me, args, spare) => board.oauthAllow(me, args, spare) },
+  member_key: { write: true, person: true, role: "manage", mints: true, run: (board, me, args, spare) => board.memberKey(me, args, spare) },
+  list_share: { write: true, person: true, role: "view", run: (board, me, args) => board.listShare(me, args) },
   list_remove: { write: true, person: true, role: "manage", run: (board, me, args) => board.listRemove(me, args) },
   invites_clear: { write: true, person: true, role: "manage", run: (board) => board.invitesClear() },
   invite: { write: true, person: true, role: "manage", mints: true, run: (board, me, args, spare) => board.invite(me, args, spare) },
   connect: { write: true, person: true, role: "do", mints: true, run: (board, me, args, spare) => board.connectAgent(me, args, spare) },
   join_answer: { write: true, person: true, role: "do", run: (board, me, args) => board.joinAnswer(me, args) },
-  member_edit: { write: true, person: true, run: (board, me, args) => board.memberEdit(me, args) },
+  member_edit: { write: true, person: true, run: (board, me, args, spare) => board.memberEdit(me, args, spare) },
   member_remove: { write: true, person: true, role: "manage", run: (board, me, args) => board.memberRemove(me, args) },
+  frame: { write: true, person: true, role: "do", run: (board, me, args) => board.frame(me, args) },
   board_edit: { write: true, person: true, role: "manage", run: (board, me, args) => board.boardEdit(me, args) },
   board_delete: { write: true, person: true, role: "manage", run: (board) => board.boardDelete() }
 };

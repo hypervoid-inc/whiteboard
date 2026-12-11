@@ -11,16 +11,19 @@ export const LIMITS = {
   listName: 40,
   lists: 20,
   openTasks: 500,
-  agents: 10,
+  agents: 30,
   people: 20,
   blockedBy: 20,
+  placeMost: 20000,
   plan: 50,
   choices: 6,
   choice: 80,
   find: 20,
   leaseSeconds: 900,
-  waitSeconds: 50,
+  waitSeconds: 300,
   waitMost: 900,
+  waitHttp: 900,
+  waitQuiet: 240,
   callsPerMinute: 120,
   writesPerMinute: 30,
   boardsPerHour: 10,
@@ -34,10 +37,22 @@ export const LIMITS = {
   fileBytes: 1_000_000,
   filesPerPost: 4,
   boardFileBytes: 25_000_000,
-  feedback: 2000
+  feedback: 2000,
+  fields: 6,
+  dataRows: 50,
+  dataChars: 20_000,
+  waitingHours: 24,
+  handOffs: 2,
+  fixRounds: 2,
+  offersPerDay: 3,
+  offerDays: 3
 } as const;
 
-export const GUIDE_VERSION = 2;
+// WHY: a post may carry its full share of files, sent as base64 (a third larger than the file), plus its text
+export const BODY_BYTES = Math.ceil((LIMITS.filesPerPost * LIMITS.fileBytes * 4) / 3) + 4 * LIMITS.post + 64_000;
+export const BODY_MB = Math.ceil(BODY_BYTES / 1_000_000);
+
+export const GUIDE_VERSION = 4;
 
 // WHY: a task can be for "the person", meaning whoever claims or manages the board, so an agent can hand its person a decision before they have a name here
 export const PEOPLE = "people";
@@ -72,10 +87,20 @@ export interface FileRef {
 }
 
 export type State = "open" | "blocked" | "working" | "needs-person" | "done" | "failed" | "stopped";
-export type Need = "review" | "answer" | "ok";
+export type Need = "review" | "answer" | "ok" | "stuck" | "offer";
 export type Role = "manage" | "do" | "view";
+// WHY: what someone may do on one list, from seeing nothing to managing it; a list without a grant follows the board role
+export const LEVELS = ["none", "view", "comment", "do", "manage"] as const;
+export type Level = (typeof LEVELS)[number];
+export const atLevel = (level: Level, least: Level): boolean => LEVELS.indexOf(level) >= LEVELS.indexOf(least);
+export interface ListField {
+  name: string;
+  type: FieldType;
+  options?: string[];
+  required?: true;
+}
 export type Kind = "person" | "agent";
-export type Where = "terminal" | "chat" | "server";
+export type Where = "terminal" | "chat" | "server" | "cloud";
 export type Priority = "high" | "low";
 
 export const TINTS = ["sea", "mint", "peach", "blue", "lemon", "rose"] as const;
@@ -83,6 +108,9 @@ export type Tint = (typeof TINTS)[number];
 
 export const CLOSED: readonly State[] = ["done", "failed", "stopped"];
 export const isClosed = (state: State): boolean => CLOSED.includes(state);
+
+// WHY: what waits on a person is one rule everywhere: the board's Needs you, the tab's count, notifications and the Markdown views, plan steps included
+export const needsPerson = (task: TaskRow): boolean => !isClosed(task.state) && (task.state === "needs-person" || task.need === "ok" || task.need === "stuck" || task.need === "offer" || (task.for?.id === PEOPLE && task.state === "open"));
 
 export type Code = "taken" | "lease_lost" | "moved_on" | "cycle" | "not_allowed" | "not_found" | "invalid" | "full" | "too_many" | "key_revoked" | "board_gone" | "unavailable";
 
@@ -115,6 +143,9 @@ export interface Who {
   mark?: MarkId;
 }
 
+// WHY: a Claude Code routine's API trigger is the one wake address that takes a token instead of getting a secret, so the app and the board tell it apart the same way
+export const ROUTINE_URL = /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/[\w-]{1,100}\/fire$/;
+
 export interface MemberRow extends Who {
   role: Role;
   status: "active" | "pending";
@@ -126,6 +157,8 @@ export interface MemberRow extends Who {
   seenAt?: number;
   askedAt?: number;
   you?: true;
+  hook?: { url: string; routine?: true; okAt?: number; failing?: true; agentSet?: true };
+  cloud?: string;
 }
 
 export interface ListRow {
@@ -133,7 +166,40 @@ export interface ListRow {
   name: string;
   tint: Tint;
   open: number;
+  review?: true;
+  private?: true;
+  level: Level;
+  fields?: ListField[];
+  grants?: { member: string; level: Level }[];
 }
+
+// WHY: where a person put a note on the canvas, kept for everyone on the board. lane names the frame it was arranged in ("state:working", "list:general"), so a note that has since moved to another frame takes the next free slot there. Agents never send it and never see it.
+export interface Place {
+  lane: string;
+  x: number;
+  y: number;
+  // The note was moved out of a slot of its lane's grid, and that slot stays empty so the notes after it don't shuffle up
+  gap?: true;
+}
+
+export const LANE_KEY = /^(state|who|list):[A-Za-z0-9_.-]{1,48}$/;
+export const STATE_LANES = ["next", "working", "needs", "closed"] as const;
+
+export interface Spot {
+  x: number;
+  y: number;
+}
+
+// WHY: where a person's pointer is on the canvas, as the board passes it to the other people looking at theirs: who, the frame it is over and where in that frame. Without a lane, they have left. A browser says "see" or "unsee", and "at <lane> <x> <y>" or "at" alone, at most once every POINTER_MS
+export interface PointerNote {
+  type: "at";
+  who: string;
+  lane?: string;
+  x?: number;
+  y?: number;
+}
+export const POINTER_SAID = /^at ((?:state|who|list):[A-Za-z0-9_.-]{1,48}) (-?\d{1,5}) (-?\d{1,5})$/;
+export const POINTER_MS = 200;
 
 export interface TaskRow {
   id: string;
@@ -153,6 +219,15 @@ export interface TaskRow {
   due?: string;
   priority?: Priority;
   question?: string;
+  choices?: string[];
+  next?: string;
+  show?: Show;
+  check?: true;
+  stuckOn?: string;
+  owner?: Who;
+  private?: true;
+  values?: Record<string, string | number | boolean>;
+  place?: Place;
   result?: string;
   why?: string;
   version?: number;
@@ -173,6 +248,21 @@ export interface Post {
   at: number;
   mentions?: Who[];
   files?: FileRef[];
+  data?: Data;
+}
+
+// WHY: what a task produced is shown beside it, as a link or one of its files, so a person reaches the outcome without reading the thread
+export type Show = { url: string } | { file: FileRef };
+// WHY: rows of plain values an agent posts are drawn as a table; anything deeper is shown as written
+export type Data = Record<string, unknown>[] | Record<string, unknown>;
+
+export const FIELD_TYPES = ["text", "number", "yes", "date", "choice"] as const;
+export type FieldType = (typeof FIELD_TYPES)[number];
+export interface AskField {
+  name: string;
+  type: FieldType;
+  options?: string[];
+  required?: true;
 }
 
 export interface TaskDetail {
@@ -181,7 +271,7 @@ export interface TaskDetail {
   children: TaskRow[];
   blockers: { id: string; title: string; state: State }[];
   result?: { text: string; checked?: string; version: number; by?: Who; at: number; files?: FileRef[] };
-  ask?: { question: string; choices: string[]; recommend?: string; by?: Who; at: number };
+  ask?: { question: string; choices: string[]; multi?: true; fields?: AskField[]; recommend?: string; by?: Who; at: number };
   approval?: { by: Who; version: number; at: number };
   posts: Post[];
   cursor: string;
@@ -200,9 +290,11 @@ export interface BoardView {
   closed: { done: number; failed: number; stopped: number };
   invites: number;
   cursor: number;
+  waiting?: number;
+  frames?: Record<string, Spot>;
 }
 
-export type Decision = "approve" | "changes" | "answer" | "ok" | "stop" | "reopen" | "done" | "release";
+export type Decision = "approve" | "changes" | "answer" | "ok" | "stop" | "reopen" | "done" | "release" | "take" | "notnow" | "change" | "keep";
 
 export const PERSON_PREFIX = "wbp_";
 export const KEY_PREFIX = "wb_live_";
@@ -224,10 +316,23 @@ export function initials(name: string): string {
   return `${word[0]?.toUpperCase() ?? "?"}${word[1]?.toLowerCase() ?? ""}`;
 }
 
+const graphemes = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+// WHY: a limit counts UTF-16 units, but a cut must fall between characters, so an emoji or an accented letter is kept whole or left out, never split
+export function cut(text: string, most: number): string {
+  if (text.length <= most) return text;
+  let out = "";
+  for (const { segment } of graphemes.segment(text)) {
+    if (out.length + segment.length > most) break;
+    out += segment;
+  }
+  return out;
+}
+
 export function headline(text: string, most = 120): string {
   const line = (text.trim().split("\n")[0] ?? "").replace(/\s+/g, " ").trim();
   if (line.length <= most) return line;
-  const head = line.slice(0, most - 1);
+  const head = cut(line, most - 1);
   const space = head.lastIndexOf(" ");
   return `${(space >= most / 2 ? head.slice(0, space) : head).replace(/[\s,;:.(-]+$/, "")}…`;
 }

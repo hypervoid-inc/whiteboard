@@ -25,6 +25,8 @@
   "ignorePatterns": [
     "dist/**",
     ".cloudflare/**",
-    "public/**"
+    "public/**",
+    ".agents/**",
+    ".claude/**"
   ]
 }

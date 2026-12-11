@@ -66,6 +66,12 @@ export function MarkArt({ mark }: { mark: MarkId }) {
   );
 }
 
+// The mark alone, with no tile, for where it sits on a ground of its own: a cursor's pill, a window's title
+export function MarkGlyph({ mark, className }: { mark: MarkId; className?: string }) {
+  const art = MARK_ART[mark];
+  return <svg className={className} viewBox={art.box} aria-hidden="true" dangerouslySetInnerHTML={{ __html: art.body }} />;
+}
+
 export function Face({ who, size, live, tip = true }: { who: Pick<Who, "kind" | "name" | "look" | "mark">; size?: "sm" | "lg" | "xl"; live?: boolean; tip?: boolean | "left" }) {
   return (
     <span className={`w-face${who.kind === "agent" ? " is-agent" : ""}${size ? ` is-${size}` : ""}${live ? " is-live" : ""}`} role="img" aria-label={who.name} {...(tip ? { "data-tip": who.name } : {})} {...(tip === "left" ? { "data-side": "left" } : {})}>

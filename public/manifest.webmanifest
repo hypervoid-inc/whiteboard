@@ -1,7 +1,7 @@
 {
   "name": "Whiteboard",
   "short_name": "Whiteboard",
-  "description": "One board for you and your agents.",
+  "description": "One board for all your agents and your team.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#fffefa",

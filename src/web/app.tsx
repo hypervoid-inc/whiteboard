@@ -2,11 +2,11 @@ import { useCallback, useState } from "react";
 import { Route, Switch, useLocation } from "wouter";
 import { remember, secretOf } from "./api.ts";
 import { BoardScreen, type BoardProps } from "./board.tsx";
-import { Door, Notice } from "./doors.tsx";
+import { Consent, Door, Notice, Stage } from "./doors.tsx";
 import { Guide } from "./guide.tsx";
 import { Landing, newBoard } from "./landing.tsx";
 import { ConnectSheet, ShareSheet } from "./sheets.tsx";
-import { Confirm, Toasts, type Asking } from "./ui.tsx";
+import { Confirm, Skeleton, Toasts, type Asking } from "./ui.tsx";
 import { personToken } from "../shared/contract.ts";
 import { useAttention } from "./notify.ts";
 import type { Fetcher } from "./task.tsx";
@@ -26,13 +26,26 @@ function arrive(id: string): { secret: string | null; spare: string | null; invi
   return { secret: held ?? own, spare: held && own && own !== held ? own : null, invite: invite && !held ? `${id}.${invite}` : null };
 }
 
+// WHY: while the board loads, its frame is already there, so nothing jumps when the tasks arrive
+const Loading = () => (
+  <div className="wb w-app" aria-busy="true">
+    <header className="w-top" />
+    <div className="w-body">
+      <main className="w-list">
+        <Skeleton lines={6} />
+      </main>
+    </div>
+  </div>
+);
+
 function BoardRoute({ id, task }: { id: string; task: string | null }) {
   const [, navigate] = useLocation();
   const [door, setDoor] = useState(() => arrive(id));
   const [sheet, setSheet] = useState<"share" | "connect" | null>(null);
   const [asking, setAsking] = useState<Asking | null>(null);
-  const [mode, setMode] = useState<"list" | "columns">(() => (localStorage.getItem(MODE) === "columns" ? "columns" : "list"));
-  const { view, detail, gone, act, secret } = useBoard(id, door.invite ? null : door.secret, door.spare, task);
+  // WHY: a board opens on the canvas unless this device chose the list
+  const [mode, setMode] = useState<"list" | "columns">(() => (localStorage.getItem(MODE) === "list" ? "list" : "columns"));
+  const { view, detail, gone, failed, act, read, secret, retry, live } = useBoard(id, door.invite ? null : door.secret, door.spare, task);
 
   useAttention(view);
   const fetcher = useCallback<Fetcher>(
@@ -59,13 +72,25 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
   );
 
   if (door.invite) return <Door kind="invite" code={door.invite} onIn={() => setDoor({ secret: secretOf(id), spare: null, invite: null })} />;
-  if (!door.secret) return <Notice title="You need your own link" text="A board opens only from a personal link, and this device doesn't have one for it. If it's your board, open it where you made it and choose Open on your phone from the board's menu. If someone shared it with you, ask them for a new link." />;
-  if (gone) return <Notice title={gone.code === "board_gone" ? "This board is gone" : "Your link was taken back"} text={gone.code === "board_gone" ? "It was deleted, or nobody used it for a long time." : "Someone who manages this board removed your access. Ask them for a new link."} />;
-  if (!view) return <div className="wb" style={{ minHeight: "100dvh" }} />;
+  if (!door.secret) return <Notice title="You need your own link" text="This device doesn't have your link to this board. Open the board on a device you've used it on and choose Open on your phone from its menu. If someone shared it with you, ask them for a new link." />;
+  if (gone) return <Notice title={gone.code === "board_gone" ? "This board is gone" : "Your link stopped working"} text={gone.code === "board_gone" ? "It was deleted, or nobody used it for a long time." : "Someone who manages this board removed your access. Ask them for a new link."} />;
+  if (!view && failed)
+    return (
+      <Stage>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <h1>Couldn't load this board</h1>
+          <p className="w-dim">Whiteboard didn't answer. Your link is still good.</p>
+        </div>
+        <button type="button" className="primary block" onClick={() => void retry()}>
+          Try again
+        </button>
+      </Stage>
+    );
+  if (!view) return <Loading />;
 
   return (
     <>
-      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={secret ?? undefined} act={act} ask={setAsking} fetcher={fetcher} go={go} />
+      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={secret ?? undefined} act={act} read={read} presence={live} ask={setAsking} fetcher={fetcher} go={go} />
       {sheet === "share" && (
         <div className="wb">
           <ShareSheet view={view} act={act} ask={setAsking} onClose={() => setSheet(null)} connect={() => setSheet("connect")} />
@@ -92,7 +117,7 @@ function ClaimRoute({ id }: { id: string }) {
     if (secret) history.replaceState(null, "", location.pathname);
     return secret ? `${id}.${secret}` : null;
   });
-  if (!code) return <Notice title="This link can't be used" text="It's missing its second half. Ask your agent to send the whole claim link again." />;
+  if (!code) return <Notice title="This link is incomplete" text="Part of it is missing. Ask your agent to send the whole link again." />;
   return <Door kind="claim" code={code} onIn={(board) => navigate(`/b/${board}`)} />;
 }
 
@@ -102,11 +127,12 @@ export function App() {
       <Switch>
         <Route path="/" component={Landing} />
         <Route path="/agents" component={Guide} />
+        <Route path="/oauth/authorize" component={Consent} />
         <Route path="/claim/:id">{(params) => <ClaimRoute id={params.id} />}</Route>
         <Route path="/b/:id/t/:task">{(params) => <BoardRoute key={params.id} id={params.id} task={params.task} />}</Route>
         <Route path="/b/:id">{(params) => <BoardRoute key={params.id} id={params.id} task={null} />}</Route>
         <Route>
-          <Notice title="Nothing here" text="That address doesn't lead anywhere." />
+          <Notice title="Nothing here" text="There's no page at this address." />
         </Route>
       </Switch>
       <div className="wb">

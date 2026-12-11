@@ -1,11 +1,59 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import type { MarkId } from "../shared/agents.ts";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { MARKS, MARK_NAMES, type MarkId } from "../shared/agents.ts";
 import type { Kind, Need, State, Tint } from "../shared/contract.ts";
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS, randomLook, type Look } from "../shared/look.ts";
 import { dismiss, onToasts, type ToastAction } from "./api.ts";
 import { FaceArt, MarkArt, TINT_FILL } from "./face.tsx";
 
 export { Face } from "./face.tsx";
+
+// WHY: the copies live in one layer of their own, because the wrapper a sheet sits in often goes in the same moment the sheet does
+let layer: HTMLElement | null = null;
+const goneLayer = () => {
+  if (layer?.isConnected) return layer;
+  layer = Object.assign(document.createElement("div"), { className: "wb w-gone" });
+  layer.setAttribute("aria-hidden", "true");
+  document.body.appendChild(layer);
+  return layer;
+};
+
+// WHY: React drops a closed pane, sheet or menu at once; a still copy of it plays the way out, so closing moves the way opening does
+export function leaving(ms: number, { unless, veil }: { unless?: string; veil?: string } = {}) {
+  const since = new WeakMap<Element, number>();
+  return (node: HTMLElement | null) => {
+    if (!node) return;
+    since.set(node, performance.now());
+    return () => {
+      const box = node.getBoundingClientRect();
+      // WHY: a strict-mode remount in development detaches at once, and a box with no size has nothing to show leaving
+      if (!node.isConnected || performance.now() - (since.get(node) ?? 0) < 80 || !box.width || !box.height) return;
+      const parent = goneLayer();
+      const copy = node.cloneNode(true) as HTMLElement;
+      for (const one of [copy, ...copy.querySelectorAll("[id]")]) one.removeAttribute("id");
+      copy.removeAttribute("popover");
+      copy.inert = true;
+      copy.setAttribute("aria-hidden", "true");
+      copy.classList.add("is-gone");
+      Object.assign(copy.style, { position: "fixed", left: `${box.left}px`, top: `${box.top}px`, right: "auto", bottom: "auto", width: `${box.width}px`, height: `${box.height}px`, maxWidth: "none", maxHeight: "none", margin: "0", boxSizing: "border-box", translate: "none", transform: "none", zIndex: "80", pointerEvents: "none", visibility: "hidden" });
+      parent.appendChild(copy);
+      const at = copy.getBoundingClientRect();
+      if (at.left !== box.left || at.top !== box.top) Object.assign(copy.style, { left: `${2 * box.left - at.left}px`, top: `${2 * box.top - at.top}px` });
+      copy.scrollTop = node.scrollTop;
+      const dim = veil ? Object.assign(document.createElement("div"), { className: `${veil} is-gone` }) : null;
+      if (dim) parent.appendChild(dim);
+      // WHY: a pane swapped for the next task's pane is not closing, so its copy goes without being seen
+      queueMicrotask(() => {
+        if (unless && document.querySelector(`${unless}:not(.is-gone)`)) return void (copy.remove(), dim?.remove());
+        copy.style.visibility = "";
+        setTimeout(() => (copy.remove(), dim?.remove()), ms);
+      });
+    };
+  };
+}
+
+const sheetLeaving = leaving(160, { veil: "w-veil" });
+const menuLeaving = leaving(160);
+const scrimLeaving = leaving(160);
 
 export function Mark({ className = "", small = false }: { className?: string; small?: boolean }) {
   return (
@@ -39,12 +87,15 @@ const PATHS = {
   search: ["M17.5 11a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0Z", "M20 20l-4.2-4.2"],
   link: ["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
   dots: ["M5 12h.01M12 12h.01M19 12h.01"],
+  give: ["M5 12h12M13 7l5 5-5 5"],
+  lock: ["M8 11V8a4 4 0 0 1 8 0v3", "M6 11h12v9H6z"],
   shuffle: ["M4 7h3.5c5 0 5 10 10 10H20", "M4 17h3.5c1.6 0 2.7-1 3.6-2.4M20 7h-2.5c-1.6 0-2.7 1-3.6 2.4", "M17.5 4.5L20 7l-2.5 2.5M17.5 14.5L20 17l-2.5 2.5"],
   send: ["M12 19V5M6 11l6-6 6 6"],
   pause: ["M9 6v12M15 6v12"],
   clip: ["M20.5 11.5l-8.2 8.2a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"],
   phone: ["M8 3h8a1.5 1.5 0 0 1 1.5 1.5v15A1.5 1.5 0 0 1 16 21H8a1.5 1.5 0 0 1-1.5-1.5v-15A1.5 1.5 0 0 1 8 3Z", "M11 18h2"],
-  keys: ["M4 7h16v10H4z", "M7 10h.01M10 10h.01M13 10h.01M16 10h.01M8 14h8"]
+  keys: ["M4 7h16v10H4z", "M7 10h.01M10 10h.01M13 10h.01M16 10h.01M8 14h8"],
+  person: ["M15.5 8.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z", "M5.5 19.5a6.5 6.5 0 0 1 13 0"]
 } as const;
 
 export function Icon({ name, size = 18 }: { name: keyof typeof PATHS; size?: number }) {
@@ -58,7 +109,7 @@ export function Icon({ name, size = 18 }: { name: keyof typeof PATHS; size?: num
 }
 
 const RINGS: Record<State, [string, string]> = {
-  open: ["", "Open"],
+  open: ["", "Up next"],
   blocked: [" is-after", "Waiting on another task"],
   working: [" is-work", "Working"],
   "needs-person": [" is-need", "Needs you"],
@@ -67,9 +118,11 @@ const RINGS: Record<State, [string, string]> = {
   stopped: [" is-stop", "Stopped"]
 };
 
-export function Ring({ state, need, label }: { state: State; need?: Need; label?: string }) {
+// WHY: a plan's ring fills as its steps finish, so "12 of 20" reads at a glance without the bar
+export function Ring({ state, need, label, fill }: { state: State; need?: Need; label?: string; fill?: number }) {
   const [cls, name] = need ? RINGS["needs-person"] : RINGS[state];
-  return <span className={`w-ring${cls}`} role="img" aria-label={label ?? name} />;
+  const filling = fill !== undefined && !need && state !== "done" && state !== "failed" && state !== "stopped";
+  return <span className={`w-ring${filling ? " is-fill" : cls}`} role="img" aria-label={label ?? name} {...(filling ? { style: { "--fill": String(Math.max(0.08, fill)) } as CSSProperties } : {})} />;
 }
 
 export const Dot = ({ tint }: { tint: Tint }) => <span className="w-dot" data-tint={tint} />;
@@ -100,23 +153,37 @@ export interface MenuItem {
 }
 
 // WHY: one popover for every menu, so they all open the same way, close on a click outside or Escape, and can be walked with the arrow keys. It is placed on the window, not in its parent, so no sheet or scrolling list can cut it off, and it opens upward when there is no room below.
+type Watcher = { onclose: (() => void) | null; destroy: () => void };
+const PHONE = "(max-width: 720px)";
+
+// WHY: on a phone a menu opens from the bottom edge, in reach of the thumb that opened it, over a dimmed board; the system back gesture closes it like any sheet
 export function Popover({ button, label, className = "", align = "left", up = false, tip, children }: { button: ReactNode; label: string; className?: string; align?: "left" | "right"; up?: boolean; tip?: string; children: (close: () => void) => ReactNode }) {
   const [open, setOpen] = useState(false);
+  const [sheet, setSheet] = useState(false);
   const [closed, setClosed] = useState(0);
   const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
+  const popRef = useCallback((node: HTMLDivElement | null) => {
+    pop.current = node;
+    return menuLeaving(node);
+  }, []);
   const close = useCallback(() => {
     setOpen(false);
     setClosed((count) => count + 1);
   }, []);
+  // WHY: focus goes back to the button only when nothing else took it, so an item that opens a field (New list, Rename) keeps the focus it gave that field
   useEffect(() => {
-    if (closed) trigger.current?.focus();
+    const now = document.activeElement;
+    if (closed && (!now || now === document.body || !now.isConnected)) trigger.current?.focus();
   }, [closed]);
   useLayoutEffect(() => {
     const box = pop.current;
     const from = trigger.current?.getBoundingClientRect();
     if (!open || !box || !from) return;
+    // WHY: a menu opens in the top layer, so a row that slides or a parent with a transform can't carry it away from its button, and it shows above an open sheet
+    if (!box.matches(":popover-open")) box.showPopover();
+    if (sheet) return void box.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
     const size = box.getBoundingClientRect();
     const below = innerHeight - from.bottom - 12;
     const above = up || (size.height > below && from.top > below);
@@ -127,21 +194,36 @@ export function Popover({ button, label, className = "", align = "left", up = fa
     box.style.maxHeight = `${Math.max(160, (above ? from.top : below) - 12)}px`;
     box.classList.toggle("is-up", above);
     box.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
-  }, [open, align, up]);
+  }, [open, align, up, sheet]);
   useEffect(() => {
     if (!open) return;
     const away = (event: Event) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
+    const Closer = (window as unknown as { CloseWatcher?: new () => Watcher }).CloseWatcher;
+    const watcher = sheet && Closer ? new Closer() : null;
+    if (watcher) watcher.onclose = close;
+    // WHY: where the browser has no close watcher, an open menu holds one history step, so the back gesture closes it instead of leaving the board
+    const step = sheet && !watcher ? `menu-${Date.now()}` : null;
+    if (step) {
+      history.pushState({ ...(history.state ?? {}), menu: step }, "");
+      addEventListener("popstate", close);
+    }
     document.addEventListener("mousedown", away);
     document.addEventListener("scroll", away, true);
-    window.addEventListener("resize", away);
+    // WHY: a phone's address bar showing or hiding is a resize too, and must not close a menu someone is reading
+    if (!sheet) window.addEventListener("resize", away);
     return () => {
+      watcher?.destroy();
+      if (step) {
+        removeEventListener("popstate", close);
+        if ((history.state as { menu?: string } | null)?.menu === step) history.back();
+      }
       document.removeEventListener("mousedown", away);
       document.removeEventListener("scroll", away, true);
       window.removeEventListener("resize", away);
     };
-  }, [open]);
+  }, [open, sheet, close]);
   const keys = (event: KeyboardEvent<HTMLSpanElement>) => {
     if (!open) return;
     if (event.key === "Escape") {
@@ -159,11 +241,24 @@ export function Popover({ button, label, className = "", align = "left", up = fa
   };
   return (
     <span className="w-menu" ref={root} onKeyDown={keys}>
-      <button ref={trigger} type="button" className={className} aria-label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} {...(tip && !open ? { "data-tip": tip } : {})}>
+      <button
+        ref={trigger}
+        type="button"
+        className={className}
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => {
+          setSheet(matchMedia(PHONE).matches);
+          setOpen(!open);
+        }}
+        {...(tip && !open ? { "data-tip": tip } : {})}
+      >
         {button}
       </button>
+      {open && sheet && <div className="w-scrim" aria-hidden="true" onClick={close} ref={scrimLeaving} />}
       {open && (
-        <div className={`w-pop is-${align}`} role="menu" ref={pop}>
+        <div className={`w-pop is-${align}${sheet ? " is-sheet" : ""}`} role="menu" aria-label={label} ref={popRef} popover="manual">
           {children(close)}
         </div>
       )}
@@ -201,17 +296,30 @@ export function Menu({ items, ...rest }: { button: ReactNode; items: (MenuItem |
   );
 }
 
-export function Sheet({ label, onClose, children, narrow = false }: { label: string; onClose: () => void; children: ReactNode; narrow?: boolean }) {
+// WHY: a sheet opened from the keyboard appears at once; one opened by a press rises
+export function Sheet({ label, onClose, children, narrow = false, instant = false }: { label: string; onClose: () => void; children: ReactNode; narrow?: boolean; instant?: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const attach = useCallback(
+    (node: HTMLDialogElement | null) => {
+      dialog.current = node;
+      return instant ? undefined : sheetLeaving(node);
+    },
+    [instant]
+  );
   useEffect(() => {
     const element = dialog.current;
     if (element && !element.open) element.showModal();
   }, []);
   return (
     <dialog
-      ref={dialog}
-      className="w-dialog"
+      ref={attach}
+      className={`w-dialog${instant ? " is-instant" : ""}`}
       aria-label={label}
+      // WHY: Escape closes through the board, so the sheet stays on screen long enough to leave the way it came
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
       onClose={onClose}
       onClick={(event) => {
         if (event.target === dialog.current) onClose();
@@ -240,6 +348,7 @@ export interface Asking {
   text: string;
   yes: string;
   run: () => void;
+  also?: { label: string; run: () => void };
 }
 
 // WHY: nothing is removed on one press; the question is asked in the product's own sheet, saying exactly what goes
@@ -254,6 +363,17 @@ export function Confirm({ asking, onClose }: { asking: Asking; onClose: () => vo
         <button type="button" onClick={onClose} autoFocus>
           Cancel
         </button>
+        {asking.also && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              asking.also!.run();
+            }}
+          >
+            {asking.also.label}
+          </button>
+        )}
         <button
           type="button"
           className="primary is-danger"
@@ -269,6 +389,16 @@ export function Confirm({ asking, onClose }: { asking: Asking; onClose: () => vo
   );
 }
 
+// WHY: a button whose words change, as Copy turns to Copied, keeps the width of the longer words, so neither it nor what sits beside it moves
+export function Swap({ done, label, doneLabel }: { done: boolean; label: string; doneLabel: string }) {
+  return (
+    <span className="w-swap">
+      <span aria-hidden={done || undefined}>{label}</span>
+      <span aria-hidden={!done || undefined}>{doneLabel}</span>
+    </span>
+  );
+}
+
 export function useCopied(): [boolean, (text: string) => void] {
   const [copied, setCopied] = useState(false);
   const copy = useCallback((text: string) => {
@@ -280,14 +410,28 @@ export function useCopied(): [boolean, (text: string) => void] {
   return [copied, copy];
 }
 
+// WHY: a sheet opens in the browser's top layer, so toasts live there too and are raised above it each time one lands; a refusal is never hidden under the sheet that caused it
 export function Toasts() {
-  const [list, setList] = useState<{ id: number; text: string; action?: ToastAction }[]>([]);
+  const [list, setList] = useState<{ id: number; text: string; action?: ToastAction; leaving?: true }[]>([]);
+  const box = useRef<HTMLDivElement>(null);
+  const newest = useRef(0);
   useEffect(() => onToasts(setList), []);
-  if (!list.length) return null;
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element || typeof element.showPopover !== "function") return;
+    const open = element.matches(":popover-open");
+    const top = Math.max(0, ...list.map((one) => one.id));
+    const arrived = top > newest.current;
+    newest.current = Math.max(newest.current, top);
+    if (!list.length) return void (open && element.hidePopover());
+    if (open && !arrived) return;
+    if (open) element.hidePopover();
+    element.showPopover();
+  }, [list]);
   return (
-    <div className="w-toasts" role="status">
+    <div ref={box} className="w-toasts" role="status" popover="manual">
       {list.map((one) => (
-        <p key={one.id}>
+        <p key={one.id} className={one.leaving ? "is-leaving" : undefined}>
           <span className="w-grow">{one.text}</span>
           {one.action && (
             <button
@@ -315,29 +459,31 @@ export const Skeleton = ({ lines = 3 }: { lines?: number }) => (
   </div>
 );
 
-// WHY: a face is three choices; picking one is three rows of the faces themselves, with a shuffle for people who don't want to choose
-export function LookPicker({ look, kind, onChange, logo }: { look: Look; kind: Kind; onChange: (look: Look) => void; logo?: { mark: MarkId; name: string; on: boolean; set: (on: boolean) => void } }) {
-  if (logo?.on)
+const PICKABLE: readonly MarkId[] = ["construct", ...MARKS.filter((mark) => mark !== "construct")];
+
+// WHY: a face is three choices; picking one is three rows of the faces themselves, with a shuffle for people who don't want to choose. An agent can wear its app's logo instead, picked from the apps the board knows
+export function LookPicker({ look, kind, onChange, apps }: { look: Look; kind: Kind; onChange: (look: Look) => void; apps?: { mark?: MarkId; pick: (mark: MarkId | "off") => void } }) {
+  const [logos, setLogos] = useState(Boolean(apps?.mark));
+  if (apps && logos)
     return (
       <div className="w-looks">
-        <div className="w-logo">
-          <span className="w-face is-agent is-lg">
-            <MarkArt mark={logo.mark} />
-          </span>
-          <span>
-            It says it's {logo.name}, so it wears that mark.
-          </span>
+        <div role="radiogroup" aria-label="Its app" className="w-marks">
+          <button type="button" role="radio" aria-checked={!apps.mark} aria-label="Its face" data-tip="Its face" className="w-face is-pick is-agent" onClick={() => (setLogos(false), apps.mark && apps.pick("off"))}>
+            <FaceArt look={look} kind="agent" />
+          </button>
+          {PICKABLE.map((mark) => (
+            <button type="button" key={mark} role="radio" aria-checked={apps.mark === mark} aria-label={MARK_NAMES[mark]} data-tip={MARK_NAMES[mark]} className="w-face is-pick is-agent" onClick={() => apps.pick(mark)}>
+              <MarkArt mark={mark} />
+            </button>
+          ))}
         </div>
-        <button type="button" className="small ghost" onClick={() => logo.set(false)}>
-          Give it a face instead
-        </button>
       </div>
     );
   return (
     <div className="w-looks">
-      {logo && (
-        <button type="button" className="small ghost" onClick={() => logo.set(true)}>
-          Use {logo.name}'s mark
+      {apps && (
+        <button type="button" className="small ghost" onClick={() => setLogos(true)}>
+          Use its app's logo
         </button>
       )}
       <div role="radiogroup" aria-label="Colour">

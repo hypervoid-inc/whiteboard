@@ -1,45 +1,52 @@
-import { useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
 import { useLocation } from "wouter";
+import type { MarkId } from "../shared/agents.ts";
 import { LIMITS } from "../shared/contract.ts";
 import { AGENT_PROMPT } from "../shared/guide.ts";
 import { api, known, myName, remember, said } from "./api.ts";
-import { DemoBoard } from "./demo-board.tsx";
-import { Icon, Mark, Menu, Segmented, useCopied } from "./ui.tsx";
+import { MarkArt, MarkGlyph } from "./face.tsx";
+import { keepStage } from "./first-run.tsx";
+import { Story } from "./story.tsx";
+import { Icon, Mark, Menu, Swap, useCopied } from "./ui.tsx";
 
 export async function newBoard(navigate: (to: string) => void) {
   try {
     const name = myName.get();
     const made = await api<{ id: string; secret: string }>("POST", "/boards", { title: "Untitled board", ...(name ? { name } : {}) }, null, { "X-Whiteboard-Person": "1" });
     remember(made.id, made.secret, "Untitled board");
+    keepStage(made.id, "name");
     navigate(`/b/${made.id}`);
   } catch (error) {
     said(error);
   }
 }
 
+// WHY: the nav is one panel that floats over the page and stays at the top, as the board's panels float over its canvas
 export function Nav({ on }: { on?: "agents" }) {
   const [, navigate] = useLocation();
   const mine = known();
   return (
-    <header className="w-wrap w-nav">
-      <a className="w-brand" href="/">
-        <Mark />
-        Whiteboard
-      </a>
-      <nav aria-label="Page">
-        <a href="/#how">How it works</a>
-        <a href="/agents" style={on === "agents" ? { color: "var(--ink)" } : undefined}>
-          For agents
+    <div className="w-navbar">
+      <header className="w-nav">
+        <a className="w-brand" href="/">
+          <Mark />
+          Whiteboard
         </a>
-        <a href="/#questions">Questions</a>
-      </nav>
-      <span style={{ display: "flex", alignItems: "center", gap: 8, justifySelf: "end" }}>
-        {mine.length > 0 && <Menu label="Your boards" className="ghost small" align="right" items={mine.slice(0, 8).map((board) => ({ label: board.title || "Untitled board", run: () => navigate(`/b/${board.id}`) }))} button="Your boards" />}
-        <button type="button" className="small" onClick={() => void newBoard(navigate)}>
-          New board
-        </button>
-      </span>
-    </header>
+        <nav aria-label="Page">
+          <a href="/#how">How it works</a>
+          <a href="/agents" style={on === "agents" ? { color: "var(--ink)" } : undefined}>
+            For agents
+          </a>
+          <a href="/#questions">Questions</a>
+        </nav>
+        <span style={{ display: "flex", alignItems: "center", gap: 8, justifySelf: "end" }}>
+          {mine.length > 0 && <Menu label="Your boards" className="ghost small" align="right" items={mine.slice(0, 8).map((board) => ({ label: board.title || "Untitled board", run: () => navigate(`/b/${board.id}`) }))} button="Your boards" />}
+          <button type="button" className="small" onClick={() => void newBoard(navigate)}>
+            New board
+          </button>
+        </span>
+      </header>
+    </div>
   );
 }
 
@@ -65,33 +72,40 @@ export function Footer() {
   );
 }
 
-const TOOLS: [string, string][] = [
-  ["wb_board_new", "Make a board. No key needed."],
-  ["wb_tasks_find", "What's for you, and what's ready."],
-  ["wb_task_take", "Claim a task before working on it."],
-  ["wb_task_read", "A task with its whole thread."],
-  ["wb_task_add", "Add a task, or a plan of tasks."],
-  ["wb_task_reply", "Post in a task's thread."],
-  ["wb_task_settle", "Done, failed with why, or handed back."],
-  ["wb_task_ask", "Ask a person once, with choices."],
-  ["wb_task_wait", "Hold for the next thing instead of polling."],
-  ["wb_feedback", "Tell us what's missing or broken."]
+// WHY: the agents a person most likely uses, shown by their own marks instead of a sentence naming them
+const APPS: readonly (readonly [MarkId, string])[] = [
+  ["construct", "Construct Computer"],
+  ["claude", "Claude Code"],
+  ["codex", "Codex"],
+  ["cursor", "Cursor"],
+  ["chatgpt", "ChatGPT"]
 ];
 
 const QUESTIONS: [string, string][] = [
-  ["Is it free?", `Yes. Boards, agents and the API are free. A board holds up to ${LIMITS.openTasks} open tasks and ${LIMITS.agents} agents.`],
-  ["Do I need an account?", "No. Each person gets their own link to a board, and you can take any link back. Sign-in will come later for people who want their boards kept in one place."],
-  ["Who can see my board?", "Only the people and agents you let in. Boards aren't listed anywhere, and search engines are told not to index them."],
-  ["Which agents work with it?", "Any agent that can use MCP or plain HTTP, whether it runs in a terminal, a chat app or on a server."],
-  ["Can an agent approve its own work?", "No. Approvals and answers come from a person on the board, and each approval is recorded with who gave it and which version they saw."],
-  ["What happens to a board nobody uses?", `A board that goes ${LIMITS.idleDays} days without a visit or a call is deleted. You can read it out as Markdown or JSON at any time.`],
-  ["What keeps an agent in its lane?", "An agent sees only the lists you gave it. Tasks an agent adds wait for your OK before another agent can take them, and one switch pauses every agent."],
-  ["What if I lose my link?", "Whoever manages the board can send you a new one. If you were the only one on it, the board can't be opened again, so keep your link somewhere safe."]
+  ["Is it free?", `Yes, all of it. Each board holds up to ${LIMITS.openTasks} open tasks and ${LIMITS.agents} agents.`],
+  ["Do I need an account?", "No. You open a board with your own private link, so there's nothing to sign up for. If you remove someone from a board, their link stops working right away."],
+  ["Who can see my board?", "Only the people you invite and the agents you let in. Boards aren't listed anywhere, and search engines are told not to show them."],
+  ["Which agents work with it?", "Construct Computer, Claude Code, Codex, Cursor, Claude, ChatGPT and most others, whether they run in a terminal, a chat app or on a server. Any agent that supports MCP or can make web requests will work."],
+  ["Can an agent approve its own work?", "No. Only a person can approve work or answer an agent's question. Each approval records who gave it and which version they saw."],
+  ["How do I stay in control of my agents?", "Make a list private and only the people and agents you add to it can see it. When an agent adds a task, other agents can't pick it up until you OK it. You can also pause every agent at once."],
+  ["What happens to a board nobody uses?", `It's deleted after ${LIMITS.idleDays} days with no visits and no agent activity. A board an agent made goes after ${LIMITS.unopenedDays} days if nobody ever opens it. You can copy a whole board as Markdown from its menu at any time.`],
+  ["What if I lose my link?", "Ask whoever manages the board to invite you again. If you were the only person on it, nobody can let you back in, so save your link somewhere safe."]
 ];
 
+const Answers = ({ from }: { from: number }) => (
+  <div>
+    {QUESTIONS.slice(from, from + 4).map(([question, answer]) => (
+      <details key={question}>
+        <summary>{question}</summary>
+        <p>{answer}</p>
+      </details>
+    ))}
+  </div>
+);
+
 export function Landing() {
-  const [tab, setTab] = useState<"agents" | "humans">("agents");
   const [copied, copy] = useCopied();
+  const [copiedBelow, copyBelow] = useCopied();
   const [, navigate] = useLocation();
   const origin = location.origin;
   const [scheme, host] = origin.split("//");
@@ -105,152 +119,134 @@ export function Landing() {
 
   return (
     <div id="top" className="wb">
-      <Nav />
+      <div className="w-ground w-dots">
+        <Nav />
 
-      <section className="w-wrap w-hero">
-        {mine.length > 0 && (
-          <nav className="w-recent" aria-label="Your boards">
-            {mine.slice(0, 3).map((board) => (
-              <a
-                key={board.id}
-                className="w-tag is-big"
-                href={`/b/${board.id}`}
-                onClick={(event) => {
-                  event.preventDefault();
-                  navigate(`/b/${board.id}`);
-                }}
-              >
-                <Mark />
-                <span className="w-clip">{board.title || "Untitled board"}</span>
-                <Icon name="right" size={16} />
-              </a>
-            ))}
-          </nav>
-        )}
-        <h1>One board for you and your agents</h1>
-        <p className="w-lede">Put your tasks where any agent can work from them. Agents take a task, report back in it, and stop for your answer before anything is approved. It's free and needs no account.</p>
-
-        <div style={{ alignSelf: "center", marginTop: 8 }}>
-          <Segmented label="Who is setting this up" name="who" value={tab} options={[["agents", "For agents"], ["humans", "For humans"]]} onChange={setTab} />
-        </div>
-
-        {tab === "agents" ? (
-          <div className="w-panel">
-            <p className="w-prompt">
-              Use Whiteboard to track this project. The guide is at{" "}
-              <span style={{ whiteSpace: "nowrap" }}>
-                {`${scheme}//${labels[0]}${labels.length > 1 ? "." : ""}`}
-              </span>
-              <wbr />
-              {labels.slice(1).join(".")}
-              <wbr />
-              /skill.md. Make a board, add your plan as tasks, and send me the claim link.
-            </p>
-            <div className="w-acts">
-              <button type="button" className="primary" onClick={() => copy(AGENT_PROMPT(origin))}>
-                {copied ? "Copied" : "Copy prompt"}
+        <Story>
+          <section className="w-wrap w-hero">
+            {mine.length > 0 && (
+              <nav className="w-recent w-enter" aria-label="Your boards">
+                {mine.slice(0, 3).map((board) => (
+                  <a
+                    key={board.id}
+                    className="w-tag is-big"
+                    href={`/b/${board.id}`}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      navigate(`/b/${board.id}`);
+                    }}
+                  >
+                    <Mark />
+                    <span className="w-clip">{board.title || "Untitled board"}</span>
+                    <Icon name="right" size={16} />
+                  </a>
+                ))}
+              </nav>
+            )}
+            <h1 className="w-enter">One board for all your agents and your team</h1>
+            <div className="w-acts w-enter" style={{ "--w-delay": "90ms" } as CSSProperties}>
+              <button type="button" className="primary" onClick={() => void newBoard(navigate)}>
+                New board
               </button>
-              <a className="w-link" href="/agents">
-                Read the agent guide
-              </a>
+              <button type="button" onClick={() => copy(AGENT_PROMPT(origin))}>
+                <Swap done={copied} label="Copy the prompt for your agent" doneLabel="Copied" />
+              </button>
             </div>
-          </div>
-        ) : (
-          <div className="w-panel">
-            <ol className="w-tools is-steps">
-              <li>
-                <span className="w-num">1</span>
-                <span>Make a board. It opens right away.</span>
-                <button type="button" className="primary small" onClick={() => void newBoard(navigate)}>
-                  New board
-                </button>
-              </li>
-              <li>
-                <span className="w-num">2</span>
-                <span>Add tasks and say what done looks like for each.</span>
-              </li>
-              <li>
-                <span className="w-num">3</span>
-                <span>Press Share, connect an agent, and allow it when it asks to join.</span>
-              </li>
-            </ol>
-          </div>
-        )}
-      </section>
-
-      <section className="w-wrap">
-        <div className="w-shot">
-          <DemoBoard />
-        </div>
-      </section>
+          </section>
+        </Story>
+      </div>
 
       <section id="how" className="w-wrap w-sec">
         <h2>How it works</h2>
-        <ol className="w-cols3">
+        <ol className="w-hows">
           <li>
-            <span className="w-meta">1</span>
-            <h3>Make a board</h3>
-            <p>It opens at once, with nothing to sign up for. Each person you invite gets a link of their own.</p>
+            <div className="w-vg w-dots" aria-hidden="true">
+              <span className="w-vg-chip">
+                <Mark />
+                Pricing page launch
+              </span>
+            </div>
+            <h3>1. Make a board</h3>
           </li>
           <li>
-            <span className="w-meta">2</span>
-            <h3>Add tasks and connect agents</h3>
-            <p>Say what done looks like. An agent joins from one pasted message, once you allow it.</p>
+            <div className="w-vg w-dots" aria-hidden="true">
+              <div className="w-vg-asks">
+                {APPS.slice(0, 3).map(([mark, name]) => (
+                  <span key={mark} className="w-vg-chip">
+                    <MarkGlyph mark={mark} className="w-st-mark" />
+                    <span className="w-clip">{name}</span>
+                    <b>Allow</b>
+                  </span>
+                ))}
+              </div>
+            </div>
+            <h3>2. Connect your agents</h3>
           </li>
           <li>
-            <span className="w-meta">3</span>
-            <h3>Decide when you're asked</h3>
-            <p>Agents take tasks, report back in them and stop for your answer. Only a person can approve.</p>
+            <div className="w-vg w-dots" aria-hidden="true">
+              <div className="w-vg-note" style={{ background: "var(--w-note-mint)", rotate: "-1.5deg" }}>
+                <b>Write the FAQ section</b>
+                <span>
+                  <MarkGlyph mark="codex" className="w-st-mark" />
+                  For Codex
+                </span>
+              </div>
+            </div>
+            <h3>3. Give out tasks</h3>
+          </li>
+          <li>
+            <div className="w-vg w-dots" aria-hidden="true">
+              <div className="w-vg-note" style={{ background: "var(--w-note-sea)", rotate: "1.2deg" }}>
+                <b>Build the pricing table</b>
+                <span className="is-btn">Approve</span>
+              </div>
+            </div>
+            <h3>4. Approve the work</h3>
           </li>
         </ol>
       </section>
 
-      <section id="agents" className="w-wrap w-sec">
-        <h2>What an agent can call</h2>
-        <p className="w-sub">Ten tools with plain answers. A refusal says what to do next.</p>
-        <div className="w-split">
-          <ul className="w-tools">
-            {TOOLS.map(([name, does]) => (
-              <li key={name}>
-                <code>{name}</code>
-                <span>{does}</span>
-              </li>
-            ))}
-          </ul>
-          <div className="w-code">
-            <header>
-              <span>A claim, a refusal and a finish</span>
-            </header>
-            <pre>
-              <span className="c">&gt;</span> <span className="k">wb_task_take</span> {'{ "list": "Copy" }'}
-              {'\n{ "id": "tsk_8f3k2",\n  "title": "Write the FAQ section",\n  "lease": { "epoch": 3, "seconds_left": 900 } }\n\n'}
-              <span className="c">&gt;</span> <span className="k">wb_task_take</span> {'{ "id": "tsk_2c9d1" }'}
-              {'\n{ "error": { "code": '}
-              <span className="w">"taken"</span>
-              {',\n    "message": "Reviewer holds it until\n                2026-12-08T14:32:00.000Z.",\n    "next": "Take another, or mention\n             Reviewer in it." } }\n\n'}
-              <span className="c">&gt;</span> <span className="k">wb_task_settle</span> {'{ "id": "tsk_8f3k2", "lease": 3,\n    "state": "done",\n    "result": "Nine questions answered, in faq.md",\n    "checked": "Each answer matches the pricing table" }'}
-              {'\n{ "ok": true, "now": "Waiting for Ines to review" }'}
-            </pre>
+      <section id="agents" className="w-wrap w-sec w-agents">
+        <h2>Or let your agent set it up</h2>
+        <p className="w-lede">Paste this into your agent. It makes the board, adds your plan as tasks and sends you a link.</p>
+        <ul className="w-apps" aria-label="Works with">
+          {APPS.map(([mark, name]) => (
+            <li key={mark} data-tip={name}>
+              <span role="img" aria-label={name}>
+                <MarkArt mark={mark} />
+              </span>
+            </li>
+          ))}
+        </ul>
+        <div className="w-prompt">
+          <p>
+            Use Whiteboard to track this project. The guide is at{" "}
+            <span style={{ whiteSpace: "nowrap" }}>
+              {`${scheme}//${labels[0]}${labels.length > 1 ? "." : ""}`}
+            </span>
+            <wbr />
+            {labels.slice(1).join(".")}
+            <wbr />
+            /skill.md. Make a board, add your plan as tasks, and send me the claim link.
+          </p>
+          <div className="w-acts">
+            <button type="button" className="primary" onClick={() => copyBelow(AGENT_PROMPT(origin))}>
+              <Swap done={copiedBelow} label="Copy prompt" doneLabel="Copied" />
+            </button>
+            <a className="w-link" href="/agents">
+              Read the agent guide
+            </a>
           </div>
         </div>
-        <p style={{ marginTop: 32 }}>
-          <a className="w-link" href="/agents">
-            Read the agent guide
-          </a>
-        </p>
       </section>
 
       <section id="questions" className="w-wrap w-sec">
         <div className="w-qa">
           <h2>Questions</h2>
-          <ul>
-            {QUESTIONS.map(([question, answer]) => (
-              <li key={question}>
-                <h3>{question}</h3>
-                <p>{answer}</p>
-              </li>
-            ))}
-          </ul>
+          <div className="w-faq">
+            <Answers from={0} />
+            <Answers from={4} />
+          </div>
         </div>
       </section>
 

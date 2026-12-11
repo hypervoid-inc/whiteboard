@@ -97,17 +97,20 @@ export class Refused extends Error {
 const DOWN: Refusal = { error: { code: "unavailable", message: "Whiteboard didn't answer.", next: "Try again in a minute." } };
 
 export async function api<T>(method: string, path: string, body?: object, token?: string | null, headers: Record<string, string> = {}): Promise<T> {
+  const sent = body ? JSON.stringify(body) : undefined;
+  // WHY: a small write survives the page closing, so a done held back by Undo still lands; keepalive refuses bodies past 64 KB, so files go without it
   const response = await fetch(`/api/v1${path}`, {
     method,
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
-    ...(body ? { body: JSON.stringify(body) } : {})
+    ...(sent ? { body: sent } : {}),
+    keepalive: method !== "GET" && (sent?.length ?? 0) < 60_000
   }).catch(() => null);
   const said: unknown = response ? await response.json().catch(() => DOWN) : DOWN;
   if (isRefusal(said)) throw new Refused(said.error);
   return said as T;
 }
 
-type Shown = { id: number; text: string; action?: ToastAction };
+type Shown = { id: number; text: string; action?: ToastAction; leaving?: true };
 type Listener = (toasts: Shown[]) => void;
 let toasts: Shown[] = [];
 let next = 1;
@@ -118,15 +121,33 @@ export interface ToastAction {
   run: () => void;
 }
 
-export function toast(text: string, action?: ToastAction) {
+// WHY: a toast can hold an action back until it leaves, so Undo cancels what was never sent; leaving the page sends whatever is still held
+const held = new Map<number, () => void>();
+
+export function toast(text: string, action?: ToastAction, gone?: () => void) {
   const id = next++;
   toasts = [...toasts, { id, text, ...(action ? { action } : {}) }];
+  if (gone) held.set(id, gone);
   for (const listener of listeners) listener(toasts);
+  // WHY: a toast leaves the way it came, a little faster, so it never just vanishes from under the eye
+  setTimeout(() => {
+    toasts = toasts.map((one) => (one.id === id ? { ...one, leaving: true as const } : one));
+    for (const listener of listeners) listener(toasts);
+  }, 5860);
   setTimeout(() => {
     toasts = toasts.filter((one) => one.id !== id);
     for (const listener of listeners) listener(toasts);
+    release(id);
   }, 6000);
 }
+
+function release(id: number) {
+  const run = held.get(id);
+  held.delete(id);
+  run?.();
+}
+
+if (typeof window !== "undefined") addEventListener("pagehide", () => [...held.keys()].forEach(release));
 
 export const said = (error: unknown) => toast(error instanceof Refused ? `${error.message} ${error.next}` : "Something went wrong. Try again.");
 
@@ -136,6 +157,7 @@ export function onToasts(listener: Listener): () => void {
 }
 
 export function dismiss(id: number) {
+  held.delete(id);
   toasts = toasts.filter((one) => one.id !== id);
   for (const listener of listeners) listener(toasts);
 }

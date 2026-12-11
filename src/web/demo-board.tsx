@@ -74,7 +74,7 @@ export function DemoBoard() {
   const go = useCallback<BoardProps["go"]>(
     (to) => {
       if (to.fresh) void newBoard(navigate);
-      else if (to.home) box.current?.closest("section")?.scrollIntoView({ behavior: "smooth" });
+      else if (to.home) box.current?.closest("section")?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
       else if (to.board) toast(MAKE_ONE);
       else if (to.sheet === "share") setSheet("share");
       else if (to.sheet === "connect") toast("Make your own board, then connect an agent from Share.");

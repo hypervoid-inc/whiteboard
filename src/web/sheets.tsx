@@ -1,19 +1,82 @@
-import { useEffect, useState } from "react";
-import { appOf } from "../shared/agents.ts";
-import { LIMITS, type BoardView, type MemberRow, type Role, type Where } from "../shared/contract.ts";
-import { joinMessage } from "../shared/guide.ts";
-import { Face, Icon, LookPicker, Menu, Popover, Segmented, Sheet, SheetHead, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import { useCallback, useEffect, useState } from "react";
+import type { MarkId } from "../shared/agents.ts";
+import { FIELD_TYPES, LEVELS, LIMITS, ROUTINE_URL, type BoardView, type FieldType, type Level, type ListField, type ListRow, type MemberRow, type Role, type Where } from "../shared/contract.ts";
+import { constructLink, joinMessage } from "../shared/guide.ts";
+import { Face, Icon, LookPicker, Menu, Popover, Segmented, Sheet, SheetHead, Swap, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
 import { listName, memberLine, slug, when } from "./words.ts";
 
-const PLACE: Record<Where, string> = { terminal: "An agent in a terminal", chat: "An agent in a chat app", server: "An agent on a server" };
+// WHY: a join code works for 15 minutes, so while it's on screen a fresh one replaces it a minute before it runs out, and a pasted message is never stale
+export function useJoinCode(act: Act, on: boolean, lists: string[] | null = null) {
+  const [made, setMade] = useState<{ scope: string; code: string } | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const scope = lists?.join(",") ?? "";
+  const make = useCallback(
+    (live: () => boolean = () => true) =>
+      act<{ code: string }>("POST", "/agents", { where: "terminal", ...(scope ? { lists: scope.split(",") } : {}) }).then((got) => {
+        if (!live()) return;
+        if (got) setMade({ scope, code: got.code });
+        else setFailed(scope);
+      }),
+    [act, scope]
+  );
+  useEffect(() => {
+    if (!on) return;
+    let live = true;
+    void make(() => live);
+    const fresh = setInterval(() => void make(() => live), (LIMITS.joinMinutes - 1) * 60_000);
+    return () => {
+      live = false;
+      clearInterval(fresh);
+    };
+  }, [on, make]);
+  const code = made?.scope === scope ? made.code : null;
+  return {
+    code,
+    failed: failed === scope && !code,
+    retry: () => {
+      setFailed(null);
+      void make();
+    }
+  };
+}
 
-export function Joins({ view, act }: { view: BoardView; act: Act }) {
+const PLACE: Record<Where, string> = { terminal: "An agent in a terminal", chat: "An agent in a chat app", server: "An agent on a server", cloud: "A cloud agent" };
+
+// WHY: over the board only the first few asks show, so a crowd of agents asking at once never makes the notice taller than the screen; Share lists them all
+export function Joins({ view, act, first = false, most, onMore }: { view: BoardView; act: Act; first?: boolean; most?: number; onMore?: () => void }) {
+  const [allowed, setAllowed] = useState<string | null>(null);
+  const [task, setTask] = useState("");
   const pending = view.members.filter((member) => member.status === "pending");
-  if (!pending.length || view.me.role === "view") return null;
+  const fresh = allowed ? view.members.find((member) => member.id === allowed && member.status === "active") : undefined;
+  if ((!pending.length && !fresh) || view.me.role === "view") return null;
   return (
     <>
-      {pending.map((member) => (
+      {first && fresh && (
+        <form
+          className="w-task w-join"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!task.trim()) return;
+            void act("POST", "/tasks", { title: task.trim().slice(0, LIMITS.title), for: fresh.id }).then((made) => made && (setTask(""), setAllowed(null)));
+          }}
+        >
+          <Face who={fresh} tip={false} />
+          <div className="w-t is-wrap">
+            <strong>{fresh.name} is in. What should it do first?</strong>
+            <input className="w-area" value={task} maxLength={LIMITS.title} placeholder="Its first task" aria-label={`First task for ${fresh.name}`} autoFocus onChange={(event) => setTask(event.target.value)} />
+          </div>
+          <span className="w-pair">
+            <button type="button" className="small ghost" onClick={() => setAllowed(null)}>
+              Later
+            </button>
+            <button type="submit" className="small primary" disabled={!task.trim()}>
+              Give it
+            </button>
+          </span>
+        </form>
+      )}
+      {pending.slice(0, most).map((member) => (
         <div className="w-task w-join" key={member.id}>
           <Face who={member} tip={false} />
           <div className="w-t is-wrap">
@@ -28,12 +91,24 @@ export function Joins({ view, act }: { view: BoardView; act: Act }) {
             <button type="button" className="small" onClick={() => void act("POST", `/joins/${member.id}`, { allow: false })}>
               Refuse
             </button>
-            <button type="button" className="small primary" onClick={() => void act("POST", `/joins/${member.id}`, { allow: true })}>
+            <button type="button" className="small primary" onClick={() => void act("POST", `/joins/${member.id}`, { allow: true }).then((ok) => ok && setAllowed(member.id))}>
               Allow
             </button>
           </span>
         </div>
       ))}
+      {most !== undefined && pending.length > most && onMore && (
+        <div className="w-task w-join is-more">
+          <span className="w-t is-wrap">
+            <strong>{pending.length - most} more {pending.length - most === 1 ? "agent wants" : "agents want"} to join</strong>
+          </span>
+          <span className="w-pair">
+            <button type="button" className="small" onClick={onMore}>
+              See all
+            </button>
+          </span>
+        </div>
+      )}
     </>
   );
 }
@@ -46,104 +121,33 @@ const listItems = (view: BoardView, lists: string[] | null, onChange: (lists: st
   return [{ label: "All lists", on: !lists, keep: true, run: () => onChange(null) }, "line", ...view.lists.map((list) => ({ label: list.name, on: Boolean(lists?.includes(list.id)), keep: true, run: () => toggle(list.id) }))];
 };
 
+// WHY: one message connects any agent, so there is nothing to choose first: the message itself says what to do with a terminal and what to ask for without one
 export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; act: Act; onClose: () => void; guide: () => void }) {
-  const [where, setWhere] = useState<"terminal" | "chat">("terminal");
   const [lists, setLists] = useState<string[] | null>(null);
-  const [made, setMade] = useState<{ scope: string; code: string } | null>(null);
-  const [name, setName] = useState("");
-  const [address, setAddress] = useState<string | null>(null);
-  const [copied, copy] = useCopied();
-  const scope = lists?.join(",") ?? "";
-  const code = made?.scope === scope ? made.code : null;
-
-  useEffect(() => {
-    if (where !== "terminal") return;
-    let live = true;
-    void act<{ code: string }>("POST", "/agents", { where: "terminal", ...(scope ? { lists: scope.split(",") } : {}) }).then((got) => live && got && setMade({ scope, code: got.code }));
-    return () => {
-      live = false;
-    };
-  }, [where, scope, act]);
-
-  const message = code ? joinMessage(location.origin, view.title, code, slug(view.title)) : "";
-  const works = !lists ? "Works on all lists" : `Works on ${lists.map((id) => listName(view, id)).join(", ")}`;
+  const full = view.members.filter((member) => member.kind === "agent").length >= LIMITS.agents;
+  const { code, failed, retry } = useJoinCode(act, !full, lists);
+  const names = lists?.map((id) => listName(view, id)) ?? [];
+  const works = !lists ? "Works on all lists" : names.length > 2 ? `Works on ${names.length} lists` : `Works on ${names.join(" and ")}`;
 
   return (
     <Sheet label="Connect an agent" onClose={onClose}>
       <SheetHead title="Connect an agent" onClose={onClose} />
-      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
-        <Segmented label="Where your agent runs" name="where" value={where} options={[["terminal", "In a terminal"], ["chat", "In Claude or ChatGPT"]]} onChange={setWhere} />
-        <span className="w-grow" />
-        {view.lists.length > 1 && !address && (
-          <Menu
-            label="Lists this agent works on"
-            className="w-tag"
-            align="right"
-            items={listItems(view, lists, setLists)}
-            button={
-              <>
-                {works}
-                <Icon name="down" size={16} />
-              </>
-            }
-          />
-        )}
-      </div>
-
-      {where === "terminal" ? (
-        <div className="w-code is-sunk">
-          <header>
-            <span>Paste this into any agent that can run commands</span>
-            <button type="button" className="small" disabled={!code} onClick={() => copy(message)}>
-              {copied ? "Copied" : "Copy"}
-            </button>
-          </header>
-          <pre className="is-prose">
-            {code
-              ? message.split("\n").map((line, index) =>
-                  line.startsWith("(umask") ? (
-                    <code className="w-cmd" key={index}>
-                      {line}
-                    </code>
-                  ) : (
-                    `${line}\n`
-                  )
-                )
-              : "Making a code…"}
-          </pre>
-        </div>
-      ) : address ? (
-        <>
-          <div className="w-code is-sunk">
-            <header>
-              <span>Add this as a connector address, with no sign-in</span>
-              <button type="button" className="small" onClick={() => copy(address)}>
-                {copied ? "Copied" : "Copy"}
-              </button>
-            </header>
-            <pre className="is-prose">{address}</pre>
-          </div>
-          <p className="w-meta">This address is the agent's key and is shown once. Anyone who has it can work as this agent. Take it back any time by removing the agent in Share.</p>
-        </>
-      ) : (
-        <form
-          style={{ display: "flex", flexDirection: "column", gap: 12 }}
-          onSubmit={(event) => {
-            event.preventDefault();
-            void act<{ key: string }>("POST", "/agents", { where: "chat", name: name.trim() || "Agent", ...(lists ? { lists } : {}) }).then((got) => got && setAddress(`${location.origin}/mcp?key=${got.key}`));
-          }}
-        >
-          <p className="w-dim">Chat apps take a connector address and nothing else, so the address carries the key. You're adding the agent yourself, so it's allowed straight away.</p>
-          <label className="w-field">
-            <input className="w-bare" value={name} maxLength={LIMITS.name} placeholder="What to call it, like Reviewer" aria-label="Agent name" autoFocus onChange={(event) => setName(event.target.value)} />
-            <button type="submit" className="small primary">
-              Make an address
-            </button>
-          </label>
-        </form>
+      {view.lists.length > 1 && (
+        <Menu
+          label="Lists this agent works on"
+          className="w-tag"
+          items={listItems(view, lists, setLists)}
+          button={
+            <>
+              {works}
+              <Icon name="down" size={16} />
+            </>
+          }
+        />
       )}
+      {full ? <p className="w-dim">A board can have up to {LIMITS.agents} agents. Remove one in Share to connect another.</p> : <JoinBox view={view} code={code} failed={failed} retry={retry} primary />}
 
-      <Joins view={view} act={act} />
+      <Joins view={view} act={act} first />
 
       <a
         className="w-row is-link"
@@ -155,12 +159,143 @@ export function ConnectSheet({ view, act, onClose, guide }: { view: BoardView; a
       >
         <span className="w-t">
           <strong>Other ways to connect</strong>
-          <span>A key for your own code, plain HTTP, or the board as Markdown</span>
+          <span>For chat apps or your own code</span>
         </span>
         <span className="w-dim" style={{ display: "flex" }}>
           <Icon name="right" />
         </span>
       </a>
+    </Sheet>
+  );
+}
+
+// WHY: the message to paste into any agent, with its one command set apart so it reads as the thing to run; Construct Computer takes it in one press, through sign-in
+export function JoinBox({ view, code, failed, retry, primary = false }: { view: BoardView; code: string | null; failed: boolean; retry: () => void; primary?: boolean }) {
+  const [copied, copy] = useCopied();
+  const message = code ? joinMessage(location.origin, view.title, code, slug(view.title)) : "";
+  return (
+    <>
+      <div className="w-handoff">
+        <Face who={CONSTRUCT} size="lg" tip={false} />
+        <strong className="w-handoff-name">Construct Computer</strong>
+        <a className={`button small${primary ? " primary" : ""}`} href={code ? constructLink(message) : undefined} aria-disabled={!code} aria-label="Open in Construct Computer" target="_blank" rel="noopener noreferrer">
+          Open
+        </a>
+      </div>
+      <div className="w-code is-sunk">
+        <header>
+          <span>Or paste this into any agent</span>
+          {failed ? (
+            <button type="button" className="small" onClick={retry}>
+              Try again
+            </button>
+          ) : (
+            <button type="button" className="small" disabled={!code} onClick={() => copy(message)}>
+              <Swap done={copied} label="Copy" doneLabel="Copied" />
+            </button>
+          )}
+        </header>
+        <pre className="is-prose">
+          {code
+            ? message.split("\n").map((line, index) =>
+                line.startsWith("(umask") ? (
+                  <code className="w-cmd" key={index}>
+                    {line}
+                  </code>
+                ) : (
+                  `${line}\n`
+                )
+              )
+            : failed
+              ? "Couldn't make the message."
+              : "Making the message…"}
+        </pre>
+      </div>
+    </>
+  );
+}
+
+const CONSTRUCT = { kind: "agent" as const, name: "Construct Computer", look: { tint: "sea" as const, eyes: "dot" as const, mouth: "flat" as const }, mark: "construct" as const };
+
+// WHY: an agent's own page puts everything about it in one place: what it is, how it wakes, what it works on, a new key or a reconnect, and disconnecting it
+export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardView; member: MemberRow; act: Act; ask: (asking: Asking) => void; onClose: () => void }) {
+  const [hooking, setHooking] = useState(false);
+  const [key, setKey] = useState<string | null>(null);
+  const [code, setCode] = useState<string | null>(null);
+  const [copied, copy] = useCopied();
+  const path = `/members/${member.id}`;
+  const manage = view.me.role === "manage";
+  const chat = member.where === "chat";
+  const again = code ? joinMessage(location.origin, view.title, code, slug(view.title)) : "";
+  return (
+    <Sheet label={member.name} onClose={onClose}>
+      <SheetHead title={member.name} onClose={onClose} />
+      <div className="w-row">
+        <Face who={member} size="lg" live={member.live} tip={false} />
+        <span className="w-t">
+          <strong>{member.client ?? "An agent"}{member.host ? ` on ${member.host}` : ""}</strong>
+          <span>{memberLine(member, view)}</span>
+        </span>
+      </div>
+      {manage && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          {view.lists.length > 1 && <Menu label="Lists it works on" className="small" items={listItems(view, member.lists, (lists) => void act("PATCH", path, { lists: lists ?? [] }))} button="Lists" />}
+          <Menu
+            label="What it can do"
+            className="small"
+            items={[
+              { label: "Can do tasks", on: member.role !== "view", run: () => void act("PATCH", path, { role: "do" }) },
+              { label: "Can only offer tasks", on: member.role === "view", run: () => void act("PATCH", path, { role: "view" }) }
+            ]}
+            button={member.role === "view" ? "Offers tasks" : "Does tasks"}
+          />
+          <button type="button" className="small" onClick={() => setHooking(!hooking)}>
+            {member.hook ? "Change how it wakes" : "Wake it by webhook"}
+          </button>
+          {chat ? (
+            <button type="button" className="small" onClick={() => ask({ title: `New address for ${member.name}?`, text: "The old address stops working right away. Paste the new one into the chat app's connector.", yes: "Make a new address", run: () => void act<{ key: string }>("POST", `${path}/key`).then((got) => got && setKey(`${location.origin}/mcp?key=${got.key}`)) })}>
+              New address
+            </button>
+          ) : (
+            <button type="button" className="small" onClick={() => void act<{ code: string }>("POST", "/agents", { again: member.id }).then((got) => got && setCode(got.code))}>
+              Reconnect
+            </button>
+          )}
+        </div>
+      )}
+      {hooking && <HookForm member={member} path={path} act={act} onDone={() => setHooking(false)} />}
+      {key && (
+        <div className="w-code is-sunk">
+          <header>
+            <span>Its new address, shown once</span>
+            <button type="button" className="small" onClick={() => copy(key)}>
+              <Swap done={copied} label="Copy" doneLabel="Copied" />
+            </button>
+          </header>
+          <pre className="is-prose">{key}</pre>
+        </div>
+      )}
+      {code && (
+        <div className="w-code is-sunk">
+          <header>
+            <span>Paste this into {member.name}, wherever it runs now</span>
+            <button type="button" className="small" onClick={() => copy(again)}>
+              <Swap done={copied} label="Copy" doneLabel="Copied" />
+            </button>
+          </header>
+          <pre className="is-prose">{again}</pre>
+        </div>
+      )}
+      {manage && (
+        <button
+          type="button"
+          className="ghost is-danger"
+          style={{ alignSelf: "flex-start" }}
+          onClick={() => ask({ title: `Disconnect ${member.name}?`, text: "It loses access right away, and the tasks it was working on go back to Up next.", yes: "Disconnect", run: () => void act("DELETE", path).then(onClose) })}
+        >
+          Disconnect
+        </button>
+      )}
     </Sheet>
   );
 }
@@ -173,32 +308,99 @@ const LASTS: [number, string][] = [
   [30, "Link lasts 30 days"]
 ];
 
+// WHY: a webhook's secret exists in the clear only in this answer, so it is shown here once to hand to the agent; a routine brings its own token instead
+function HookForm({ member, path, act, onDone }: { member: MemberRow; path: string; act: Act; onDone: () => void }) {
+  const [url, setUrl] = useState(member.hook && !member.hook.agentSet ? member.hook.url : "");
+  const [token, setToken] = useState("");
+  const [secret, setSecret] = useState<string | null>(null);
+  const [copied, copy] = useCopied();
+  const routine = ROUTINE_URL.test(url.trim());
+  if (secret)
+    return (
+      <div className="w-hook">
+        <div className="w-code is-sunk">
+          <header>
+            <span>Webhook secret, shown only once</span>
+            <button type="button" className="small" onClick={() => copy(secret)}>
+              <Swap done={copied} label="Copy" doneLabel="Copied" />
+            </button>
+          </header>
+          <pre>{secret}</pre>
+        </div>
+        <div className="w-hook-do">
+          <button type="button" className="small primary" onClick={onDone}>
+            Done
+          </button>
+        </div>
+      </div>
+    );
+  return (
+    <form
+      className="w-hook"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void act<{ secret?: string }>("PATCH", path, { hook: url.trim(), ...(routine ? { token: token.trim() } : {}) }).then((got) => {
+          if (got?.secret) setSecret(got.secret);
+          else if (got) onDone();
+        });
+      }}
+    >
+      <input className="w-area" type="url" inputMode="url" autoFocus autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="https://" aria-label="Webhook or routine address" value={url} onChange={(event) => setUrl(event.target.value)} />
+      {routine && <input className="w-area" type="password" autoComplete="off" placeholder="Routine token" aria-label="Routine token" value={token} onChange={(event) => setToken(event.target.value)} />}
+      <div className="w-hook-do">
+        <button type="button" className="small ghost" onClick={onDone}>
+          Cancel
+        </button>
+        <button type="submit" className="small primary" disabled={!url.trim() || (routine && !token.trim())}>
+          Save
+        </button>
+      </div>
+    </form>
+  );
+}
+
 function Member({ member, view, act, ask }: { member: MemberRow; view: BoardView; act: Act; ask: (asking: Asking) => void }) {
   const [naming, setNaming] = useState(false);
+  const [hooking, setHooking] = useState(false);
+  const [page, setPage] = useState(false);
   const manage = view.me.role === "manage";
   const mine = Boolean(member.you) || manage;
   const path = `/members/${member.id}`;
-  const known = member.kind === "agent" ? appOf(member.client)?.mark : undefined;
   const items: (MenuItem | "line")[] = [
+    ...(member.kind === "agent" ? [{ label: "Its page", run: () => setPage(true) }] : []),
     { label: "Rename", run: () => setNaming(true) },
     ...(manage && member.kind === "person" && !member.you ? (["line", ...ROLES.map((role) => ({ label: ROLE[role], on: member.role === role, run: () => void act("PATCH", path, { role }) }))] as (MenuItem | "line")[]) : []),
+    ...(manage && member.kind === "agent"
+      ? ([
+          "line",
+          { label: "Can do tasks", on: member.role !== "view", run: () => void act("PATCH", path, { role: "do" }) },
+          { label: "Can only offer tasks", on: member.role === "view", run: () => void act("PATCH", path, { role: "view" }) }
+        ] as (MenuItem | "line")[])
+      : []),
     ...(manage && member.kind === "agent" && view.lists.length > 1 ? (["line", ...listItems(view, member.lists, (lists) => void act("PATCH", path, { lists: lists ?? [] }))] as (MenuItem | "line")[]) : []),
+    ...(manage && member.kind === "agent"
+      ? ([
+          "line",
+          { label: member.hook ? "Change how it wakes" : "Wake it by webhook", run: () => setHooking(true) },
+          ...(member.hook ? [{ label: "Stop waking it", run: () => ask({ title: `Stop waking ${member.name}?`, text: "The board stops calling its address. The agent stays on the board.", yes: "Stop", run: () => void act("PATCH", path, { hook: "" }) }) }] : [])
+        ] as (MenuItem | "line")[])
+      : []),
     ...(manage && !member.you
       ? ([
           "line",
           {
             label: "Remove",
             danger: true,
-            run: () => ask({ title: `Remove ${member.name}?`, text: member.kind === "agent" ? "Its key stops working at once, and what it holds goes back to Up next." : "Their link stops working at once, and so do links they made that nobody has used.", yes: "Remove", run: () => void act("DELETE", path) })
+            run: () => ask({ title: `Remove ${member.name}?`, text: member.kind === "agent" ? "It loses access right away, and the tasks it was working on go back to Up next." : "Their link stops working right away, and so do any invite links they made that nobody has used yet.", yes: "Remove", run: () => void act("DELETE", path) })
           }
         ] as (MenuItem | "line")[])
       : [])
   ];
   return (
-    <div className="w-row">
+    <div className="w-row w-member">
       {mine ? (
         <Popover label={`Change ${member.you ? "your" : `${member.name}'s`} face`} className="w-face-button" tip="Change face" button={<Face who={member} size="lg" live={member.kind === "agent" && member.live} tip={false} />}>
-          {() => <LookPicker look={member.look} kind={member.kind} onChange={(look) => void act("PATCH", path, { look })} {...(known ? { logo: { mark: known, name: member.client ?? "its app", on: Boolean(member.mark), set: (on: boolean) => void act("PATCH", path, { mark: on ? "auto" : "off" }) } } : {})} />}
+          {() => <LookPicker look={member.look} kind={member.kind} onChange={(look) => void act("PATCH", path, { look })} {...(manage && member.kind === "agent" ? { apps: { mark: member.mark, pick: (mark: MarkId | "off") => void act("PATCH", path, { mark }) } } : {})} />}
         </Popover>
       ) : (
         <Face who={member} size="lg" live={member.kind === "agent" && member.live} tip={false} />
@@ -223,9 +425,121 @@ function Member({ member, view, act, ask }: { member: MemberRow; view: BoardView
           <strong>{member.name}</strong>
         )}
         <span>{memberLine(member, view)}</span>
+        {hooking && <HookForm member={member} path={path} act={act} onDone={() => setHooking(false)} />}
       </span>
-      {mine && !naming && <Menu label={`More for ${member.name}`} className="icon ghost" align="right" items={items} button={<Icon name="dots" />} />}
+      {page && <AgentSheet view={view} member={member} act={act} ask={ask} onClose={() => setPage(false)} />}
+      {mine && !naming && !hooking && <Menu label={`More for ${member.name}`} className="icon ghost" align="right" items={items} button={<Icon name="dots" />} />}
     </div>
+  );
+}
+
+const LEVEL_NAMES: Record<Level, string> = { none: "Can't see it", view: "Can view", comment: "Can comment", do: "Can do tasks", manage: "Can manage" };
+const FIELD_NAMES: Record<FieldType, string> = { text: "Text", number: "Number", yes: "Yes or no", date: "Date", choice: "Choice" };
+
+// WHY: a list is shared the way a document is: who can see it and what each person or agent may do there, with the fields its tasks carry, in one place
+export function ListSheet({ view, list, act, onClose }: { view: BoardView; list: ListRow; act: Act; onClose: () => void }) {
+  const [name, setName] = useState("");
+  const [type, setType] = useState<FieldType>("text");
+  const [options, setOptions] = useState("");
+  const [required, setRequired] = useState(false);
+  const fields = list.fields ?? [];
+  const grants = new Map((list.grants ?? []).map((grant) => [grant.member, grant.level]));
+  const saveFields = (next: ListField[]) => void act("PATCH", `/lists/${list.id}`, { fields: next });
+  const addField = () => {
+    const picked = options.split(",").map((one) => one.trim()).filter(Boolean);
+    if (!name.trim() || (type === "choice" && picked.length < 2)) return;
+    saveFields([...fields, { name: name.trim(), type, ...(type === "choice" ? { options: picked } : {}), ...(required ? { required: true as const } : {}) }]);
+    setName("");
+    setOptions("");
+    setRequired(false);
+  };
+  const base = (member: MemberRow): Level => (list.private ? (member.kind === "person" && member.role === "manage" ? "manage" : "none") : member.role === "manage" ? "manage" : member.role === "do" ? "do" : "view");
+  return (
+    <Sheet label={list.name} onClose={onClose}>
+      <SheetHead title={list.name} onClose={onClose} />
+      <Segmented label="Who sees this list" name="private" value={list.private ? "private" : "board"} options={[["board", "Everyone on the board"], ["private", "Only those it's shared with"]]} onChange={(next) => void act("PATCH", `/lists/${list.id}`, { private: next === "private" })} />
+      <div>
+        {view.members
+          .filter((member) => member.status === "active")
+          .map((member) => {
+            const level = grants.get(member.id) ?? base(member);
+            return (
+              <div className="w-row" key={member.id}>
+                <Face who={member} size="lg" tip={false} />
+                <span className="w-t">
+                  <strong>{member.you ? `${member.name}, you` : member.name}</strong>
+                  <span>{grants.has(member.id) ? "Set for this list" : "Same as on the board"}</span>
+                </span>
+                {!member.you && (
+                  <Menu
+                    label={`What ${member.name} can do on ${list.name}`}
+                    className="small"
+                    align="right"
+                    items={[
+                      { label: `Same as on the board (${LEVEL_NAMES[base(member)].toLowerCase()})`, on: !grants.has(member.id), run: () => void act("POST", `/lists/${list.id}/share`, { member: member.id, level: "default" }) },
+                      "line",
+                      ...LEVELS.map((one) => ({ label: LEVEL_NAMES[one], on: grants.get(member.id) === one, run: () => void act("POST", `/lists/${list.id}/share`, { member: member.id, level: one }) }))
+                    ]}
+                    button={
+                      <>
+                        {LEVEL_NAMES[level]}
+                        <Icon name="down" size={16} />
+                      </>
+                    }
+                  />
+                )}
+              </div>
+            );
+          })}
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <h3 className="w-group">
+          <b>Fields</b>
+          {fields.length}
+        </h3>
+        {fields.map((field) => (
+          <div className="w-row" key={field.name}>
+            <span className="w-t">
+              <strong>{field.name}</strong>
+              <span>
+                {FIELD_NAMES[field.type]}
+                {field.options ? `: ${field.options.join(", ")}` : ""}
+                {field.required ? ". Required before done" : ""}
+              </span>
+            </span>
+            <button type="button" className="icon ghost" aria-label={`Remove the field ${field.name}`} onClick={() => saveFields(fields.filter((one) => one.name !== field.name))}>
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+        ))}
+        {fields.length < LIMITS.fields && (
+          <form
+            className="w-field-add"
+            onSubmit={(event) => {
+              event.preventDefault();
+              addField();
+            }}
+          >
+            <input className="w-area" placeholder="Field name" aria-label="Field name" maxLength={40} value={name} onChange={(event) => setName(event.target.value)} />
+            <select className="w-area" aria-label="Kind of field" value={type} onChange={(event) => setType(event.target.value as FieldType)}>
+              {FIELD_TYPES.map((one) => (
+                <option key={one} value={one}>
+                  {FIELD_NAMES[one]}
+                </option>
+              ))}
+            </select>
+            {type === "choice" && <input className="w-area" placeholder="Options, separated by commas" aria-label="Options" value={options} onChange={(event) => setOptions(event.target.value)} />}
+            <label className="w-check-line">
+              <input type="checkbox" checked={required} onChange={(event) => setRequired(event.target.checked)} />
+              Required before done
+            </label>
+            <button type="submit" className="small" disabled={!name.trim()}>
+              Add field
+            </button>
+          </form>
+        )}
+      </div>
+    </Sheet>
   );
 }
 
@@ -267,7 +581,7 @@ export function ShareSheet({ view, act, ask, onClose, connect }: { view: BoardVi
             />
             <span className="w-grow" />
             <button type="button" className={view.members.some((member) => member.status === "pending") ? "w-copy" : "primary w-copy"} onClick={() => void act<{ code: string }>("POST", "/invites", { role, days }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`))}>
-              {copied ? "Copied" : "Copy a new link"}
+              <Swap done={copied} label="Copy a new link" doneLabel="Copied" />
             </button>
           </div>
           <p className="w-meta">
@@ -275,9 +589,9 @@ export function ShareSheet({ view, act, ask, onClose, connect }: { view: BoardVi
             {view.invites > 0 && (
               <>
                 {" "}
-                {view.invites === 1 ? "1 link hasn't" : `${view.invites} links haven't`} been used yet.{" "}
+                {view.invites === 1 ? "1 invite link hasn't" : `${view.invites} invite links haven't`} been used yet.{" "}
                 <button type="button" className="w-inline" onClick={() => void act("POST", "/invites/clear")}>
-                  Take {view.invites === 1 ? "it" : "them"} back
+                  Cancel {view.invites === 1 ? "it" : "them"}
                 </button>
               </>
             )}

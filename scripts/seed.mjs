@@ -2,37 +2,59 @@
 // Usage: pnpm seed [origin]
 const origin = process.argv[2] ?? "http://localhost:5183";
 
+function stop(message) {
+  console.error(`\n${message}\n`);
+  process.exit(1);
+}
+
+async function reach(path, init) {
+  try {
+    return await fetch(`${origin}/api/v1${path}`, init);
+  } catch {
+    return stop(`No dev server answers at ${origin}. Start it with pnpm dev, then run pnpm seed again.`);
+  }
+}
+
+// WHY: a seed that half works leaves a board that looks broken, so any refusal stops it and says which call and why
 async function call(path, { token, body, method, person } = {}) {
-  const response = await fetch(`${origin}/api/v1${path}`, {
+  const response = await reach(path, {
     method: method ?? (body ? "POST" : "GET"),
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { "Content-Type": "application/json" } : {}), ...(person ? { "X-Whiteboard-Person": "1", "Sec-Fetch-Site": "same-origin" } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {})
   });
   const text = await response.text();
+  let said;
   try {
-    return JSON.parse(text);
+    said = JSON.parse(text);
   } catch {
     return text.trim();
   }
+  if (said?.error) stop(`${path} was refused: ${said.error.message} ${said.error.next}`);
+  return said;
 }
 
 const made = await call("/boards", { body: { title: "Pricing page launch", name: "Ines Okafor" }, person: true });
-if (!made.id) throw new Error(`Couldn't make a board at ${origin}: ${JSON.stringify(made)}`);
+if (!made.id) stop(`Couldn't make a board at ${origin}: ${JSON.stringify(made)}`);
 const ines = `wbp_${made.id}_${made.secret}`;
 const lists = {};
 for (const name of ["Site", "Copy", "Billing"]) lists[name] = (await call("/lists", { token: ines, body: { name } })).id;
 
-async function agent(name, where, only) {
-  if (where === "chat") return (await call("/agents", { token: ines, body: { where, name, ...(only ? { lists: only } : {}) } })).key;
+// WHY: each agent says what app it is, as real ones do when they join, so the board shows that app's mark
+async function agent(name, where, only, app) {
+  if (where === "chat") {
+    const { key } = await call("/agents", { token: ines, body: { where, name, ...(only ? { lists: only } : {}) } });
+    await call("/me", { token: key, body: { agent: app }, method: "PATCH" });
+    return key;
+  }
   const { code } = await call("/agents", { token: ines, body: { where, ...(only ? { lists: only } : {}) } });
-  const key = await (await fetch(`${origin}/api/v1/join`, { method: "POST", body: new URLSearchParams({ code, name, host: "ines-mbp" }) })).text();
+  const key = await (await reach("/join", { method: "POST", body: new URLSearchParams({ code, name, host: "ines-mbp", agent: app }) })).text();
   const board = await call("/board", { token: ines });
   await call(`/joins/${board.members.find((member) => member.name === name).id}`, { token: ines, body: { allow: true } });
   return key.trim();
 }
 
-const builder = await agent("Builder", "terminal", [lists.Site, lists.Billing]);
-const reviewer = await agent("Reviewer", "chat", [lists.Copy]);
+const builder = await agent("Builder", "terminal", [lists.Site, lists.Billing], "Claude Code");
+const reviewer = await agent("Reviewer", "chat", [lists.Copy], "Construct Computer");
 const invite = await call("/invites", { token: ines, body: { role: "do", days: 7 } });
 const kofiIn = await call("/invite", { body: { code: `${made.id}.${invite.code}`, name: "Kofi Brandt" } });
 const kofi = `wbp_${made.id}_${kofiIn.secret}`;
@@ -58,4 +80,4 @@ await call("/tasks/take", { token: builder, body: { id: discount.id } });
 await call(`/tasks/${discount.id}/ask`, { token: builder, body: { question: "15% like most of the field, or 20%?", choices: ["15%", "20%"], recommend: "15%, it matches what people expect" } });
 await call(`/tasks/${old.id}/decide`, { token: ines, body: { answer: "done", text: "Picked the second headline." } });
 
-console.log(`\nBoard ready. Open it as Ines:\n  ${origin}/b/${made.id}#${made.secret}\n\nAs Kofi, in another browser profile:\n  ${origin}/b/${made.id}#${kofiIn.secret}\n\nBuilder's key, for calling the API by hand:\n  ${builder}\n`);
+console.log(`\nBoard ready. Open it as Ines:\n  ${origin}/b/${made.id}#${made.secret}\n\nAs Kofi, in another browser profile:\n  ${origin}/b/${made.id}#${kofiIn.secret}\n\nFor calling the API by hand, Builder's key and Ines's token:\n  ${builder}\n  ${ines}\n`);

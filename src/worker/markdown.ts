@@ -1,5 +1,5 @@
-import { GUIDE_VERSION, PEOPLE, UNNAMED, isClosed, type BoardView, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
-import { NOTE } from "./agent-view.ts";
+import { GUIDE_VERSION, PEOPLE, UNNAMED, isClosed, needsPerson, type BoardView, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
+import { NOTE } from "../shared/guide.ts";
 
 const by = (who: Who | undefined) => (who ? `${who.name}, ${who.kind === "agent" ? "an agent" : "a person"}` : "someone");
 const quote = (title: string) => `"${title.replaceAll('"', "'")}"`;
@@ -7,7 +7,7 @@ const left = (until: number | undefined) => (until ? Math.max(0, Math.round((unt
 
 function row(task: TaskRow, lists: Record<string, string>): string[] {
   const facts = [`Added by ${by(task.addedBy)}`];
-  if (task.okBy && task.addedBy.kind === "agent") facts.push(`OK'd by ${task.okBy.name}`);
+  if (task.okBy && task.addedBy.kind === "agent") facts.push(`${task.okBy.name} said OK`);
   if (task.need === "ok") facts.push("Waits for a person's OK");
   if (task.state === "working" && task.holder) facts.push(task.leaseUntil ? `Held by ${task.holder.name}, lease has ${left(task.leaseUntil)} seconds left` : `Held by ${task.holder.name}`);
   if (task.state === "blocked") facts.push(`Starts after ${task.blockedBy.join(", ")}`);
@@ -30,7 +30,7 @@ export function boardMarkdown(view: BoardView, origin: string): string {
   const section = (title: string, tasks: TaskRow[]) => (tasks.length ? [`## ${title}`, ...tasks.flatMap((task) => row(task, lists)), ""] : []);
   const mine = live.filter((task) => task.holder?.id === view.me.id || task.for?.id === view.me.id);
   const ready = live.filter((task) => task.ready && !mine.includes(task));
-  const waiting = top.filter((task) => task.state === "needs-person" || task.need === "ok");
+  const waiting = view.tasks.filter(needsPerson);
   const out = [`# ${view.title}`, ""];
   if (agent) {
     const works = view.me.lists ? view.me.lists.map((id) => lists[id] ?? id).join(" and ") : "every list";
@@ -39,11 +39,11 @@ export function boardMarkdown(view: BoardView, origin: string): string {
     out.push("## Next");
     const first = ready[0] ?? mine.find((task) => task.ready);
     if (first) out.push(`- Take one: wb_task_take { "id": "${first.id}" }`);
-    out.push(`- Nothing for you: wb_task_wait { "since": "evt_${view.cursor}" }`, `- The guide: ${origin}/skill.md (version ${GUIDE_VERSION})`, "");
+    out.push(`- ${first || mine.length ? "Then wait" : "Nothing for you yet, so wait"}: wb_task_wait { "since": "evt_${view.cursor}" }`, `- The guide: ${origin}/skill.md (version ${GUIDE_VERSION})`, "");
     out.push(...section("Yours", mine), ...section("Ready to take", ready), ...section("Waiting on a person", waiting));
   } else {
     out.push(`You are ${view.me.name}, a person on this board.`, "");
-    out.push(...section("Needs you", waiting), ...section("Working", live.filter((task) => task.state === "working")), ...section("Up next", live.filter((task) => (task.state === "open" || task.state === "blocked") && task.need !== "ok")));
+    out.push(...section("Needs you", waiting), ...section("Working", live.filter((task) => task.state === "working")), ...section("Up next", live.filter((task) => (task.state === "open" || task.state === "blocked") && !needsPerson(task))));
   }
   const closed = top.filter((task) => isClosed(task.state));
   if (closed.length) {

@@ -1,4 +1,4 @@
-import type { Code, Refusal } from "../shared/contract.ts";
+import { cut, type Code, type Refusal } from "../shared/contract.ts";
 
 export class Refused extends Error {
   constructor(
@@ -43,6 +43,14 @@ export function flag(args: Args, key: string): boolean {
   return value === true || value === "true" || value === "1" || value === 1;
 }
 
+// WHY: a filter sent as "yes" must not quietly read as no filter at all
+export function bool(args: Args, key: string): boolean {
+  const value = args[key];
+  if (value === undefined || value === null || value === "" || value === false || value === "false" || value === "0" || value === 0) return false;
+  if (value === true || value === "true" || value === "1" || value === 1) return true;
+  return refuse("invalid", `${key} takes true or false.`, `Send ${key} as true, or leave it out.`);
+}
+
 export function count(args: Args, key: string): number | undefined {
   const value = args[key];
   if (value === undefined || value === null || value === "") return undefined;
@@ -62,21 +70,16 @@ export function strings(args: Args, key: string, most: number): string[] {
 
 export function plain(value: unknown, most: number): string {
   if (typeof value !== "string") return "";
-  return value
+  const clean = value
     .normalize("NFKC")
     .replace(/[^\p{L}\p{N} ._'-]/gu, "")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, most)
     .trim();
+  return cut(clean, most).trim();
 }
 
 export function oneLine(value: unknown, most: number): string {
   if (typeof value !== "string") return "";
-  return value
-    .replace(/\p{Cc}/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, most)
-    .trim();
+  const clean = value.replace(/\p{Cc}/gu, " ").replace(/\s+/g, " ").trim();
+  return cut(clean, most).trim();
 }

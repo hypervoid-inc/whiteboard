@@ -1,4 +1,4 @@
-import { isRefusal, type Refusal } from "../shared/contract.ts";
+import { LIMITS, isRefusal, type Refusal } from "../shared/contract.ts";
 
 const POLL_MS = 5_000;
 
@@ -8,7 +8,12 @@ export interface Since {
   stop: boolean;
   idle?: true;
   waiting_for_allow?: true;
+  waiting_on_person?: string[];
+  blocked?: string[];
+  waiting?: number;
 }
+
+const list = (ids: string[]) => (ids.length > 1 ? `${ids.slice(0, -1).join(", ")} and ${ids.at(-1)}` : ids[0]!);
 
 export interface WaitDeps {
   since: (after: string | undefined) => Promise<Since | Refusal>;
@@ -30,7 +35,8 @@ function heard(socket: WebSocket, ms: number, stop?: AbortSignal): Promise<"poin
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const settled = (said: Since | Refusal) => isRefusal(said) || said.events.length > 0 || said.stop;
+// WHY: a pause is answered by its own event, so a wait during one holds like any other instead of returning at once and being called again in a loop
+const settled = (said: Since | Refusal) => isRefusal(said) || said.events.length > 0;
 
 // WHY: the board hibernates while an agent waits on its socket, so an idle wait costs nothing; a pointer only says something landed, and the answer always comes from one more read
 export async function waitFor(deps: WaitDeps, after: string | undefined, seconds: number, stop?: AbortSignal): Promise<Since | Refusal> {
@@ -68,7 +74,10 @@ export const waitAnswer = (said: Since | Refusal) => {
     nothing_yet: true,
     since: said.since,
     stop: said.stop,
+    ...(said.waiting ? { waiting: said.waiting } : {}),
     ...(said.waiting_for_allow ? { waiting_for_allow: true, now: "No person has allowed you on this board yet. Wait again: the answer comes as soon as they do." } : {}),
-    ...(said.idle ? { idle: true, now: "You hold nothing and nothing is ready for you. You can end your loop here: your person can start you again, and anything for you will wait on the board." } : {})
+    ...(said.idle ? { idle: true, now: "You hold nothing and nothing is ready for you. You can end your loop here: your person can start you again, and anything for you will wait on the board." } : {}),
+    ...(said.waiting_on_person ? { waiting_on_person: said.waiting_on_person, now: `${list(said.waiting_on_person)} ${said.waiting_on_person.length > 1 ? "wait" : "waits"} on a person. Their answer comes here, and the task is yours again with a ${LIMITS.leaseSeconds / 60} minute lease. You can end your turn and wait again later.` } : {}),
+    ...(said.blocked && !said.waiting_on_person ? { blocked: said.blocked, now: `${list(said.blocked)} ${said.blocked.length > 1 ? "are" : "is"} for you and ${said.blocked.length > 1 ? "start" : "starts"} after other tasks. Wait again: the answer comes when ${said.blocked.length > 1 ? "one is" : "it is"} ready.` } : {})
   };
 };

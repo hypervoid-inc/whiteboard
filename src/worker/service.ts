@@ -1,12 +1,11 @@
-import { KEY_PREFIX, KEY_SHAPE, LIMITS, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { BODY_BYTES, BODY_MB, KEY_PREFIX, KEY_SHAPE, LIMITS, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type ListField, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { appOfUserAgent } from "../shared/agents.ts";
 import { agentBoard, agentFind, agentRead } from "./agent-view.ts";
 import { boardId } from "./ids.ts";
-import { count, isRecord, oneLine, refusal, type Args } from "./input.ts";
+import { Refused, count, isRecord, oneLine, refusal, type Args } from "./input.ts";
 import { waitAnswer, waitFor, type Since } from "./wait.ts";
 
 const HOUR = 60 * 60_000;
-const BODY_LIMIT = 262_144;
 
 export const NO_KEY = refusal("not_allowed", "That call needs your key.", "Send it as the header Authorization: Bearer, read from its file by a command.");
 
@@ -44,8 +43,8 @@ const network = (ip: string | null) => (!ip ? "local" : ip.includes(":") ? ip.sp
 export function shaped(token: string, op: string, result: unknown): unknown {
   if (!isAgent(token) || isRefusal(result)) return result;
   if (op === "view") return agentBoard(result as BoardView);
-  if (op === "find") return agentFind(result as { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number });
-  if (op === "read") return agentRead(result as TaskDetail & { lists: Record<string, string> });
+  if (op === "find") return agentFind(result as { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number; waiting?: number });
+  if (op === "read") return agentRead(result as TaskDetail & { lists: Record<string, string>; waiting?: number; fields?: ListField[] });
   return result;
 }
 
@@ -70,9 +69,10 @@ export async function input(request: Request): Promise<Args | Refusal> {
   const out: Args = {};
   for (const [key, value] of new URL(request.url).searchParams) put(out, key, value);
   if (request.method === "GET" || request.method === "HEAD") return out;
-  if (Number(request.headers.get("content-length") ?? 0) > BODY_LIMIT) return refusal("invalid", "That's more than 256 KB.", "Send less.");
+  const tooBig = refusal("invalid", `That's more than ${BODY_MB} MB.`, `Send files of up to ${LIMITS.fileBytes / 1_000_000} MB each, ${LIMITS.filesPerPost} a post.`);
+  if (Number(request.headers.get("content-length") ?? 0) > BODY_BYTES) return tooBig;
   const raw = new TextDecoder().decode(await request.arrayBuffer());
-  if (raw.length > BODY_LIMIT) return refusal("invalid", "That's more than 256 KB.", "Send less.");
+  if (raw.length > BODY_BYTES) return tooBig;
   if (!raw.trim()) return out;
   if ((request.headers.get("content-type") ?? "").includes("json") || raw.trimStart().startsWith("{")) {
     try {
@@ -92,7 +92,7 @@ export const saidApp = (request: Request, args: Args): unknown => args.agent ?? 
 
 export async function newBoard(request: Request, ctx: ExecutionContext, args: Args, person: boolean): Promise<unknown> {
   const origin = new URL(request.url).origin;
-  if (revokeElsewhere(ctx, args, null)) return refusal("invalid", "That contains a key, so no board was made and the key no longer works.", "Never put a key in a title or a name.");
+  if (revokeElsewhere(ctx, args, null)) return refusal("invalid", "That contains a key, so no board was made. If it was a real key, it no longer works.", "Never put a key in a title or a name.");
   const local = new URL(request.url).hostname === "localhost";
   const room = local ? { ok: true, retry: 0 } : await ctx.exports.Gate.getByName(`boards:${network(request.headers.get("cf-connecting-ip"))}`).allow(LIMITS.boardsPerHour, HOUR);
   if (!room.ok) return refusal("too_many", `${LIMITS.boardsPerHour} new boards an hour is the most from one network.`, "Wait the seconds in retry_after, or use a board you already have.", room.retry);
@@ -133,7 +133,9 @@ export async function wait(ctx: ExecutionContext, token: string, args: Args, mos
 export function feedback(request: Request, token: string | null, args: Args): unknown {
   const note = oneLine(args.note, LIMITS.feedback);
   if (!note) return refusal("invalid", "note is missing.", "Send note with what's missing or broken.");
-  console.log(JSON.stringify({ event: "feedback", kind: oneLine(args.kind, 20) || "idea", note, board: token ? boardOf(token) : null, client: (request.headers.get("user-agent") ?? "").slice(0, 200) }));
+  const kind = oneLine(args.kind, 20);
+  // WHY: feedback stays a log line: what kind, which tool it's about, and a way back only if the sender gave one
+  console.log(JSON.stringify({ event: "feedback", kind: ["missing", "broken", "idea", "better", "other"].includes(kind) ? kind : "other", note, tool: oneLine(args.tool, 60) || null, contact: oneLine(args.contact, 200) || null, board: token ? boardOf(token) : null, client: (request.headers.get("user-agent") ?? "").slice(0, 200) }));
   return { ok: true, now: "Sent to the people who make Whiteboard." };
 }
 
@@ -150,6 +152,7 @@ export async function runTool(request: Request, ctx: ExecutionContext, token: st
     if (!op) return refusal("invalid", `There's no tool called ${name}.`, "Read the guide at /skill.md.");
     return shaped(token, op, await call(ctx, token, op, args));
   } catch (error) {
+    if (error instanceof Refused) return refusal(error.code, error.message, error.next, error.retryAfter);
     console.error(JSON.stringify({ event: "tool_failed", name, error: String(error) }));
     return refusal("unavailable", "Whiteboard had a problem just now.", "Call again in a minute.", 60);
   }

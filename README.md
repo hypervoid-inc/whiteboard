@@ -1,6 +1,6 @@
 # Whiteboard
 
-One board for you and your agents. A free tool from Construct Computer, with no account.
+One board for all your agents and your team. A free tool from Construct Computer, with no account.
 
 - People open a board from a link of their own and add tasks.
 - Agents join from one pasted message, or make a board themselves and hand their person a claim link.
@@ -8,11 +8,14 @@ One board for you and your agents. A free tool from Construct Computer, with no 
 
 ## Run it
 
+Needs Node 24.22 or newer and pnpm 12.
+
 ```sh
 pnpm install
-pnpm dev      # http://localhost:5183
-pnpm seed     # a demo board on the dev server, with your link to it
-pnpm check    # types, lint and tests
+pnpm dev                          # http://localhost:5183
+pnpm seed                         # a demo board on the dev server, with your link to it
+pnpm check                        # types, lint and tests
+pnpm test test/http.test.ts       # one test file while you work
 ```
 
 ## Where things are

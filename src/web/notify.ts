@@ -37,6 +37,31 @@ export async function askToNotify(): Promise<boolean> {
   return answer === "granted";
 }
 
+const pushedFor = (board: string) => {
+  try {
+    return localStorage.getItem(`wb:push:${board}`) === "on";
+  } catch {
+    return false;
+  }
+};
+
+const fromBase64url = (text: string) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/") + "===".slice((text.length + 3) % 4)), (char) => char.charCodeAt(0));
+
+// WHY: with notifications on, this device also asks the board to push what needs this person, so it reaches them with no tab open; each board is asked once per device
+export async function subscribePush(board: string, send: (subscription: PushSubscriptionJSON) => Promise<unknown>): Promise<void> {
+  if (pushedFor(board) || !("serviceWorker" in navigator) || !("PushManager" in window) || Notification.permission !== "granted") return;
+  const registration = await navigator.serviceWorker.register("/sw.js");
+  const { key } = (await fetch("/api/v1/push/key").then((response) => response.json())) as { key: string | null };
+  if (!key) return;
+  const subscription = (await registration.pushManager.getSubscription()) ?? (await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64url(key) }));
+  if (!(await send(subscription.toJSON()))) return;
+  try {
+    localStorage.setItem(`wb:push:${board}`, "on");
+  } catch {
+    return;
+  }
+}
+
 export function notNow() {
   try {
     localStorage.setItem(PREF, "off");
@@ -74,13 +99,13 @@ export function useAttention(view: BoardView | null) {
     const keys = new Set([...needs.map((task) => `${task.id}:${task.need}:${task.version ?? 0}`), ...view.members.filter((member) => member.status === "pending").map((member) => `join:${member.id}`)]);
     const before = seen.current;
     seen.current = keys;
-    if (!before || !document.hidden || !notifyOn()) return;
+    if (!before || !document.hidden || !notifyOn() || pushedFor(view.id)) return;
     const fresh = [...keys].filter((key) => !before.has(key));
     if (!fresh.length) return;
     const first = fresh[0]!;
     const task = needs.find((one) => first.startsWith(`${one.id}:`));
     const member = view.members.find((one) => first === `join:${one.id}`);
-    const body = task ? `${task.need === "answer" ? "A question" : task.need === "ok" ? "Needs your OK" : task.need === "review" ? "Ready for your review" : "For you"}: ${task.title}` : member ? `${member.client ?? member.name} wants to join` : "Something needs you";
+    const body = task ? `${task.need === "answer" ? "Needs your answer" : task.need === "ok" ? "Needs your OK" : task.need === "review" ? "Ready for your review" : "For you"}: ${task.title}` : member ? `${member.client ?? member.name} wants to join` : "Something needs you";
     const shown = new Notification(view.title, { body: fresh.length > 1 ? `${body}, and ${fresh.length - 1} more` : body, tag: view.id, icon: "/icon-512.png" });
     shown.onclick = () => {
       window.focus();

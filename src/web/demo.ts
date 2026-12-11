@@ -65,7 +65,7 @@ export function makeDemo(now = Date.now()): Demo {
   const [a, b, c, d, e] = shuffle(POOL).map(([mark, name, look], index): MemberRow => ({ id: `a_${mark}`, kind: "agent", name, look, mark, client: name, role: "do", status: "active", lists: null, where: index === 1 ? "chat" : index === 2 ? "server" : "terminal", live: index !== 2, seenAt: ago(index === 2 ? 9 : 1) }));
   const ines = person("p_ines", "Ines Okafor", { tint: "blue", eyes: "dot", mouth: "smile" }, { role: "manage", you: true });
   const kofi = person("p_kofi", "Kofi Brandt", { tint: "lemon", eyes: "smile", mouth: "grin" });
-  const maya = person("p_maya", "Maya Chen", { tint: "rose", eyes: "wink", mouth: "smile" }, { live: false });
+  const maya = person("p_maya", "Dana Reyes", { tint: "rose", eyes: "wink", mouth: "smile" }, { live: false });
   const builder = { ...a!, lists: ["site", "billing"] };
   const reviewer = { ...b!, lists: ["copy"] };
   const scout = { ...c!, lists: ["billing"] };
@@ -77,7 +77,7 @@ export function makeDemo(now = Date.now()): Demo {
   const steps = ["Freeze the copy", "Check prices against billing", "Write the release note", "Update the docs links", "Ship the page", "Check it on phones", "Tell support", "Watch signups for a day", "Write the wrap-up"];
   const tasks: TaskRow[] = [
     task("tsk_copy", "Approve the new pricing copy", "copy", { state: "needs-person", need: "review", holder: who(reviewer), result: "All three plans match the billing sheet", version: 2, due: dayFrom(now, 3), priority: "high" }),
-    task("tsk_disc", "Pick the yearly discount", "billing", { state: "needs-person", need: "answer", holder: who(scout), question: "15% like most of the field, or 20%?" }),
+    task("tsk_disc", "Pick the yearly discount", "billing", { state: "needs-person", need: "answer", holder: who(scout), question: "15% like most competitors, or 20%?" }),
     task("tsk_table", "Build the pricing table", "site", { state: "working", holder: who(builder), note: "3 of 4 checks pass", priority: "high" }),
     task("tsk_docs", "Write the plan comparison for docs", "copy", { state: "working", holder: who(kofi), due: dayFrom(now, 6) }),
     task("tsk_plan", "Launch checklist", "site", { state: "working", plan: { done: 4, total: 9 } }),
@@ -92,12 +92,12 @@ export function makeDemo(now = Date.now()): Demo {
   const extra: Record<string, Extra> = {
     tsk_copy: {
       doneWhen: "Ines has approved the copy for Lite, Team and Scale.",
-      posts: [post("p1", null, `${reviewer.name} took it`, 52, "line"), post("p2", reviewer, "Scale's yearly price was a month off in the draft. Fixed, with a note left in the sheet.", 40), post("p3", ines, "Keep the seat limits word for word from the billing page.", 31, "changes")],
+      posts: [post("p1", null, `${reviewer.name} started working on this`, 52, "line"), post("p2", reviewer, "Scale's yearly price in the draft was $15 too high. Fixed, with a note left in the sheet.", 40), post("p3", ines, "Keep the seat limits word for word from the billing page.", 31, "changes")],
       result: { text: "All three plans match the billing sheet. I changed two lines on Team so the seat limit reads the same in both places.", files: [{ id: "fil_copy", name: "pricing-copy.md", type: "text/markdown", size: COPY.length }], checked: "Compared every price and limit with Billing sheet v7.", version: 2, by: who(reviewer), at: ago(12) }
     },
-    tsk_disc: { posts: [post("p4", null, `${scout.name} took it`, 25, "line")], ask: { question: "15% like most of the field, or 20%?", choices: ["15%", "20%"], recommend: "15%. Four of the five plans I compared give 15 to 17%.", by: who(scout), at: ago(8) } },
-    tsk_table: { doneWhen: "The table shows all three plans, monthly and yearly.", posts: [post("p5", null, `${builder.name} took it`, 44, "line"), post("p6", builder, "3 of 4 checks pass. The yearly toggle still shows monthly prices.", 6)] },
-    tsk_docs: { posts: [post("p7", null, "Kofi Brandt took it", 70, "line")] },
+    tsk_disc: { posts: [post("p4", null, `${scout.name} started working on this`, 25, "line")], ask: { question: "15% like most competitors, or 20%?", choices: ["15%", "20%"], recommend: "15%. Four of the five plans I compared give 15 to 17%.", by: who(scout), at: ago(8) } },
+    tsk_table: { doneWhen: "The table shows all three plans, monthly and yearly.", posts: [post("p5", null, `${builder.name} started working on this`, 44, "line"), post("p6", builder, "3 of 4 checks pass. The yearly toggle still shows monthly prices.", 6)] },
+    tsk_docs: { posts: [post("p7", null, "Kofi Brandt started working on this", 70, "line")] },
     tsk_faq: { doneWhen: "Nine questions are answered.", posts: [] },
     tsk_inv: { posts: [post("p8", scout, "Two invoices from last week still say Pro. Worth checking before launch.", 15)] },
     tsk_d1: { posts: [], result: { text: "A table of five pricing pages and what each puts first.", version: 1, by: who(scout), at: ago(140) } },
@@ -112,9 +112,9 @@ export function makeDemo(now = Date.now()): Demo {
     me: ines,
     members: [ines, kofi, maya, builder, reviewer, scout, helper],
     lists: [
-      { id: "site", name: "Site", tint: "sea", open: 0 },
-      { id: "copy", name: "Copy", tint: "mint", open: 0 },
-      { id: "billing", name: "Billing", tint: "peach", open: 0 }
+      { id: "site", name: "Site", tint: "sea", open: 0, level: "manage" },
+      { id: "copy", name: "Copy", tint: "mint", open: 0, level: "manage" },
+      { id: "billing", name: "Billing", tint: "peach", open: 0, level: "manage" }
     ],
     tasks,
     closed: { done: 0, failed: 0, stopped: 0 },
@@ -225,7 +225,7 @@ export function demoAct(demo: Demo, method: string, path: string, body: Record<s
       }
       return ok(patch(demo, task.id, change, [], typeof body.done_when === "string" ? { doneWhen: body.done_when || undefined } : {}));
     }
-    if (verb === "take") return ok(patch(demo, task.id, { state: "working", holder: who(me) }, [line(demo, `${me.name} took it`)]));
+    if (verb === "take") return ok(patch(demo, task.id, { state: "working", holder: who(me) }, [line(demo, `${me.name} started working on this`)]));
     if (verb === "reply") {
       const text = String(body.text ?? "");
       const files = Array.isArray(body.files) ? body.files.map((file: Record<string, unknown>) => keep(demo, file)) : [];
@@ -238,7 +238,7 @@ export function demoAct(demo: Demo, method: string, path: string, body: Record<s
       const answer = body.answer;
       const text = typeof body.text === "string" ? body.text : "";
       const holder = task.holder && member(demo, task.holder.id);
-      if (answer === "approve") return ok(patch(demo, task.id, { state: "done", need: undefined, closedAt: now }, [line(demo, `${me.name} approved version ${task.version ?? 1}`)], { approval: { by: who(me), version: task.version ?? 1, at: now } }));
+      if (answer === "approve") return ok(patch(demo, task.id, { state: "done", need: undefined, closedAt: now }, [line(demo, `${me.name} approved the result${(task.version ?? 1) > 1 ? `, version ${task.version}` : ""}`)], { approval: { by: who(me), version: task.version ?? 1, at: now } }));
       if (answer === "changes") {
         const next = patch(demo, task.id, { state: "working", need: undefined, note: "Making the changes" }, [line(demo, text, me, "changes")]);
         if (holder) later(4200, (current) => settle(current, task.id, holder, `Done. ${text.replace(/\.$/, "")}, as asked.`));
@@ -249,17 +249,17 @@ export function demoAct(demo: Demo, method: string, path: string, body: Record<s
         if (holder) later(3800, (current) => settle(current, task.id, holder, `Set the yearly discount to ${text} on all three plans.`));
         return ok(next);
       }
-      if (answer === "ok") return ok(patch(demo, task.id, { okBy: who(me), need: undefined }, [line(demo, `${me.name} OK'd it`)]));
-      if (answer === "stop") return ok(patch(demo, task.id, { state: "stopped", need: undefined, closedAt: now }, [line(demo, `${me.name} stopped it`)]));
-      if (answer === "reopen") return ok(patch(demo, task.id, { state: "open", need: undefined, closedAt: undefined, holder: undefined }, [line(demo, `${me.name} reopened it`)]));
-      if (answer === "done") return ok(patch(demo, task.id, { state: "done", need: undefined, closedAt: now, ...(text ? { result: text } : {}) }, [line(demo, text || `${me.name} marked it done`, text ? me : undefined, text ? "result" : "line")], text ? { result: { text, version: (extra.result?.version ?? 0) + 1, by: who(me), at: now } } : {}));
-      if (answer === "release") return ok(patch(demo, task.id, { state: "open", holder: undefined }, [line(demo, `${me.name} took it back`)]));
+      if (answer === "ok") return ok(patch(demo, task.id, { okBy: who(me), need: undefined }, [line(demo, `${me.name} said OK, so agents can start this`)]));
+      if (answer === "stop") return ok(patch(demo, task.id, { state: "stopped", need: undefined, closedAt: now }, [line(demo, `${me.name} stopped this task`)]));
+      if (answer === "reopen") return ok(patch(demo, task.id, { state: "open", need: undefined, closedAt: undefined, holder: undefined }, [line(demo, `${me.name} reopened this task`)]));
+      if (answer === "done") return ok(patch(demo, task.id, { state: "done", need: undefined, closedAt: now, ...(text ? { result: text } : {}) }, [line(demo, text || `${me.name} marked this done`, text ? me : undefined, text ? "result" : "line")], text ? { result: { text, version: (extra.result?.version ?? 0) + 1, by: who(me), at: now } } : {}));
+      if (answer === "release") return ok(patch(demo, task.id, { state: "open", holder: undefined }, [line(demo, `${me.name} moved this back to Up next`)]));
     }
   }
   if (kind === "lists" && method === "POST") {
     demo.seq += 1;
     const tint = (typeof body.tint === "string" ? body.tint : "blue") as Tint;
-    return ok(recount({ ...demo, view: { ...demo.view, lists: [...demo.view.lists, { id: `l${demo.seq}`, name: String(body.name), tint, open: 0 }] } }), { ok: true, id: `l${demo.seq}` });
+    return ok(recount({ ...demo, view: { ...demo.view, lists: [...demo.view.lists, { id: `l${demo.seq}`, name: String(body.name), tint, open: 0, level: "manage" as const }] } }), { ok: true, id: `l${demo.seq}` });
   }
   if (kind === "lists" && method === "DELETE") return ok(recount({ ...demo, view: { ...demo.view, lists: demo.view.lists.filter((list) => list.id !== id), tasks: demo.view.tasks.map((one) => (one.list === id ? { ...one, list: demo.view.lists[0]!.id } : one)) } }));
   if (kind === "board" && method === "PATCH") return ok({ ...demo, view: { ...demo.view, ...(typeof body.title === "string" ? { title: body.title } : {}), ...(typeof body.paused === "boolean" ? { paused: body.paused } : {}), ...(typeof body.review === "boolean" ? { review: body.review } : {}) } });
@@ -288,14 +288,14 @@ export function demoAct(demo: Demo, method: string, path: string, body: Record<s
 function take(demo: Demo, id: string, agent: MemberRow): Demo {
   const task = demo.view.tasks.find((one) => one.id === id);
   if (!task || task.state !== "open" || !task.okBy || !member(demo, agent.id) || demo.view.paused) return demo;
-  return patch(demo, id, { state: "working", holder: who(agent), note: "Reading the task" }, [line(demo, `${agent.name} took it`)]);
+  return patch(demo, id, { state: "working", holder: who(agent), note: "Reading the task" }, [line(demo, `${agent.name} started working on this`)]);
 }
 
 function settle(demo: Demo, id: string, agent: MemberRow, text: string): Demo {
   const task = demo.view.tasks.find((one) => one.id === id);
   if (!task || task.state !== "working" || task.holder?.id !== agent.id || demo.view.paused) return demo;
   const version = (demo.extra[id]?.result?.version ?? 0) + 1;
-  return patch(demo, id, { state: "needs-person", need: "review", note: undefined, result: text, version }, [line(demo, `${agent.name} posted version ${version} and asked for review`)], { result: { text, checked: "Read it through against the task.", version, by: who(agent), at: Date.now() } });
+  return patch(demo, id, { state: "needs-person", need: "review", note: undefined, result: text, version }, [line(demo, `${agent.name} finished and asked you to review it`)], { result: { text, checked: "Read it through against the task.", version, by: who(agent), at: Date.now() } });
 }
 
 // WHY: someone looking at the page sees agents at work: a few steps, a few seconds apart, each one skipped if the visitor already moved that task on

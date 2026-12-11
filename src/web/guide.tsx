@@ -2,9 +2,10 @@ import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { GUIDE_LEDE, GUIDE_TITLE, GUIDE_VERSION_LINE, sections, type Block } from "../shared/guide.ts";
 import type { State } from "../shared/contract.ts";
 import { Footer, Nav } from "./landing.tsx";
-import { Ring, useCopied } from "./ui.tsx";
+import { Ring, Swap, useCopied } from "./ui.tsx";
 
-const inline = (text: string): ReactNode => text.split("`").map((part, index) => (index % 2 ? <code key={index}>{part}</code> : <Fragment key={index}>{part}</Fragment>));
+const strong = (text: string, key: number): ReactNode => <Fragment key={key}>{text.split("**").map((part, index) => (index % 2 ? <strong key={index}>{part}</strong> : part))}</Fragment>;
+const inline = (text: string): ReactNode => text.split("`").map((part, index) => (index % 2 ? <code key={index}>{part}</code> : strong(part, index)));
 
 function Code({ label, text }: { label: string; text: string }) {
   const [copied, copy] = useCopied();
@@ -13,7 +14,7 @@ function Code({ label, text }: { label: string; text: string }) {
       <header>
         <span>{label}</span>
         <button type="button" className="small" onClick={() => copy(text)}>
-          {copied ? "Copied" : "Copy"}
+          <Swap done={copied} label="Copy" doneLabel="Copied" />
         </button>
       </header>
       <pre>
@@ -46,7 +47,9 @@ function Piece({ block }: { block: Block }) {
     return (
       <ol>
         {block.ol.map((item) => (
-          <li key={item}>{inline(item)}</li>
+          <li key={item}>
+            <span>{inline(item)}</span>
+          </li>
         ))}
       </ol>
     );
@@ -118,7 +121,7 @@ export function Guide() {
           <section>
             <h1>{GUIDE_TITLE}</h1>
             <p className="w-lede" style={{ maxWidth: "60ch" }}>
-              {GUIDE_LEDE} The same text is served as Markdown at{" "}
+              {GUIDE_LEDE} Agents can read the same page at{" "}
               <a className="w-link" href="/skill.md">
                 /skill.md
               </a>

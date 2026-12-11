@@ -1,18 +1,70 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { personToken, type BoardView, type TaskDetail } from "../shared/contract.ts";
+import { POINTER_MS, personToken, type BoardView, type PointerNote, type TaskDetail } from "../shared/contract.ts";
 import { Refused, api, forget, remember, said } from "./api.ts";
 
 export type Act = <T = unknown>(method: string, path: string, body?: object) => Promise<T | null>;
+
+// What the socket said, when it is one of the board's small notices
+function heard(data: unknown): { type?: unknown } | null {
+  if (typeof data !== "string" || !data.startsWith("{")) return null;
+  try {
+    return JSON.parse(data) as { type?: unknown };
+  } catch {
+    return null;
+  }
+}
 
 export interface BoardState {
   view: BoardView | null;
   detail: TaskDetail | null;
   gone: Refused | null;
+  failed: boolean;
+}
+
+export interface Seen {
+  who: string;
+  lane: string;
+  x: number;
+  y: number;
+}
+
+// WHY: other people's pointers are kept apart from the board, so a pointer that moves redraws the pointers and nothing else. One that hasn't moved for 12 seconds is taken down, which also clears one whose goodbye was lost
+class Pointers {
+  #seen: readonly Seen[] = [];
+  #listeners = new Set<() => void>();
+  #timers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+    return () => void this.#listeners.delete(listener);
+  };
+
+  snapshot = () => this.#seen;
+
+  set(note: PointerNote) {
+    clearTimeout(this.#timers.get(note.who));
+    this.#timers.delete(note.who);
+    const rest = this.#seen.filter((one) => one.who !== note.who);
+    if (note.lane === undefined && rest.length === this.#seen.length) return;
+    this.#seen = note.lane === undefined ? rest : [...rest, { who: note.who, lane: note.lane, x: note.x ?? 0, y: note.y ?? 0 }];
+    if (note.lane !== undefined) this.#timers.set(note.who, setTimeout(() => this.set({ type: "at", who: note.who }), 12_000));
+    for (const listener of this.#listeners) listener();
+  }
+
+  clear() {
+    for (const one of this.#seen) this.set({ type: "at", who: one.who });
+  }
+}
+
+export interface Live {
+  seen: Pointers;
+  look: (on: boolean) => void;
+  point: (at: { lane: string; x: number; y: number } | null) => void;
 }
 
 // WHY: the board is the server's; this only refetches it when the socket says something changed, so two people and three agents never drift apart
 export class BoardStore {
-  #state: BoardState = { view: null, detail: null, gone: null };
+  #state: BoardState = { view: null, detail: null, gone: null, failed: false };
   #listeners = new Set<() => void>();
   #socket: WebSocket | null = null;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -20,9 +72,17 @@ export class BoardStore {
   #retry = 1000;
   #alive = false;
   #task: string | null = null;
+  #shown = { view: "", detail: "" };
   #spare: string | null;
   secret: string | null;
   token: string | null;
+  #looking = false;
+  #alone = false;
+  #want: string | null = null;
+  #told: string | null = null;
+  #toldAt = 0;
+  #pointing: ReturnType<typeof setTimeout> | undefined;
+  readonly seen = new Pointers();
 
   // WHY: a link someone sends you never replaces the one this device already holds; it is only tried when yours has stopped working
   constructor(
@@ -58,6 +118,7 @@ export class BoardStore {
   stop() {
     this.#alive = false;
     clearTimeout(this.#timer);
+    clearTimeout(this.#pointing);
     clearInterval(this.#beat);
     this.#socket?.close();
     document.removeEventListener("visibilitychange", this.#seen);
@@ -84,10 +145,19 @@ export class BoardStore {
     this.#socket = socket;
     socket.addEventListener("open", () => {
       this.#retry = 1000;
+      this.#alone = false;
+      this.#told = null;
+      if (this.#looking) socket.send("see");
       void this.refresh();
     });
     socket.addEventListener("message", (event) => {
-      if (event.data !== "pong") void this.refresh();
+      if (event.data === "pong") return;
+      const note = heard(event.data);
+      if (note?.type === "at") return this.seen.set(note as PointerNote);
+      // WHY: nobody else has the canvas in front of them, so this screen stops sending its pointer until the board says someone looks
+      if (note?.type === "alone") return void ((this.#alone = true), (this.#told = null));
+      if (note?.type === "look") return void ((this.#alone = false), this.#soon());
+      void this.refresh();
     });
     socket.addEventListener("close", () => {
       if (!this.#alive || this.#socket !== socket) return;
@@ -96,9 +166,41 @@ export class BoardStore {
     });
   }
 
+  // The canvas says when it is showing, so the board passes pointers only to screens that draw them
+  look = (on: boolean) => {
+    if (on === this.#looking) return;
+    this.#looking = on;
+    this.#alone = false;
+    this.#told = null;
+    if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(on ? "see" : "unsee");
+    if (!on) this.seen.clear();
+  };
+
+  // WHY: a pointer goes out at most once every POINTER_MS, only when it has moved and only while someone is looking, and the last spot always goes, so a moving pointer is five small messages a second and a resting one is none
+  point = (at: { lane: string; x: number; y: number } | null) => {
+    this.#want = at ? `at ${at.lane} ${at.x} ${at.y}` : "at";
+    this.#soon();
+  };
+
+  #soon() {
+    if (this.#pointing || this.#alone || !this.#looking || !this.#want || this.#want === this.#told) return;
+    this.#pointing = setTimeout(
+      () => {
+        this.#pointing = undefined;
+        const next = this.#want;
+        if (this.#alone || !this.#looking || !next || next === this.#told || (next === "at" && !this.#told) || this.#socket?.readyState !== WebSocket.OPEN) return;
+        this.#socket.send(next);
+        this.#told = next;
+        this.#toldAt = Date.now();
+      },
+      Math.max(0, POINTER_MS - (Date.now() - this.#toldAt))
+    );
+  }
+
   select(task: string | null) {
     if (task === this.#task) return;
     this.#task = task;
+    this.#shown.detail = "";
     this.#set({ detail: null });
     void this.#load();
   }
@@ -107,7 +209,11 @@ export class BoardStore {
     const task = this.#task;
     if (!task || !this.token) return;
     const detail = await api<TaskDetail>("GET", `/tasks/${task}`, undefined, this.token).catch(() => null);
-    if (this.#alive && this.#task === task) this.#set({ detail });
+    if (!this.#alive || this.#task !== task) return;
+    const raw = JSON.stringify(detail);
+    if (raw === this.#shown.detail) return;
+    this.#shown.detail = raw;
+    this.#set({ detail });
   }
 
   refresh = async (): Promise<void> => {
@@ -116,11 +222,16 @@ export class BoardStore {
       const view = await api<BoardView>("GET", "/board", undefined, this.token);
       if (!this.#alive) return;
       remember(this.id, this.secret, view.title);
-      this.#set({ view });
+      // WHY: an action refreshes the board and so does the socket's notice of the same change; an answer that matches what is shown draws nothing, so a big board redraws once, not twice
+      const raw = JSON.stringify(view);
+      if (raw !== this.#shown.view) {
+        this.#shown.view = raw;
+        this.#set({ view, failed: false });
+      }
       await this.#load();
     } catch (error) {
       if (!(error instanceof Refused) || !this.#alive) return;
-      if (error.code !== "key_revoked" && error.code !== "board_gone") return;
+      if (error.code !== "key_revoked" && error.code !== "board_gone") return void (!this.#state.view && this.#set({ failed: true }));
       forget(this.id);
       if (error.code === "key_revoked" && this.#spare) {
         this.secret = this.#spare;
@@ -132,6 +243,9 @@ export class BoardStore {
       this.#set({ gone: error });
     }
   };
+
+  // WHY: a read changes nothing, so it doesn't refetch the board after, and a failed read stays quiet
+  read = async <T>(path: string): Promise<T | null> => api<T>("GET", path, undefined, this.token).catch(() => null);
 
   act: Act = async <T>(method: string, path: string, body?: object) => {
     try {
@@ -152,5 +266,6 @@ export function useBoard(id: string, secret: string | null, spare: string | null
     return () => store.stop();
   }, [store]);
   useEffect(() => store.select(task), [store, task]);
-  return { ...useSyncExternalStore(store.subscribe, store.snapshot), act: store.act, secret: store.secret };
+  const live = useMemo<Live>(() => ({ seen: store.seen, look: store.look, point: store.point }), [store]);
+  return { ...useSyncExternalStore(store.subscribe, store.snapshot), act: store.act, read: store.read, secret: store.secret, retry: store.refresh, live };
 }

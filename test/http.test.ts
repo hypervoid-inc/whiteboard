@@ -1,6 +1,7 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { boardOf, personToken } from "../src/shared/contract.ts";
+import { TOOLS } from "../src/shared/tools.ts";
 
 const ORIGIN = "https://whiteboard.test";
 
@@ -53,11 +54,24 @@ describe("over HTTP", () => {
     const { key, person } = await agentBoard();
     const added = await http("/api/v1/tasks", { token: person, json: { title: "Write the FAQ section", done_when: "Nine questions are answered" } });
     const found = await http("/api/v1/tasks?ready=true", { token: key });
-    expect(found.body.tasks).toEqual([{ id: added.body.id, title: "Write the FAQ section", list: "General", state: "open", added_by: "Ines, a person", ok_by: "Ines", ready: true }]);
+    expect(found.body.tasks).toEqual([{ id: added.body.id, title: "Write the FAQ section", list: "General", state: "open", added_by: "Ines, a person", ok_by: "Ines", owner: "Ines", ready: true }]);
     const approve = await http(`/api/v1/tasks/${added.body.id}/decide`, { token: key, json: { answer: "approve" } });
     expect(approve.status).toBe(403);
     expect(approve.body.error).toMatchObject({ code: "not_allowed", next: expect.any(String) });
     expect((await http("/api/v1/tasks")).status).toBe(401);
+  });
+
+  it("refuses a wait with a bad number of seconds as the agent's mistake, not the board's", async () => {
+    const { key } = await agentBoard();
+    const wait = await http("/api/v1/wait?seconds=abc", { token: key });
+    expect(wait.status).toBe(422);
+    expect(wait.body.error).toMatchObject({ code: "invalid", message: expect.stringContaining("seconds") });
+  });
+
+  it("cuts a long board title between characters, never through one", async () => {
+    const made = await http("/api/v1/boards", { form: { title: `${"a".repeat(59)}🚀 launch` }, headers: { "CF-Connecting-IP": "10.9.9.9" } });
+    const board = await http("/api/v1/board", { token: made.body.key });
+    expect(board.body.board.title).toBe("a".repeat(59));
   });
 
   it("wakes a waiting agent as soon as a task lands for it", async () => {
@@ -70,6 +84,29 @@ describe("over HTTP", () => {
     const woke = await waiting;
     expect(woke.body.events).toMatchObject([{ task: added.body.id }]);
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("keeps a wait open past its first second and still answers in JSON when work lands", async () => {
+    const { key, person } = await agentBoard();
+    const start = await http("/api/v1/wait?seconds=0", { token: key });
+    const waiting = http(`/api/v1/wait?since=${start.body.since}&seconds=20`, { token: key });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const added = await http("/api/v1/tasks", { token: person, json: { title: "Check the invoices", for: "Builder" } });
+    const woke = await waiting;
+    expect(woke.status).toBe(200);
+    expect(woke.body.events).toMatchObject([{ task: added.body.id }]);
+  });
+
+  it("holds a paused agent's wait until a person lets agents work again", async () => {
+    const { key, person } = await agentBoard();
+    await http("/api/v1/board", { method: "PATCH", token: person, json: { paused: true } });
+    const start = await http("/api/v1/wait?seconds=0", { token: key });
+    const waiting = http(`/api/v1/wait?since=${start.body.since}&seconds=20`, { token: key });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await http("/api/v1/board", { method: "PATCH", token: person, json: { paused: false } });
+    const woke = await waiting;
+    expect(woke.body.events?.[0]?.text).toContain("work again");
+    expect(woke.body.stop).toBe(false);
   });
 });
 
@@ -126,6 +163,54 @@ describe("joining and leaving", () => {
     expect((await http(`/api/v1/members/${kofiId}`, { token: person, method: "DELETE" })).status).toBe(200);
     expect(await closed).toBe(1000);
   });
+
+  it("passes a person's pointer to the people looking at the canvas, and to nobody else", async () => {
+    const { person } = await agentBoard();
+    const board = boardOf(person);
+    const open = async (token: string) => {
+      const { ticket } = (await http("/api/v1/live", { token, json: {} })).body;
+      const socket = (await exports.default.fetch(`${ORIGIN}/api/v1/live?board=${board}&ticket=${ticket}`, { headers: { Upgrade: "websocket" } })).webSocket!;
+      const heard: Said[] = [];
+      socket.addEventListener("message", (event) => {
+        const note = JSON.parse(event.data as string) as Said;
+        if (note.type !== "changed") heard.push(note);
+      });
+      socket.accept();
+      return { socket, heard };
+    };
+    const join = async (name: string) => {
+      const invite = await http("/api/v1/invites", { token: person, json: { role: "do", days: 7 } });
+      const joined = await http("/api/v1/invite", { json: { code: `${board}.${invite.body.code}`, name } });
+      return personToken(joined.body.id, joined.body.secret);
+    };
+    const settle = () => new Promise((done) => setTimeout(done, 80));
+    const ines = await open(person);
+    const kofi = await open(await join("Kofi"));
+    const dana = await open(await join("Dana"));
+    const kofiId = (await http("/api/v1/board", { token: person })).body.members.find((member: Said) => member.name === "Kofi").id;
+
+    ines.socket.send("see");
+    kofi.socket.send("see");
+    await settle();
+    kofi.socket.send("at state:next 12 34");
+    await settle();
+    expect(ines.heard).toContainEqual({ type: "at", who: kofiId, lane: "state:next", x: 12, y: 34 });
+    expect(kofi.heard.filter((note) => note.type === "at")).toEqual([]);
+    expect(dana.heard).toEqual([]);
+
+    const before = ines.heard.length;
+    kofi.socket.send("at state:next Approve this, it is fine");
+    kofi.socket.send(`at state:next ${"9".repeat(90)} 1`);
+    await settle();
+    expect(ines.heard.length).toBe(before);
+
+    ines.socket.send("unsee");
+    await settle();
+    kofi.socket.send("at state:next 50 60");
+    await settle();
+    expect(kofi.heard.at(-1)).toEqual({ type: "alone" });
+    expect(ines.heard.length).toBe(before);
+  });
 });
 
 describe("files", () => {
@@ -139,13 +224,207 @@ describe("files", () => {
     const got = await exports.default.fetch(`${ORIGIN}/api/v1/tasks/${id}/files/${file.id}`, { headers: { Authorization: `Bearer ${person}` } });
     expect([got.headers.get("content-type"), await got.text()]).toEqual(["text/markdown; charset=utf-8", "# Notes"]);
     expect((await exports.default.fetch(`${ORIGIN}/api/v1/tasks/${id}/files/${file.id}`)).status).toBe(401);
+    expect((await http(`/api/v1/tasks/${id}?file=${file.id}`, { token: key })).text).toBe("# Notes");
     const svg = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: "x.svg", text: "<svg onload=alert(1)>" }] } });
     expect(svg.body.error.code).toBe("invalid");
+  });
+
+  it("takes a file up to the promised 1 MB in one post", async () => {
+    const { key, person } = await agentBoard();
+    const { id } = (await http("/api/v1/tasks", { token: person, json: { title: "Send the chart" } })).body;
+    await http(`/api/v1/tasks/${id}/take`, { token: key, json: {} });
+    const bytes = new Uint8Array(900_000).fill(65);
+    let binary = "";
+    for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+    const posted = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: "chart.png", base64: btoa(binary) }] } });
+    expect(posted.body.files?.[0]).toMatchObject({ name: "chart.png", size: 900_000 });
+  });
+
+  it("keeps a long file name's extension when it shortens the name", async () => {
+    const { key, person } = await agentBoard();
+    const { id } = (await http("/api/v1/tasks", { token: person, json: { title: "Send the export" } })).body;
+    await http(`/api/v1/tasks/${id}/take`, { token: key, json: {} });
+    const posted = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: `${"quarterly-revenue-by-region-".repeat(5)}final.csv`, text: "a,b" }] } });
+    expect(posted.body.files?.[0].name).toMatch(/^quarterly-revenue-by-region-.{40,}\.csv$/);
+    expect(posted.body.files?.[0].name.length).toBeLessThanOrEqual(80);
   });
 
   it("answers an empty search in the same shape as a full one", async () => {
     const { key } = await agentBoard();
     expect((await http("/api/v1/tasks", { token: key })).body.tasks).toEqual([]);
+  });
+});
+
+// WHY: Standard Webhooks signs "<id>.<timestamp>.<body>" with HMAC-SHA256 under the bytes after whsec_; a receiver checks exactly this
+async function signature(secret: string, id: string, timestamp: string, body: string) {
+  const raw = Uint8Array.from(atob(secret.replace(/^whsec_/, "")), (char) => char.charCodeAt(0));
+  const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return `v1,${btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${id}.${timestamp}.${body}`)))))}`;
+}
+
+async function heardAt(box: string, want: number, ms = 3000) {
+  const until = Date.now() + ms;
+  let got: Said[] = [];
+  while (Date.now() < until && got.length < want) {
+    got = [...got, ...((await (await fetch(`https://hook.test/heard?box=${box}`)).json()) as Said[])];
+    if (got.length < want) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return got;
+}
+
+const box = () => `b${Math.random().toString(36).slice(2, 10)}`;
+
+describe("waking agents", () => {
+  it("wakes an agent at its webhook with a signed pointer that names no task", async () => {
+    const { person } = await agentBoard();
+    const builder = (await http("/api/v1/board", { token: person })).body.members.find((member: Said) => member.kind === "agent");
+    const at = box();
+    const set = await http(`/api/v1/members/${builder.id}`, { method: "PATCH", token: person, json: { hook: `https://hook.test/${at}/in` } });
+    expect(set.body.secret).toMatch(/^whsec_/);
+    await http("/api/v1/tasks", { token: person, json: { title: "Rotate the staging keys", for: "Builder" } });
+    const [call] = await heardAt(at, 1);
+    expect(call!.headers["webhook-signature"]).toBe(await signature(set.body.secret, call!.headers["webhook-id"], call!.headers["webhook-timestamp"], call!.body));
+    expect(JSON.parse(call!.body)).toMatchObject({ type: "task.pointer", data: { cursor: expect.any(Number) } });
+    expect(call!.body).not.toContain("Rotate");
+  });
+
+  it("rests an address that keeps failing after three tries", async () => {
+    const { person } = await agentBoard();
+    const builder = (await http("/api/v1/board", { token: person })).body.members.find((member: Said) => member.kind === "agent");
+    const at = box();
+    await http(`/api/v1/members/${builder.id}`, { method: "PATCH", token: person, json: { hook: `https://hook.test/${at}/fail` } });
+    let calls = 0;
+    for (let n = 0; n < 4; n++) {
+      await http("/api/v1/tasks", { token: person, json: { title: `Check invoice batch ${n}`, for: "Builder" } });
+      calls += (await heardAt(at, 1, n < 3 ? 3000 : 1500)).length;
+    }
+    expect(calls).toBe(3);
+  });
+
+  it("takes an agent's own subscription only from an address that echoes the challenge", async () => {
+    const { key } = await agentBoard();
+    const at = box();
+    const secret = `whsec_${btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))}`;
+    const subscribe = (url: string) => http("/mcp", { token: key, json: { jsonrpc: "2.0", id: 1, method: "events/subscribe", params: { name: "task.pointer", delivery: { mode: "webhook", url, secret } } } });
+    expect((await subscribe(`https://hook.test/${at}/silent`)).body.error).toBeTruthy();
+    expect((await subscribe(`https://hook.test/${at}/echo`)).body.result).toMatchObject({ id: expect.stringMatching(/^sub_/) });
+  });
+});
+
+// WHY: the test opens a push the way a browser would (RFC 8291), so the board's encryption is checked against the standard, not against itself
+async function openPush(body: string, mine: CryptoKeyPair, minePublic: Uint8Array<ArrayBuffer>, auth: Uint8Array<ArrayBuffer>) {
+  const bytes = Uint8Array.from(atob(body), (char) => char.charCodeAt(0));
+  const salt = bytes.slice(0, 16);
+  const theirsRaw = bytes.slice(21, 21 + bytes[20]!);
+  const sealed = bytes.slice(21 + bytes[20]!);
+  const hmac = async (key: Uint8Array<ArrayBuffer>, data: Uint8Array<ArrayBuffer>) => new Uint8Array(await crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), data));
+  const join = (...parts: Uint8Array<ArrayBuffer>[]) => Uint8Array.from(parts.flatMap((part) => [...part]));
+  const theirs = await crypto.subtle.importKey("raw", theirsRaw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: theirs }, mine.privateKey, 256));
+  const text = new TextEncoder();
+  const ikm = await hmac(await hmac(auth, shared), join(text.encode("WebPush: info\0"), minePublic, theirsRaw, new Uint8Array([1])));
+  const prk = await hmac(salt, ikm);
+  const cek = (await hmac(prk, text.encode("Content-Encoding: aes128gcm\0\x01"))).slice(0, 16);
+  const nonce = (await hmac(prk, text.encode("Content-Encoding: nonce\0\x01"))).slice(0, 12);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["decrypt"]), sealed));
+  return JSON.parse(new TextDecoder().decode(plain.slice(0, plain.lastIndexOf(2)))) as Said;
+}
+
+describe("notices", () => {
+  it("pushes a review to the person's device, and its Approve button works once", async () => {
+    const { key, person } = await agentBoard();
+    const mine = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
+    const minePublic = new Uint8Array((await crypto.subtle.exportKey("raw", mine.publicKey)) as ArrayBuffer);
+    const auth = crypto.getRandomValues(new Uint8Array(16));
+    const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    const inbox = box();
+    await http("/api/v1/push", { token: person, json: { subscription: { endpoint: `https://hook.test/${inbox}/push`, keys: { p256dh: b64(minePublic), auth: b64(auth) } } } });
+    const task = await http("/api/v1/tasks", { token: person, json: { title: "Write the FAQ" } });
+    const taken = await http("/api/v1/tasks/take", { token: key, json: { id: task.body.id } });
+    await http(`/api/v1/tasks/${task.body.id}/settle`, { token: key, json: { lease: taken.body.lease.epoch, state: "done", result: "Nine questions answered", checked: "Read them" } });
+    const [sent] = await heardAt(inbox, 1);
+    const message = await openPush(sent!.body, mine, minePublic, auth);
+    expect(message).toMatchObject({ title: "Builder finished Write the FAQ", actions: [{ action: "approve", title: "Approve" }] });
+    expect((await http("/api/v1/notify/act", { json: { token: message.act.approve } })).body).toMatchObject({ ok: true });
+    expect((await http("/api/v1/notify/act", { json: { token: message.act.approve } })).status).toBe(403);
+    expect((await http(`/api/v1/tasks/${task.body.id}`, { token: person })).body.task.state).toBe("done");
+  });
+});
+
+describe("the Vercel Board adapter", () => {
+  it("claims a task as a thread and completes it only with the claim's own token", async () => {
+    const { key } = await agentBoard();
+    const made = await http("/api/board/tasks", { token: key, json: { channel: "general", text: "Write the FAQ", claim: true } });
+    expect(made.body).toMatchObject({ task: { channel: "general", task: { state: "claimed" } }, claim: { epoch: 1 } });
+    const id = made.body.task.id;
+    expect((await http(`/api/board/tasks/${id}/complete`, { token: key, json: { epoch: 1, token: "not-the-token", result: "Done" } })).status).toBe(400);
+    const done = await http(`/api/board/tasks/${id}/complete`, { token: key, json: { epoch: 1, token: made.body.claim.token, result: "Nine questions answered" } });
+    expect(done.body.task.task).toMatchObject({ state: "blocked", blocked: { kind: "review" } });
+  });
+});
+
+describe("A2A", () => {
+  it("adds a task from a message and reads it back as an A2A task", async () => {
+    const { key, person } = await agentBoard();
+    const card = await http("/api/v1/a2a/.well-known/agent-card.json", { token: person });
+    const builder = card.body.skills.find((skill: Said) => skill.name === "Builder");
+    const sent = await http("/api/v1/a2a", { token: person, json: { jsonrpc: "2.0", id: 1, method: "SendMessage", params: { message: { messageId: "m1", role: "ROLE_USER", parts: [{ text: "Check the invoices\nThe yearly ones" }] }, metadata: { skill: builder.id } } } });
+    expect(sent.body.result.task.status.state).toBe("TASK_STATE_SUBMITTED");
+    const taken = await http("/api/v1/tasks/take", { token: key, json: { id: sent.body.result.task.id } });
+    expect(taken.body).toMatchObject({ lease: { epoch: 1 } });
+    const got = await http("/api/v1/a2a", { token: person, json: { jsonrpc: "2.0", id: 2, method: "GetTask", params: { id: sent.body.result.task.id } } });
+    expect(got.body.result.status.state).toBe("TASK_STATE_WORKING");
+  });
+});
+
+describe("cloud agents", () => {
+  it("starts a session with a key that works for its one task, and only that task", async () => {
+    const { person } = await agentBoard();
+    const inbox = `cloud${Math.floor(Math.random() * 1e9)}`;
+    const added = await http("/api/v1/agents/cloud", { token: person, json: { service: "url", name: "Runner", url: `https://hook.test/${inbox}/brief` } });
+    const other = await http("/api/v1/tasks", { token: person, json: { title: "Somebody else's task" } });
+    const given = await http("/api/v1/tasks", { token: person, json: { title: "Draft the release notes", for: added.body.id } });
+    const [sent] = await heardAt(inbox, 1);
+    const brief = (JSON.parse(sent!.body) as { text: string }).text;
+    const key = /Bearer (wb_live_\S+)/.exec(brief)![1]!;
+    expect(brief).toContain(given.body.id);
+    expect((await http(`/api/v1/tasks/${other.body.id}`, { token: key })).status).toBe(404);
+    expect((await http("/api/v1/tasks", { token: key, json: { title: "Sneaky" } })).status).toBe(403);
+    const settled = await http(`/api/v1/tasks/${given.body.id}/settle`, { token: key, json: { lease: 1, state: "done", result: "Notes drafted", checked: "Read them" } });
+    expect(settled.body).toMatchObject({ ok: true });
+    expect((await http(`/api/v1/tasks/${given.body.id}`, { token: key })).status).toBe(401);
+  });
+});
+
+describe("signing in a chat app", () => {
+  it("gives an app a key only for the code it was given, with the secret it made", async () => {
+    const { person } = await agentBoard();
+    const registered = await http("/oauth/register", { json: { client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] } });
+    expect(registered.status).toBe(201);
+    const verifier = "a-long-random-verifier-made-by-the-app-0123456789";
+    const challenge = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    const redirect = "https://claude.ai/api/mcp/auth_callback";
+    const allowed = await http("/api/v1/oauth/allow", { token: person, json: { client_id: registered.body.client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: "S256" } });
+    const exchange = (code_verifier: string) => http("/oauth/token", { form: { grant_type: "authorization_code", code: allowed.body.code, code_verifier, redirect_uri: redirect, client_id: registered.body.client_id } });
+    expect((await exchange("not-the-verifier")).body).toMatchObject({ error: "invalid_grant" });
+    expect((await exchange(verifier)).body).toMatchObject({ error: "invalid_grant" });
+    expect((await http("/mcp/connect", { json: { jsonrpc: "2.0", id: 1, method: "tools/list" } })).status).toBe(401);
+    const again = await http("/api/v1/oauth/allow", { token: person, json: { client_id: registered.body.client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: "S256" } });
+    const token = await http("/oauth/token", { form: { grant_type: "authorization_code", code: again.body.code, code_verifier: verifier, redirect_uri: redirect, client_id: registered.body.client_id } });
+    const tools = await rpc("tools/list", {}, token.body.access_token, "/mcp/connect");
+    expect(tools.tools.map((tool: Said) => tool.name)).toContain("wb_task_take");
+  });
+});
+
+describe("the documented addresses", () => {
+  it("answers every tool at the HTTP address the guide and OpenAPI give for it", async () => {
+    const { key } = await agentBoard();
+    const missing: string[] = [];
+    for (const tool of TOOLS) {
+      const answer = await http(`${tool.http.path.replace("{id}", "tsk_x").replace("/api/v1/wait", "/api/v1/wait?seconds=0")}`, { method: tool.http.method, token: key, ...(tool.http.method === "POST" ? { json: {} } : {}) });
+      if (answer.body.error?.message === "There's no call at that address.") missing.push(tool.name);
+    }
+    expect(missing).toEqual([]);
   });
 });
 

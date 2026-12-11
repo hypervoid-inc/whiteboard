@@ -1,4 +1,4 @@
-import { PEOPLE, isClosed, type BoardView, type MemberRow, type TaskRow } from "../shared/contract.ts";
+import { LIMITS, PEOPLE, isClosed, needsPerson, type BoardView, type MemberRow, type TaskRow } from "../shared/contract.ts";
 
 const DAY = 86_400_000;
 
@@ -22,58 +22,96 @@ export function due(date: string, long = false, now = Date.now()): string {
 
 export type Group = "needs" | "working" | "next" | "closed";
 
-const forPerson = (task: TaskRow) => task.for?.id === PEOPLE && task.state === "open";
-
 // WHY: a plan step lives inside its task's row, unless a person has to act on it, so it rises to the list where they will see it
-export const onList = (task: TaskRow) => !task.parent || task.state === "needs-person" || task.need === "ok" || forPerson(task);
+export const onList = (task: TaskRow) => !task.parent || needsPerson(task);
 
 export function groupOf(task: TaskRow): Group {
   if (isClosed(task.state)) return "closed";
-  if (task.state === "needs-person" || task.need === "ok" || forPerson(task)) return "needs";
+  if (needsPerson(task)) return "needs";
   return task.state === "working" ? "working" : "next";
 }
 
 export const listName = (view: BoardView, id: string) => view.lists.find((list) => list.id === id)?.name ?? "General";
 
-export function lineOf(task: TaskRow, view: BoardView): string {
+// WHY: an agent's hold runs a lease past its last call, so one that isn't calling and has under half its lease left has gone quiet, and the person sees when the task comes back
+function quiet(task: TaskRow, view: BoardView, now = Date.now()): string | null {
+  if (task.state !== "working" || task.holder?.kind !== "agent" || !task.leaseUntil) return null;
+  const holder = view.members.find((member) => member.id === task.holder?.id);
+  if (!holder || holder.live || task.leaseUntil - now > (LIMITS.leaseSeconds * 1000) / 2) return null;
+  return `${holder.name} hasn't checked in for a while. Unless it does, this goes back to Up next at ${clock(task.leaseUntil)}`;
+}
+
+// WHY: a task on a list no agent works on waits for a person, so the row says so instead of promising anyone
+const nobodyTakes = (task: TaskRow, view: BoardView) => {
+  const agents = view.members.filter((member) => member.kind === "agent" && member.status === "active");
+  return agents.length > 0 && !agents.some((agent) => !agent.lists || agent.lists.includes(task.list));
+};
+
+// WHY: a row's line is one phrase under its title, so a full stop at its end, often from an agent's own note, is dropped and every row reads alike
+export const lineOf = (task: TaskRow, view: BoardView): string => phrase(task, view).replace(/(?<![.…])\.$/, "");
+
+function phrase(task: TaskRow, view: BoardView): string {
   const title = (id: string) => view.tasks.find((one) => one.id === id)?.title ?? id;
-  if (task.need === "ok") return `${task.addedBy.name} added this. OK it so other agents can take it`;
+  if (task.need === "ok") return task.plan ? `${task.addedBy.name} made this plan. Start it, or ask for changes` : `${task.addedBy.name} added this. Other agents can start it once you say OK`;
+  if (task.need === "offer") return `${task.addedBy.name} is offering this. Take it on?`;
+  if (task.need === "stuck") return task.plan ? "A step failed. Reopen it, or stop the plan" : `${task.stuckOn ?? "A task it waits on"} failed, so this can't start`;
   if (task.need === "answer") return `${task.holder?.name ?? "An agent"} asks: ${task.question ?? "a question"}`;
-  if (task.need === "review") return task.result ?? `${task.holder?.name ?? "An agent"} finished and asks for your review`;
-  if (task.state === "working") return task.plan ? "" : `${task.holder?.name ?? "Someone"} has it${task.note ? `. ${task.note}` : ""}`;
+  if (task.need === "review") return task.result ?? `${task.holder?.name ?? "An agent"} finished. Take a look when you can`;
+  if (task.state === "working" && task.next) return `${task.holder?.name ?? "Someone"} is waiting: ${task.next}`;
+  if (task.state === "working") return quiet(task, view) ?? (task.plan ? "" : `${task.holder?.name ?? "Someone"} is working on it${task.note ? `. ${task.note}` : ""}`);
   if (task.state === "blocked") return `Starts after ${title(task.blockedBy[0] ?? "")}${task.blockedBy.length > 1 ? ` and ${task.blockedBy.length - 1} more` : ""}`;
   if (task.state === "done") return task.result ?? "Done";
-  if (task.state === "failed") return `Failed. ${task.why ?? ""}`.trim();
+  if (task.state === "failed") return task.why ? `Couldn't be completed: ${task.why}` : "Couldn't be completed";
   if (task.state === "stopped") return "Stopped";
   if (task.for?.id === PEOPLE) return `${task.addedBy.name} left this for you to decide`;
-  if (task.for) return `For ${task.for.name}`;
-  return view.lists.length > 1 ? `Anyone on ${listName(view, task.list)} can take it` : "Anyone can take it";
+  if (task.for) return task.for.id === view.me.id ? "For you" : `For ${task.for.name}`;
+  if (nobodyTakes(task, view)) return `No agent here works on ${listName(view, task.list)} yet`;
+  return view.lists.length > 1 ? `Anyone who works on ${listName(view, task.list)} can pick this up` : "Anyone can pick this up";
 }
 
 export function stateLine(task: TaskRow): string {
   if (task.need === "review") return "Needs your review";
   if (task.need === "answer") return "Needs your answer";
-  if (task.need === "ok") return "Needs your OK";
+  if (task.need === "ok") return task.plan ? "Waiting for you to start it" : "Needs your OK";
+  if (task.need === "offer") return "Offered to you";
+  if (task.need === "stuck") return task.plan ? "A step failed" : "Can't start";
   if (task.plan) return task.state === "done" ? "Plan, done" : `Plan, ${task.plan.done} of ${task.plan.total} done`;
   if (task.state === "working") return "Working";
-  if (task.state === "blocked") return "Waiting";
-  if (task.state === "open") return "Open";
-  const word = task.state === "done" ? "Done" : task.state === "failed" ? "Failed" : "Stopped";
+  if (task.state === "blocked") return "Waiting on another task";
+  if (task.state === "open") return "Up next";
+  const word = task.state === "done" ? "Done" : task.state === "failed" ? "Couldn't be completed" : "Stopped";
   return task.closedAt ? `${word}, ${when(task.closedAt)}` : word;
 }
 
-export const actionOf = (task: TaskRow): string | null => (task.need === "review" ? "Review" : task.need === "answer" ? "Answer" : task.need === "ok" ? "OK" : null);
+export const many = (count: number, one: string, more: string) => `${count === 0 ? "no" : count} ${count === 1 ? one : more}`;
 
-const PLACES = { terminal: "Agent in a terminal", chat: "Agent in a chat app", server: "Agent on a server" } as const;
+export const actionOf = (task: TaskRow): string | null => (task.need === "review" ? "Review" : task.need === "answer" ? "Answer" : task.need === "ok" ? (task.plan ? "Start" : "OK") : task.need === "offer" ? "Take it on" : task.need === "stuck" ? "Open" : null);
+
+const PLACES = { terminal: "Agent in a terminal", chat: "Agent in a chat app", server: "Agent on a server", cloud: "Agent in the cloud" } as const;
 const ROLES = { manage: "Can manage", do: "Can do tasks", view: "Can view" } as const;
 
 export function memberLine(member: MemberRow, view: BoardView): string {
   if (member.kind === "person") return `${member.you ? "You. " : ""}${ROLES[member.role]}${!member.you && member.live ? ". Here now" : ""}`;
   const lists = member.lists ? member.lists.map((id) => listName(view, id)) : null;
   const works = !lists ? "Works on all lists" : !lists.length ? "Works on no list" : `Works on ${lists.length > 1 ? `${lists.slice(0, -1).join(", ")} and ${lists.at(-1)}` : lists[0]}`;
-  const away = !member.live && member.seenAt ? `. Away since ${when(member.seenAt)}` : !member.live ? ". Hasn't called yet" : "";
   const named = member.client && member.client !== member.name ? member.client : null;
-  return `${named ? `${named}, ${PLACES[member.where ?? "terminal"].replace("Agent ", "")}` : PLACES[member.where ?? "terminal"]}. ${works}${away}`;
+  return `${named ? `${named}, ${PLACES[member.where ?? "terminal"].replace("Agent ", "")}` : PLACES[member.where ?? "terminal"]}. ${member.role === "view" ? "Can only offer tasks" : works}. ${presence(member)}${wakes(member)}`;
+}
+
+const MINUTE = 60_000;
+
+function presence(member: MemberRow, now = Date.now()): string {
+  if (member.live) return "Ready for tasks";
+  if (!member.seenAt) return "Hasn't connected yet";
+  const minutes = Math.floor((now - member.seenAt) / MINUTE);
+  if (minutes < 60) return `Last seen ${minutes <= 1 ? "a minute" : `${minutes} minutes`} ago`;
+  return `Away since ${when(member.seenAt)}`;
+}
+
+function wakes(member: MemberRow): string {
+  if (!member.hook) return "";
+  if (member.hook.failing) return `. Its ${member.hook.routine ? "routine" : "webhook"} keeps failing`;
+  return member.hook.routine ? ". Wakes as a Claude Code routine" : member.hook.agentSet ? ". Wakes by a webhook it set up" : ". Wakes by webhook";
 }
 
 export const slug = (title: string) =>
