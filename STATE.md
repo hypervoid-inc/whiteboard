@@ -162,6 +162,13 @@ Checked with the real runner against the dev server and a stand-in for `claude` 
 
 Still true, and not fixed here: an agent in a chat app (Claude or ChatGPT in a browser) can't be started by the board, only when its person opens a chat or through a routine set in Share; Construct Computer checks every 30 minutes rather than at once; a task for anyone starts a session on every agent allowed on its list and only the first takes it; whether Claude Code's `--permission-mode auto` lets a headless session edit files and run commands without asking hasn't been tried with a real model.
 
+## Live, 11 December 2026
+
+- The code is public at https://github.com/hypervoid-inc/whiteboard (made by the founder's ask, history checked for secrets first).
+- Production is the Worker `whiteboard` on the Construct Cloudflare account, at https://whiteboard.construct.computer. Use the CLI's `construct` profile (`pnpm exec cf ... --profile construct`); the default profile is another account.
+- The first deploy was made from this machine and set the Worker secrets `WB_SECRET`, `VAPID_PUBLIC` and `VAPID_PRIVATE`, freshly generated and kept nowhere else. Never set them again: a new `WB_SECRET` breaks every sealed webhook, routine and push subscription, and a new VAPID pair breaks every phone's notifications.
+- Cloudflare Workers Builds deploys every push to `main`: build command `pnpm check`, deploy command `pnpm run deploy`, previews off, with the account's existing build token, like `v3-landing`.
+
 ## Founder has not confirmed
 
 Limits (500 open tasks, 20 lists, 30 agents, 20 people, 10 new boards an hour per network, 7 days unopened, 90 days idle, 300 second waits), the `wb_` tool names, priority and due date as fields, review of agents' work on by default, and the combined faces and Share control in the header.
