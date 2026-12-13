@@ -5,7 +5,7 @@ import { runnerScript, setupText } from "../shared/setup.ts";
 import { api, openapi } from "./api.ts";
 import { boardMarkdown, taskMarkdown } from "./markdown.ts";
 import { mcp } from "./mcp.ts";
-import { NO_KEY, bearer, call, say, stubOf } from "./service.ts";
+import { bearer, call, keyless, say, stubOf } from "./service.ts";
 import { metadata, readClient, registration, resource, signClient } from "./oauth.ts";
 import { vboard } from "./vboard.ts";
 import { boardOf } from "../shared/contract.ts";
@@ -70,7 +70,7 @@ const app = new Hono<{ Bindings: Env }>()
     const wantsMarkdown = url.pathname.endsWith(".md") || (c.req.header("accept") ?? "").includes("text/markdown");
     if (!wantsMarkdown) return unlisted(await c.env.ASSETS.fetch(c.req.raw));
     const token = bearer(c.req.raw);
-    if (!token) return say(NO_KEY);
+    if (!token) return say(keyless(c.req.raw));
     const ctx = c.executionCtx as unknown as ExecutionContext;
     const task = /^\/b\/[^/]+\/t\/([^/.]+)/.exec(url.pathname)?.[1];
     const got = await call(ctx, token, task ? "read" : "view", task ? { id: task } : {});

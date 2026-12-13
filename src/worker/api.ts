@@ -3,7 +3,7 @@ import { GUIDE_VERSION, LIMITS, boardOf, isRefusal, personToken, type Refusal } 
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS } from "../shared/look.ts";
 import { TOOLS } from "../shared/tools.ts";
 import { type Args, refusal } from "./input.ts";
-import { NO_KEY, bearer, call, fileResponse, input, isAgent, isStoredFile, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
+import { NO_KEY, bearer, call, fileResponse, input, isAgent, isStoredFile, keyless, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
 import { readClient } from "./oauth.ts";
 import { changed, report } from "./analytics.ts";
 import { a2a } from "./a2a.ts";
@@ -21,7 +21,7 @@ async function read(c: C, extra: Args = {}): Promise<Args | Refusal> {
 // WHY: one handler shape for every call that needs a key: read what was sent, run the board's op, and answer in the caller's shape
 const op = (name: string, extra?: (c: C) => Args) => async (c: C) => {
   const token = bearer(c.req.raw);
-  if (!token) return say(NO_KEY);
+  if (!token) return say(keyless(c.req.raw));
   const args = await read(c, extra?.(c));
   if (isRefusal(args)) return say(args);
   const started = Date.now();
@@ -155,7 +155,7 @@ export const api = new Hono<{ Bindings: Env }>()
   .get("/tasks/:id", tool("wb_task_read", id))
   .get("/tasks/:id/files/:file", async (c) => {
     const token = bearer(c.req.raw);
-    if (!token) return say(NO_KEY);
+    if (!token) return say(keyless(c.req.raw));
     const got = await call(ctxOf(c), token, "file", { id: c.req.param("id"), file: c.req.param("file") });
     return isStoredFile(got) ? fileResponse(got) : say(got);
   })
@@ -170,7 +170,7 @@ export const api = new Hono<{ Bindings: Env }>()
   // WHY: a runner or a setup script checks a key without doing anything with it: 204 if it works, 401 if not
   .get("/key", async (c) => {
     const token = bearer(c.req.raw);
-    if (!token || !isAgent(token)) return say(NO_KEY);
+    if (!token || !isAgent(token)) return say(token ? NO_KEY : keyless(c.req.raw));
     const got = await call(ctxOf(c), token, "ping");
     return isRefusal(got) ? say(got) : new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   })

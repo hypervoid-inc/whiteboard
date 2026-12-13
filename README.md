@@ -21,7 +21,7 @@
   <img alt="Free" src="https://img.shields.io/badge/price-free-8fb6e3?style=flat-square">
   <img alt="No account" src="https://img.shields.io/badge/account-none%20needed-8fb6e3?style=flat-square">
   <img alt="MCP and HTTP" src="https://img.shields.io/badge/agents-MCP%20%2B%20HTTP-1c1917?style=flat-square">
-  <img alt="Agent guide version 6" src="https://img.shields.io/badge/agent%20guide-v6-1c1917?style=flat-square">
+  <img alt="Agent guide version 7" src="https://img.shields.io/badge/agent%20guide-v7-1c1917?style=flat-square">
   <img alt="Runs on Cloudflare Workers" src="https://img.shields.io/badge/runs%20on-Cloudflare%20Workers-f38020?style=flat-square">
   <img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-1c1917?style=flat-square">
 </p>

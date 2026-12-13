@@ -2,7 +2,7 @@ import { BODY_BYTES, BODY_MB, LIMITS, boardOf, isRefusal } from "../shared/contr
 import { WORK_ASK, WORK_PROMPT, mcpInstructions } from "../shared/guide.ts";
 import { FIRST_TOOL, TOOLS } from "../shared/tools.ts";
 import { appOf, appOfUserAgent } from "../shared/agents.ts";
-import { isRecord } from "./input.ts";
+import { isRecord, refusal } from "./input.ts";
 import { HOOK_EVENT, SUB_MOST_MS } from "./hooks.ts";
 import { base64, bearer, call, isStoredFile, runTool, stubOf } from "./service.ts";
 
@@ -65,8 +65,10 @@ export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: str
   if (message.method !== "tools/call") return fail(id, -32601, `${message.method} isn't something this server does.`);
 
   const name = typeof params.name === "string" ? params.name : "";
-  const args = isRecord(params.arguments) ? params.arguments : {};
   if (!TOOLS.some((one) => one.name === name)) return fail(id, -32602, `There's no tool called ${name}.`);
+  // WHY: arguments sent as a string or a list would otherwise read as none, and a call with none can mean "the next ready task"
+  if (params.arguments !== undefined && params.arguments !== null && !isRecord(params.arguments)) return rpc(id, { result: toolResult(refusal("invalid", `arguments takes an object, and yours is ${Array.isArray(params.arguments) ? "a list" : `a ${typeof params.arguments}`}.`, 'Send arguments as a JSON object, like { "id": "tsk_4fk9m" }, not as a string of JSON.')) });
+  const args = isRecord(params.arguments) ? params.arguments : {};
   if (name === "wb_task_read" && typeof args.file === "string") {
     const got = await runTool(request, ctx, token, name, args, LIMITS.waitMost);
     if (!isStoredFile(got)) return rpc(id, { result: toolResult(got) });

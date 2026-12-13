@@ -9,6 +9,10 @@ import { waitAnswer, waitFor, type Since } from "./wait.ts";
 const HOUR = 60 * 60_000;
 
 export const NO_KEY = refusal("not_allowed", "That call needs your key.", "Send it as the header Authorization: Bearer, read from its file by a command.");
+export const NOT_A_KEY = refusal("not_allowed", "Your Authorization header isn't a Whiteboard key.", `Send only the ${KEY_PREFIX} key after "Bearer ", with no quotes or anything else around it, read from its file by a command.`);
+
+// WHY: a header that's there but holds something else (a quoted key, a key without Bearer, a whole file) is a different mistake from sending no key, and needs a different fix
+export const keyless = (request: Request) => (request.headers.get("authorization")?.trim() ? NOT_A_KEY : NO_KEY);
 
 export const stubOf = (ctx: ExecutionContext, board: string) => ctx.exports.Board.getByName(board);
 
@@ -51,13 +55,13 @@ export function shaped(token: string, op: string, result: unknown): unknown {
 
 export function status(result: unknown): number {
   if (!isRefusal(result)) return 200;
-  return result === NO_KEY ? 401 : STATUS[result.error.code];
+  return result === NO_KEY || result === NOT_A_KEY ? 401 : STATUS[result.error.code];
 }
 
 export function say(result: unknown): Response {
   const headers: Record<string, string> = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
   if (isRefusal(result) && result.error.retry_after) headers["Retry-After"] = String(result.error.retry_after);
-  if (result === NO_KEY) headers["WWW-Authenticate"] = 'Bearer realm="whiteboard"';
+  if (result === NO_KEY || result === NOT_A_KEY) headers["WWW-Authenticate"] = 'Bearer realm="whiteboard"';
   return Response.json(result, { status: status(result), headers });
 }
 
@@ -160,7 +164,7 @@ async function runToolNow(request: Request, ctx: ExecutionContext, token: string
   try {
     if (name === "wb_board_new") return await newBoard(request, ctx, args, false);
     if (name === "wb_feedback") return feedback(request, token, args);
-    if (!token) return NO_KEY;
+    if (!token) return keyless(request);
     if (name === "wb_task_wait") return await wait(ctx, token, args, waitMost, stop);
     if (name === "wb_task_read" && typeof args.file === "string") return await call(ctx, token, "file", args);
     const op = OPS[name];

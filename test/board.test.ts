@@ -318,6 +318,17 @@ describe("how work moves", () => {
     expect(view.tasks.find((task) => task.id === after.id)!.state).toBe("blocked");
   });
 
+  it("keeps a re-sent plan's order, so a step still waits on the step it names once a person OKs it", async () => {
+    const { call, builder, ines, agent } = await board();
+    const first = await call(builder, "add", { title: "Move the blog", plan: [{ title: "Export posts" }, { title: "Import posts", blocked_by: [1] }] });
+    const again = await call(builder, "add", { replaces: first.id, plan: [{ title: "Export posts and images" }, { title: "Import posts", blocked_by: [1] }] });
+    await call(ines, "decide", { id: first.id, answer: "ok" });
+    const scout = await agent("Scout");
+    expect(await call(scout, "take", { id: again.steps[1] })).toMatchObject({ error: { code: "not_allowed" } });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    expect(view.tasks.find((task) => task.id === again.steps[1])!.state).toBe("blocked");
+  });
+
   it("sends failed checked work back to whoever did it, and runs the check again after the fix", async () => {
     const { call, builder, ines, agent } = await board();
     const tester = await agent("Tester");

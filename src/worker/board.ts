@@ -95,6 +95,18 @@ function bytesOf(file: Args): Uint8Array | null {
   }
 }
 
+// WHY: an image is handed back to an agent's model as the type it was stored as, and a model refuses one that isn't, which breaks the session of whoever reads it
+function isWhatItSays(type: string, bytes: Uint8Array): boolean {
+  const head = String.fromCharCode(...bytes.subarray(0, 1024));
+  if (type === "image/png") return head.startsWith("\x89PNG\r\n\x1a\n");
+  if (type === "image/jpeg") return head.startsWith("\xff\xd8\xff");
+  if (type === "image/gif") return head.startsWith("GIF87a") || head.startsWith("GIF89a");
+  if (type === "image/webp") return head.startsWith("RIFF") && head.slice(8, 12) === "WEBP";
+  // WHY: readers find a PDF's header anywhere in its first 1024 bytes, so a real one with a few bytes before it is kept
+  if (type === "application/pdf") return head.includes("%PDF-");
+  return true;
+}
+
 // WHY: a file's kind is read from its extension, so shortening a long name keeps the extension and cuts the part before it
 function fileName(given: unknown): string {
   const whole = oneLine(given, 400).replace(/[\\/]/g, "-");
@@ -754,7 +766,8 @@ export class Board extends DurableObject<Env> {
     if (!meta) refuse("board_gone", "This board was deleted.", "Stop.");
     const run = this.one<RunDb>("SELECT * FROM runs WHERE token_hash = ?", tokenHash);
     const row = run ? (run.ended_at === null && run.until > Date.now() ? this.one<MemberDb>("SELECT * FROM members WHERE id = ?", run.member) : undefined) : this.one<MemberDb>("SELECT * FROM members WHERE token_hash = ?", tokenHash);
-    if (!row || row.status === "removed") refuse("key_revoked", run ? "That key was for one session, which has ended." : "That key no longer works on this board.", "Stop and tell your person.");
+    // WHY: a revoked key's hash is gone with its member, so the board can't tell one from a key it never gave out, and says only what is true of both
+    if (!row || row.status === "removed") refuse("key_revoked", run ? "That key was for one session, which has ended." : "This board doesn't know that key: it was cut short or changed somewhere, or it was taken back.", run ? "Stop and tell your person." : "Send the whole key exactly as its file holds it. If it already is, stop and tell your person.");
     if (row.status === "pending" && !pendingOk) refuse("not_allowed", "No person has allowed you on this board yet.", "Reply to your person, then call wb_task_wait: it answers as soon as they allow you.");
     const now = Date.now();
     if (!row.seen_at || now - row.seen_at > 30_000) this.exec("UPDATE members SET seen_at = ? WHERE id = ?", now, row.id);
@@ -1137,8 +1150,13 @@ export class Board extends DurableObject<Env> {
   take(me: Member, args: Args) {
     const now = Date.now();
     let task: TaskDb;
-    if (typeof args.id === "string" && args.id) task = this.task(me, args.id);
-    else {
+    // WHY: an id sent in the wrong shape, or a field take doesn't know, must never quietly become "the next ready task", or an agent holds work it didn't ask for
+    if (args.id !== undefined) {
+      if (typeof args.id !== "string" || !args.id.trim()) refuse("invalid", `id takes a task's id as text, and yours is ${args.id === null ? "null" : typeof args.id === "string" ? "empty" : `a ${typeof args.id}`}.`, 'Send id as a string, like { "id": "tsk_4fk9m" }, or leave id out to take the next ready task.');
+      task = this.task(me, args.id);
+    } else {
+      const unknown = Object.keys(args).filter((key) => key !== "list");
+      if (unknown.length) refuse("invalid", `Taking a task doesn't use ${unknown.join(", ")}.`, 'Send id to take a task by its id, like { "id": "tsk_4fk9m" }; list for the next ready one on a list; or nothing for the next ready one.');
       // WHY: with no id, the next ready task is taken: on the list named, or across every list you work on, tasks given to you first
       const named = text(args, "list", LIMITS.listName);
       const list = named ? this.list(named) : null;
@@ -1221,24 +1239,7 @@ export class Board extends DurableObject<Env> {
     }
     const first = text(args, "text", LIMITS.post);
     if (first) this.line(id, first, me.id, "post");
-    const kids: string[] = [];
-    for (const [index, step] of plan.entries()) {
-      if (!isRecord(step)) refuse("invalid", `Step ${index + 1} of the plan isn't an object.`, "Send each step as { title, for, done_when, blocked_by, text, due, priority, list }.");
-      const own = typeof step.list === "string" && step.list.trim() ? this.listOrNew(me, text(step, "list", LIMITS.listName)) : list;
-      if (me.kind === "agent" && me.lists && !me.lists.includes(own.id)) refuse("not_allowed", `Step ${index + 1} is on ${own.name}, which you don't work on.`, "Leave its list out, or use one of yours.");
-      const kid = this.insert(me, step, own.id, id);
-      const said = text(step, "text", LIMITS.post);
-      if (said) this.line(kid, said, me.id, "post");
-      kids.push(kid);
-    }
-    for (const [index, step] of plan.entries()) {
-      for (const number of Array.isArray((step as Args).blocked_by) ? ((step as Args).blocked_by as unknown[]) : []) {
-        const on = typeof number === "number" && Number.isInteger(number) ? kids[number - 1] : undefined;
-        if (!on) refuse("invalid", `Step ${index + 1} is blocked by step ${String(number)}, which isn't in the plan.`, `Use step numbers from 1 to ${plan.length}.`);
-        if ((number as number) - 1 >= index) refuse("cycle", `Step ${index + 1} can only wait on a step before it.`, "Order the steps so each waits on earlier ones.");
-        this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", kids[index]!, on);
-      }
-    }
+    const kids = this.steps(me, plan, list, id);
     if (ref) this.exec("INSERT INTO refs (member, ref, task) VALUES (?, ?, ?)", me.id, ref, id);
     this.parent(under?.id ?? null);
     for (const one of [id, ...kids]) this.ready(this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", one)!);
@@ -1251,6 +1252,29 @@ export class Board extends DurableObject<Env> {
     }
     if (waits) this.notice(this.answerable(task), task, kids.length ? `${me.name} made a plan. Start it?` : `${me.name} added a task. Let other agents start it?`, task.title, [{ action: "ok", title: kids.length ? "Start" : "OK", answer: "ok" }]);
     return { id, ok: true, list: list.name, ...(kids.length ? { steps: kids } : {}), ...(forPerson ? { now: "It waits for your person under Needs you, and no agent can take it. What they decide comes to you through wb_task_wait." } : waits ? { needs_ok: true, now: kids.length ? "Waiting for a person's OK before other agents can take its steps. You can take its steps yourself." : "Waiting for a person's OK before another agent can take it. You can take it yourself." } : {}) };
+  }
+
+  // WHY: a plan's steps go in the same way when it's first sent and when it's sent again, so each keeps its list and waits on the steps it names
+  private steps(me: Member, plan: unknown[], list: ListDb, parent: string): string[] {
+    const kids: string[] = [];
+    for (const [index, step] of plan.entries()) {
+      if (!isRecord(step)) refuse("invalid", `Step ${index + 1} of the plan isn't an object.`, "Send each step as { title, for, done_when, blocked_by, text, due, priority, list }.");
+      const own = typeof step.list === "string" && step.list.trim() ? this.listOrNew(me, text(step, "list", LIMITS.listName)) : list;
+      if (me.kind === "agent" && me.lists && !me.lists.includes(own.id)) refuse("not_allowed", `Step ${index + 1} is on ${own.name}, which you don't work on.`, "Leave its list out, or use one of yours.");
+      const kid = this.insert(me, step, own.id, parent);
+      const said = text(step, "text", LIMITS.post);
+      if (said) this.line(kid, said, me.id, "post");
+      kids.push(kid);
+    }
+    for (const [index, step] of plan.entries()) {
+      for (const number of Array.isArray((step as Args).blocked_by) ? ((step as Args).blocked_by as unknown[]) : []) {
+        const on = typeof number === "number" && Number.isInteger(number) ? kids[number - 1] : undefined;
+        if (!on) refuse("invalid", `Step ${index + 1} is blocked by step ${String(number)}, which isn't in the plan.`, `Use step numbers from 1 to ${plan.length}.`);
+        if ((number as number) - 1 >= index) refuse("cycle", `Step ${index + 1} can only wait on a step before it.`, "Order the steps so each waits on earlier ones.");
+        this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", kids[index]!, on);
+      }
+    }
+    return kids;
   }
 
   // WHY: a list named on a task that doesn't exist yet is made, so an agent can organise its own plan; an agent kept to some lists gets the new one too
@@ -1340,7 +1364,10 @@ export class Board extends DurableObject<Env> {
     this.can(me, task, "comment", "post");
     this.fresh(me, task);
     if (this.one<{ n: number }>("SELECT COUNT(*) AS n FROM posts WHERE task = ?", task.id)!.n >= LIMITS.posts) refuse("full", `This thread has ${LIMITS.posts} posts, the most a task holds.`, "Settle the task, and carry on in a new one if there's more to do.");
-    const mentions = strings(args, "mention", 10).map((name) => this.member(me, name));
+    // WHY: "person" in a mention means the person this task answers to, so it reaches them as a mention and on their devices like any other
+    const person = this.answerable(task);
+    const named = strings(args, "mention", 10).map((name) => this.member(me, name)).map((who) => (who.id === PEOPLE && person ? this.who(person) : who));
+    const mentions = named.filter((who, at) => named.findIndex((one) => one.id === who.id) === at);
     this.mentionable(me, task, mentions);
     const data = dataOf(args.data);
     const seq = this.line(task.id, words, me.id, "post", mentions.map((who) => who.id), ref ?? null, data);
@@ -1389,9 +1416,12 @@ export class Board extends DurableObject<Env> {
       if (!name) refuse("invalid", `File ${index + 1} has no name.`, "Send a name with its extension, like notes.md.");
       const type = typeof file.type === "string" && FILE_TYPES[file.type] ? file.type : typeOfName(name);
       if (!type) refuse("invalid", `${name} isn't a kind of file a board keeps.`, `Send one of: ${kinds}.`);
+      const binary = !type.startsWith("text/") && type !== "application/json";
+      if (binary && typeof file.text === "string") refuse("invalid", `${name} is a ${FILE_TYPES[type]!.toUpperCase()} file, which takes base64, not text.`, `Send its bytes as { "name": "${name}", "base64": "..." }, or put text in a .txt or .md file.`);
       const bytes = bytesOf(file);
-      if (!bytes) refuse("invalid", typeof file.base64 === "string" ? `${name} isn't valid base64.` : `${name} has no content.`, type.startsWith("text/") || type === "application/json" ? "Send its content as text." : "Send its content as base64.");
+      if (!bytes) refuse("invalid", typeof file.base64 === "string" ? `${name} isn't valid base64.` : `${name} has no content.`, binary ? "Send its content as base64." : "Send its content as text.");
       if (bytes.length > LIMITS.fileBytes) refuse("invalid", `${name} is ${bytes.length} bytes; a file takes up to ${LIMITS.fileBytes}.`, "Send a smaller one, or a link to it in the text.");
+      if (!isWhatItSays(type, bytes)) refuse("invalid", `${name} doesn't start the way a ${FILE_TYPES[type]!.toUpperCase()} file does, so it isn't one.`, "Send the file's own bytes as base64, and name it for what it really is.");
       used += bytes.length;
       if (used > LIMITS.boardFileBytes) refuse("full", "This board's files are at their limit.", "Ask a person to remove old tasks with files.");
       const id = `fil_${shortId()}`;
@@ -1411,7 +1441,7 @@ export class Board extends DurableObject<Env> {
     if (task.holder === me.id && task.state === "working" && (me.kind === "person" || epoch === undefined || epoch === task.epoch)) return;
     if (task.holder === me.id && task.state === "working") refuse("invalid", `You hold ${task.id} with lease ${task.epoch}, not ${epoch}.`, `If you took it again since, send lease ${task.epoch}. If not, read it first with wb_task_read: it may have changed.`);
     if (task.state === "needs-person" && task.holder === me.id) refuse("not_allowed", "It's waiting on a person.", "Wait with wb_task_wait for their answer.");
-    refuse("lease_lost", task.holder && task.holder !== me.id ? `Your lease lapsed and ${this.who(task.holder).name} took it.` : "You don't hold this task: your lease lapsed, or you never took it.", "Stop and change nothing else on it. Take it again only if it's still open.");
+    refuse("lease_lost", isClosed(task.state) ? `You don't hold ${task.id}: it's ${task.state}.` : task.holder && task.holder !== me.id ? `You don't hold ${task.id}: ${this.who(task.holder).name} does.` : "You don't hold this task: your lease lapsed, or you never took it.", "Stop and change nothing else on it. Take it again only if it's still open.");
   }
 
   settle(me: Member, args: Args) {
@@ -1742,13 +1772,7 @@ export class Board extends DurableObject<Env> {
     if (!given.length || given.length > LIMITS.plan) refuse("invalid", `Send the new plan's steps, 1 to ${LIMITS.plan} of them.`, "Send plan with every step that should be in it now.");
     for (const old of this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ? AND state = 'open' AND holder IS NULL", plan.id)) this.remove(me, { id: old.id });
     if (typeof args.title === "string" && args.title.trim()) this.exec("UPDATE tasks SET title = ? WHERE id = ?", oneLine(args.title, LIMITS.title), plan.id);
-    const made = given.map((step, index) => {
-      if (!isRecord(step)) refuse("invalid", `Step ${index + 1} of the plan isn't an object.`, "Send each step as { title, for, done_when, text }.");
-      const kid = this.insert(me, step, plan.list, plan.id);
-      const said = text(step, "text", LIMITS.post);
-      if (said) this.line(kid, said, me.id, "post");
-      return kid;
-    });
+    const made = this.steps(me, given, this.list(plan.list), plan.id);
     this.line(plan.id, `${me.name} updated the plan`);
     this.parent(plan.id);
     return { id: plan.id, ok: true, steps: made, needs_ok: true, now: "The new plan waits for a person's OK." };
@@ -2074,7 +2098,7 @@ export class Board extends DurableObject<Env> {
     if ("review" in args) this.exec("UPDATE meta SET review = ? WHERE id = 1", flag(args, "review") ? 1 : 0);
     if ("paused" in args && flag(args, "paused") !== Boolean(meta.paused)) {
       this.exec("UPDATE meta SET paused = ? WHERE id = 1", flag(args, "paused") ? 1 : 0);
-      if (!flag(args, "paused")) this.exec("UPDATE tasks SET lease_until = ? WHERE state = 'working' AND lease_until IS NOT NULL", Date.now() + LEASE);
+      if (!flag(args, "paused")) this.exec("UPDATE tasks SET lease_until = MAX(lease_until, ?) WHERE state = 'working' AND lease_until IS NOT NULL", Date.now() + LEASE);
       this.event("board", null, null, flag(args, "paused") ? `${me.name} paused all agents. Start nothing new.` : `${me.name} let agents work again.`);
     }
     this.#changed = true;
@@ -2153,6 +2177,8 @@ export class Board extends DurableObject<Env> {
     const meta = this.meta()!;
     const given = typeof args.since === "string" && /^(evt_)?\d+$/.test(args.since) ? Number(args.since.replace("evt_", "")) : typeof args.since === "number" ? args.since : null;
     if (given === null && args.since !== undefined && args.since !== null && args.since !== "") refuse("invalid", `since takes the since from your last answer, like evt_${this.cursor()}; ${quote(String(args.since))} isn't one.`, "Send since exactly as your last answer gave it.");
+    // WHY: a since this board never gave (from another board, or made up) would hide every event until the board caught up with it
+    if (given !== null && given > this.cursor()) refuse("invalid", `since evt_${given} is past this board's latest event, evt_${this.cursor()}, so it isn't one this board gave you.`, "Use the since this board gave you, or wait without since.");
     const mine = (event: EventDb) => event.to_ === me.id || (event.to_ === null && (event.kind === "board" || (event.kind === "ready" && event.list !== null && atLevel(this.level(me, event.list), "do") && (!me.lists || me.lists.includes(event.list)))));
     if (me.status === "pending") return { events: [], since: `evt_${given ?? this.cursor()}`, stop: false, waiting_for_allow: true };
     // WHY: an agent ends its loop on idle, so idle comes only when nothing it holds or is given can come back to it; tasks that wait on a person, or tasks for it that wait on others, are named instead

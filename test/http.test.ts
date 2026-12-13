@@ -68,6 +68,17 @@ describe("over HTTP", () => {
     expect(wait.body.error).toMatchObject({ code: "invalid", message: expect.stringContaining("seconds") });
   });
 
+  it("refuses a take whose id is the wrong shape, and takes nothing in its place", async () => {
+    const { key, person } = await agentBoard();
+    const added = await http("/api/v1/tasks", { token: person, json: { title: "Write the FAQ section" } });
+    const asNumber = await http("/api/v1/tasks/take", { token: key, json: { id: 5 } });
+    const asNull = await http("/api/v1/tasks/take", { token: key, json: { id: null } });
+    const misnamed = await http("/api/v1/tasks/take", { token: key, form: { task_id: added.body.id } });
+    const asString = said(await rpc("tools/call", { name: "wb_task_take", arguments: JSON.stringify({ id: added.body.id }) }, key));
+    for (const refused of [asNumber.body, asNull.body, misnamed.body, asString]) expect(refused.error).toMatchObject({ code: "invalid", next: expect.stringContaining('"id"') });
+    expect((await http("/api/v1/tasks?mine=true", { token: key })).body.tasks).toEqual([]);
+  });
+
   it("cuts a long board title between characters, never through one", async () => {
     const made = await http("/api/v1/boards", { form: { title: `${"a".repeat(59)}🚀 launch` }, headers: { "CF-Connecting-IP": "10.9.9.9" } });
     const board = await http("/api/v1/board", { token: made.body.key });
@@ -234,10 +245,22 @@ describe("files", () => {
     const { id } = (await http("/api/v1/tasks", { token: person, json: { title: "Send the chart" } })).body;
     await http(`/api/v1/tasks/${id}/take`, { token: key, json: {} });
     const bytes = new Uint8Array(900_000).fill(65);
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     let binary = "";
     for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
     const posted = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: "chart.png", base64: btoa(binary) }] } });
     expect(posted.body.files?.[0]).toMatchObject({ name: "chart.png", size: 900_000 });
+  });
+
+  it("refuses an image sent as text, or bytes that aren't the image they're named as", async () => {
+    const { key, person } = await agentBoard();
+    const { id } = (await http("/api/v1/tasks", { token: person, json: { title: "Send the chart" } })).body;
+    await http(`/api/v1/tasks/${id}/take`, { token: key, json: {} });
+    const asText = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: "a.png", text: "hello" }] } });
+    const renamed = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: "a.png", base64: btoa("hello") }] } });
+    const pdf = await http(`/api/v1/tasks/${id}/reply`, { token: key, json: { files: [{ name: "a.pdf", base64: btoa("%PDF-1.7\n") }] } });
+    for (const refused of [asText, renamed]) expect(refused.body.error).toMatchObject({ code: "invalid", next: expect.stringContaining("base64") });
+    expect(pdf.body.files?.[0]).toMatchObject({ name: "a.pdf", type: "application/pdf" });
   });
 
   it("keeps a long file name's extension when it shortens the name", async () => {
