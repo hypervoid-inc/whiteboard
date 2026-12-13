@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { LIMITS, type BoardView, type MemberRow } from "../shared/contract.ts";
 import { myName } from "./api.ts";
 import { JoinBox, Joins, useJoinCode } from "./sheets.tsx";
-import { Face, Icon, LookPicker, Popover, Swap, useCopied } from "./ui.tsx";
+import { Face, Icon, LookPicker, Popover, Swap, composing, useCopied } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
 
 export type Stage = "name" | "agent" | "task";
@@ -119,7 +119,7 @@ function NameStep({ view, act, link, onCopied, onPhone, onNext }: { view: BoardV
       }}
     >
       <label className="w-field w-big">
-        <input className="w-bare" value={boardValue} maxLength={LIMITS.boardTitle} placeholder="Board name" aria-label="Board name" enterKeyHint="next" autoFocus onChange={(event) => setBoard(event.target.value)} onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), event.currentTarget.form?.querySelector<HTMLInputElement>("input[aria-label='Your name']")?.focus())} />
+        <input className="w-bare" value={boardValue} maxLength={LIMITS.boardTitle} placeholder="Board name" aria-label="Board name" enterKeyHint="next" autoFocus onChange={(event) => setBoard(event.target.value)} onKeyDown={(event) => event.key === "Enter" && !composing(event) && (event.preventDefault(), event.currentTarget.form?.querySelector<HTMLInputElement>("input[aria-label='Your name']")?.focus())} />
       </label>
       <div className="w-step-row">
         <Popover label="Change your face" className="w-face-button" tip="Change your face" button={<Face who={view.me} size="lg" tip={false} />}>

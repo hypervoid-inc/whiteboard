@@ -154,6 +154,9 @@ export interface MenuItem {
 
 // WHY: one popover for every menu, so they all open the same way, close on a click outside or Escape, and can be walked with the arrow keys. It is placed on the window, not in its parent, so no sheet or scrolling list can cut it off, and it opens upward when there is no room below.
 type Watcher = { onclose: (() => void) | null; destroy: () => void };
+
+// WHY: while Japanese, Chinese or Korean input is picking a candidate, Enter and Escape belong to the input method; Safari reports that Enter with keyCode 229 and isComposing false
+export const composing = (event: { nativeEvent: { isComposing: boolean }; keyCode: number }) => event.nativeEvent.isComposing || event.keyCode === 229;
 const PHONE = "(max-width: 720px)";
 
 // WHY: on a phone a menu opens from the bottom edge, in reach of the thumb that opened it, over a dimmed board; the system back gesture closes it like any sheet
@@ -182,7 +185,8 @@ export function Popover({ button, label, className = "", align = "left", up = fa
     const from = trigger.current?.getBoundingClientRect();
     if (!open || !box || !from) return;
     // WHY: a menu opens in the top layer, so a row that slides or a parent with a transform can't carry it away from its button, and it shows above an open sheet
-    if (!box.matches(":popover-open")) box.showPopover();
+    // WHY: without the Popover API (Safari before 17) the menu still opens, fixed over the page, instead of throwing and blanking it
+    if (typeof box.showPopover === "function" && !box.matches(":popover-open")) box.showPopover();
     if (sheet) return void box.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
     const size = box.getBoundingClientRect();
     const below = innerHeight - from.bottom - 12;
@@ -198,7 +202,8 @@ export function Popover({ button, label, className = "", align = "left", up = fa
   useEffect(() => {
     if (!open) return;
     const away = (event: Event) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false);
+      // WHY: a resize's target is the window, which isn't a node
+      if (!(event.target instanceof Node) || !root.current?.contains(event.target)) setOpen(false);
     };
     const Closer = (window as unknown as { CloseWatcher?: new () => Watcher }).CloseWatcher;
     const watcher = sheet && Closer ? new Closer() : null;
@@ -299,6 +304,7 @@ export function Menu({ items, ...rest }: { button: ReactNode; items: (MenuItem |
 // WHY: a sheet opened from the keyboard appears at once; one opened by a press rises
 export function Sheet({ label, onClose, children, narrow = false, instant = false }: { label: string; onClose: () => void; children: ReactNode; narrow?: boolean; instant?: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const pressedOut = useRef(false);
   const attach = useCallback(
     (node: HTMLDialogElement | null) => {
       dialog.current = node;
@@ -321,8 +327,12 @@ export function Sheet({ label, onClose, children, narrow = false, instant = fals
         onClose();
       }}
       onClose={onClose}
+      // WHY: only a press that starts and ends on the dim around the sheet closes it, so selecting text that runs past its edge doesn't
+      onPointerDown={(event) => {
+        pressedOut.current = event.target === dialog.current;
+      }}
       onClick={(event) => {
-        if (event.target === dialog.current) onClose();
+        if (event.target === dialog.current && pressedOut.current) onClose();
       }}
     >
       <section className="w-sheet" style={narrow ? { maxWidth: 440 } : undefined}>
@@ -442,10 +452,13 @@ export async function copyFetched(text: Promise<string>): Promise<boolean> {
 
 export const NOT_COPIED = "Your browser didn't let Whiteboard copy that. Select the text and copy it yourself.";
 
-export function useCopied(): [boolean, (text: string, refused?: string) => Promise<boolean>] {
+export function useCopied(): [boolean, (text: string | Promise<string>, refused?: string) => Promise<boolean>] {
   const [copied, setCopied] = useState(false);
-  const copy = useCallback(async (text: string, refused = NOT_COPIED) => {
-    if (!(await copyText(text))) {
+  // WHY: text still on its way (a new invite) is copied as a promise inside the press, which Safari needs; if it never comes, whatever made it already said why
+  const copy = useCallback(async (text: string | Promise<string>, refused = NOT_COPIED) => {
+    const done = await (typeof text === "string" ? copyText(text) : copyFetched(text)).catch(() => null);
+    if (done === null) return false;
+    if (!done) {
       toast(refused);
       return false;
     }

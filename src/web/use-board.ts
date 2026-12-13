@@ -208,8 +208,9 @@ export class BoardStore {
   async #load() {
     const task = this.#task;
     if (!task || !this.token) return;
-    const detail = await api<TaskDetail>("GET", `/tasks/${task}`, undefined, this.token).catch(() => null);
-    if (!this.#alive || this.#task !== task) return;
+    // WHY: a blip in the network keeps the open task's question and thread on screen; only a task that is really gone clears it
+    const detail = await api<TaskDetail>("GET", `/tasks/${task}`, undefined, this.token).catch((error: unknown) => (error instanceof Refused && error.code !== "unavailable" ? null : undefined));
+    if (!this.#alive || this.#task !== task || detail === undefined) return;
     const raw = JSON.stringify(detail);
     if (raw === this.#shown.detail) return;
     this.#shown.detail = raw;

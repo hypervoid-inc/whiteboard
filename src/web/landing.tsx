@@ -10,7 +10,11 @@ import { Story } from "./story.tsx";
 import { track } from "./analytics.ts";
 import { Icon, Mark, Menu, Swap, useCopied } from "./ui.tsx";
 
+// WHY: a second press while the first board is still being made would make two boards
+let making = false;
 export async function newBoard(navigate: (to: string) => void) {
+  if (making) return;
+  making = true;
   try {
     const name = myName.get();
     const made = await api<{ id: string; secret: string }>("POST", "/boards", { title: "Untitled board", ...(name ? { name } : {}) }, null, { "X-Whiteboard-Person": "1" });
@@ -19,6 +23,8 @@ export async function newBoard(navigate: (to: string) => void) {
     navigate(`/b/${made.id}`);
   } catch (error) {
     said(error);
+  } finally {
+    making = false;
   }
 }
 
@@ -116,7 +122,8 @@ export function Landing() {
 
   useEffect(() => {
     document.title = "Whiteboard";
-    if (location.hash) document.querySelector(location.hash)?.scrollIntoView();
+    // WHY: a hash that isn't an id (a tracker's #xtor=...) must not throw
+    if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
   }, []);
 
   return (

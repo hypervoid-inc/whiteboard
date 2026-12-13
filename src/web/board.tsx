@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactElement, type ReactNode, type RefObject } from "react";
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { LANE_KEY, LIMITS, PEOPLE, TINTS, needsPerson, personToken, type BoardView, type MemberRow, type Place, type Spot, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { isSaved, known, markSaved, once, toast } from "./api.ts";
@@ -8,7 +8,7 @@ import { qr } from "./qr.ts";
 import { Joins, ListSheet } from "./sheets.tsx";
 import { Setup, keepStage, setupStage, type Stage } from "./first-run.tsx";
 import { TaskPane, type Fetcher } from "./task.tsx";
-import { Dot, Face, Icon, Mark, Menu, Ring, Segmented, Sheet, SheetHead, copyFetched, copyText, leaving, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import { Dot, Face, Icon, Mark, Menu, Ring, Segmented, Sheet, SheetHead, copyFetched, copyText, leaving, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act, Live } from "./use-board.ts";
 import { actionOf, clock, due, groupOf, lineOf, listName, many, onList, when, type Group } from "./words.ts";
 
@@ -155,14 +155,23 @@ function Notes({ children }: { children: ReactElement[] }) {
     () =>
       new ResizeObserver((entries) =>
         setHeights((was) => {
-          const next = { ...was };
+          let next = was;
           // WHY: a stack hidden behind an open task measures 0; it keeps its last height so it comes back as it was
-          for (const { target } of entries) if (target instanceof HTMLElement && target.dataset.key && target.offsetHeight) next[target.dataset.key] = target.offsetHeight;
+          for (const { target } of entries) if (target instanceof HTMLElement && target.dataset.key && target.offsetHeight && was[target.dataset.key] !== target.offsetHeight) next = { ...next, [target.dataset.key]: target.offsetHeight };
+          // WHY: the same heights keep the same object, so observing a card again never causes another render
           return next;
         })
       )
   );
   useEffect(() => () => measure.disconnect(), [measure]);
+  const observe = useCallback(
+    (card: HTMLDivElement | null) => {
+      if (!card) return;
+      measure.observe(card);
+      return () => measure.unobserve(card);
+    },
+    [measure]
+  );
   // WHY: a card is measured before it is first painted, so a notice shows at its own height at once instead of growing in from nothing; until then it keeps its natural height, and later changes come through the observer
   const keys = children.map((child) => String(child.key)).join(" ");
   useLayoutEffect(() => {
@@ -225,11 +234,7 @@ function Notes({ children }: { children: ReactElement[] }) {
           <div
             className="w-note-in"
             data-key={String(child.key)}
-            ref={(card) => {
-              if (!card) return;
-              measure.observe(card);
-              return () => measure.unobserve(card);
-            }}
+            ref={observe}
           >
             {child}
           </div>
@@ -247,6 +252,13 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const [earlier, setEarlier] = useState<TaskRow[] | null>(null);
   const [title, setTitle] = useState("");
   const [naming, setNaming] = useState<"list" | "board" | "rename" | null>(null);
+  // WHY: Escape leaves a name as it was, or a new list unmade; letting the field blur would save it
+  const cancelNaming = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Escape" || composing(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setNaming(null);
+  };
   const addInput = useRef<HTMLTextAreaElement>(null);
   // WHY: N can send you to a card far from where you were looking, so one light runs round its edge as it takes the focus (the founder's ask, 11 December 2026)
   const callNew = useCallback(() => {
@@ -382,6 +394,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   useEffect(() => {
     if (demo) return;
     const key = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       const typing = event.target instanceof HTMLElement && (event.target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName));
       const plain = !typing && !event.metaKey && !event.ctrlKey && !event.altKey && !document.querySelector("dialog[open], .w-pop");
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -584,7 +597,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
           { label: view.paused ? "Let agents work again" : "Pause all agents", run: () => void act("PATCH", "/board", { paused: !view.paused }) },
           ...(demo ? [] : ["line" as const]),
           ...(demo ? [] : [{ label: "Keyboard shortcuts", hint: "?", phone: false, run: () => setSheet("keys") }, "line" as const]),
-          ...(demo ? [] : [{ label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it will be deleted for everyone. You can't undo this.`, yes: "Delete board", run: () => void act("DELETE", "/board").then(() => go({ home: true })) }) }])
+          ...(demo ? [] : [{ label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it will be deleted for everyone. You can't undo this.`, yes: "Delete board", run: () => void act("DELETE", "/board").then((ok) => ok && go({ home: true })) }) }])
         ] as (MenuItem | "line")[])
       : [])
   ];
@@ -1191,7 +1204,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
                     if (typeof name === "string" && name.trim() && name.trim() !== list.name) void act("PATCH", `/lists/${list.id}`, { name: name.trim() });
                   }}
                 >
-                  <input name="name" defaultValue={list.name} maxLength={LIMITS.listName} aria-label="List name" autoFocus onFocus={(event) => event.currentTarget.select()} onBlur={(event) => event.currentTarget.form?.requestSubmit()} />
+                  <input name="name" defaultValue={list.name} maxLength={LIMITS.listName} aria-label="List name" autoFocus onFocus={(event) => event.currentTarget.select()} onBlur={(event) => event.currentTarget.form?.requestSubmit()} onKeyDown={cancelNaming} />
                 </form>
               ) : (
               <button type="button" key={list.id} className={`w-tag${tag === list.id ? " is-on" : ""}`} aria-pressed={tag === list.id} onClick={() => setTag(tag === list.id ? null : list.id)}>
@@ -1226,7 +1239,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
                   if (typeof name === "string" && name.trim()) void act<{ id: string }>("POST", "/lists", { name: name.trim(), tint: TINTS[view.lists.length % TINTS.length] }).then((made) => made && setTag(made.id));
                 }}
               >
-                <input name="name" maxLength={LIMITS.listName} placeholder="List name" aria-label="List name" autoFocus onBlur={(event) => event.currentTarget.form?.requestSubmit()} />
+                <input name="name" maxLength={LIMITS.listName} placeholder="List name" aria-label="List name" autoFocus onBlur={(event) => event.currentTarget.form?.requestSubmit()} onKeyDown={cancelNaming} />
               </form>
             ) : (
               <button type="button" className="w-tag is-icon" aria-label="New list" data-tip="New list" onClick={() => setNaming("list")}>
@@ -1288,6 +1301,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
               enterKeyHint="done"
               onChange={(event) => setTitle(event.target.value)}
               onKeyDown={(event) => {
+                if (composing(event)) return;
                 if (event.key === "Escape" && title) {
                   event.preventDefault();
                   event.stopPropagation();
@@ -1296,7 +1310,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
                   setAddList(null);
                   setAfter(null);
                 }
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                if (event.key === "Enter" && !event.shiftKey && !composing(event)) {
                   event.preventDefault();
                   void add();
                 }
@@ -1383,7 +1397,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
               if (typeof next === "string" && next.trim() && next.trim() !== view.title) void act("PATCH", "/board", { title: next.trim() });
             }}
           >
-            <input name="title" defaultValue={view.title} maxLength={LIMITS.boardTitle} aria-label="Board name" autoFocus onFocus={(event) => event.currentTarget.select()} onBlur={(event) => event.currentTarget.form?.requestSubmit()} />
+            <input name="title" defaultValue={view.title} maxLength={LIMITS.boardTitle} aria-label="Board name" autoFocus onFocus={(event) => event.currentTarget.select()} onBlur={(event) => event.currentTarget.form?.requestSubmit()} onKeyDown={cancelNaming} />
           </form>
         ) : (
           <Menu
@@ -1432,7 +1446,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
         )}
         <label className="w-find w-hide-phone" hidden={fresh}>
           <Icon name="search" size={16} />
-          <input ref={findInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or jump to" aria-label="Search tasks" enterKeyHint="search" autoCapitalize="none" onKeyDown={(event) => event.key === "Enter" && shown[0] && go({ task: shown[0].id })} />
+          <input ref={findInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or jump to" aria-label="Search tasks" enterKeyHint="search" autoCapitalize="none" onKeyDown={(event) => event.key === "Enter" && !composing(event) && shown[0] && go({ task: shown[0].id })} />
           <kbd>⌘K</kbd>
         </label>
         <button type="button" className="button w-share" aria-label={`Share. ${many(view.members.filter((member) => member.kind === "person").length, "person", "people")} and ${many(view.members.filter((member) => member.kind === "agent").length, "agent", "agents")} on this board`} onClick={() => go({ sheet: "share" })}>

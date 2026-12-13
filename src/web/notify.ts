@@ -50,7 +50,9 @@ const fromBase64url = (text: string) => Uint8Array.from(atob(text.replaceAll("-"
 // WHY: with notifications on, this device also asks the board to push what needs this person, so it reaches them with no tab open; each board is asked once per device
 export async function subscribePush(board: string, send: (subscription: PushSubscriptionJSON) => Promise<unknown>): Promise<void> {
   if (pushedFor(board) || !("serviceWorker" in navigator) || !("PushManager" in window) || Notification.permission !== "granted") return;
-  const registration = await navigator.serviceWorker.register("/sw.js");
+  await navigator.serviceWorker.register("/sw.js");
+  // WHY: a worker that was just registered isn't active yet, and subscribing before it is fails until a reload
+  const registration = await navigator.serviceWorker.ready;
   const { key } = (await fetch("/api/v1/push/key").then((response) => response.json())) as { key: string | null };
   if (!key) return;
   const subscription = (await registration.pushManager.getSubscription()) ?? (await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64url(key) }));
@@ -106,11 +108,16 @@ export function useAttention(view: BoardView | null) {
     const task = needs.find((one) => first.startsWith(`${one.id}:`));
     const member = view.members.find((one) => first === `join:${one.id}`);
     const body = task ? `${task.need === "answer" ? "Needs your answer" : task.need === "ok" ? "Needs your OK" : task.need === "review" ? "Ready for your review" : "For you"}: ${task.title}` : member ? `${member.client ?? member.name} wants to join` : "Something needs you";
-    const shown = new Notification(view.title, { body: fresh.length > 1 ? `${body}, and ${fresh.length - 1} more` : body, tag: view.id, icon: "/icon-512.png" });
-    shown.onclick = () => {
-      window.focus();
-      shown.close();
-    };
+    // WHY: Android Chrome refuses the constructor and only shows notifications from a service worker; a missed notification must never take the board down
+    try {
+      const shown = new Notification(view.title, { body: fresh.length > 1 ? `${body}, and ${fresh.length - 1} more` : body, tag: view.id, icon: "/icon-512.png" });
+      shown.onclick = () => {
+        window.focus();
+        shown.close();
+      };
+    } catch {
+      return;
+    }
   }, [view]);
   useEffect(() => () => setIcon(false), []);
 }

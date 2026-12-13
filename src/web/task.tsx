@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { FILE_TYPES, LIMITS, isClosed, typeOfName, type AskField, type BoardView, type Data, type FileRef, type MemberRow, type Post, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { toast } from "./api.ts";
 import { Rich } from "./rich.tsx";
-import { Dot, Face, Icon, Menu, Ring, Skeleton, leaving, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import { Dot, Face, Icon, Menu, Ring, Skeleton, leaving, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
 import { due, lineOf, stateLine, when } from "./words.ts";
 
@@ -79,9 +79,9 @@ function Editable({ value, placeholder, most, onSave, children, multiline = fals
     if (next.trim() !== value) onSave(next.trim());
   };
   return multiline ? (
-    <textarea className="w-area" defaultValue={value} maxLength={most} placeholder={placeholder} autoFocus rows={3} onBlur={(event) => done(event.target.value)} onKeyDown={(event) => (event.key === "Escape" ? setEditing(false) : event.key === "Enter" && !event.shiftKey ? done(event.currentTarget.value) : undefined)} />
+    <textarea className="w-area" defaultValue={value} maxLength={most} placeholder={placeholder} autoFocus rows={3} onBlur={(event) => done(event.target.value)} onKeyDown={(event) => composing(event) || (event.key === "Escape" ? setEditing(false) : event.key === "Enter" && !event.shiftKey ? done(event.currentTarget.value) : undefined)} />
   ) : (
-    <input className="w-area" defaultValue={value} maxLength={most} placeholder={placeholder} autoFocus onBlur={(event) => done(event.target.value)} onKeyDown={(event) => (event.key === "Escape" ? setEditing(false) : event.key === "Enter" ? done(event.currentTarget.value) : undefined)} />
+    <input className="w-area" defaultValue={value} maxLength={most} placeholder={placeholder} autoFocus onBlur={(event) => done(event.target.value)} onKeyDown={(event) => composing(event) || (event.key === "Escape" ? setEditing(false) : event.key === "Enter" ? done(event.currentTarget.value) : undefined)} />
   );
 }
 
@@ -312,6 +312,7 @@ function Composer({ value, onChange, onSend, placeholder, members, action, files
     setCaret(at);
   };
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (composing(event)) return;
     if (offers.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       return setChosen((chosen + (event.key === "ArrowDown" ? 1 : offers.length - 1)) % offers.length);
@@ -420,6 +421,9 @@ function Composer({ value, onChange, onSend, placeholder, members, action, files
 
 const mentioned = (text: string, members: MemberRow[]) => members.filter((member) => text.toLowerCase().includes(`@${member.name.toLowerCase()}`)).map((member) => member.name);
 
+// WHY: a second Enter or press while the first is on its way would post or answer twice; this is seen at once, before React re-renders
+const sending = new Set<string>();
+
 export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: { view: BoardView; detail: TaskDetail | null; id: string; act: Act; close: () => void; open: (id: string) => void; ask: (asking: Asking) => void; fetcher?: Fetcher }) {
   const [reply, setReply] = useState("");
   const [attached, setAttached] = useState<Picked[]>([]);
@@ -460,18 +464,31 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
   const active = view.members.filter((member) => member.status === "active");
   const others = active.filter((member) => !member.you);
   const edit = (body: object) => void act("PATCH", path, body);
-  const run = async (answer: string, text?: string, extra: object = {}) => {
+  // WHY: the field keeps what is typed; a date is saved once its year is a real one, so typing 2026 a digit at a time never saves the year 0002
+  const keepDue = (value: string) => value !== (row.due ?? "") && (value === "" || /^(19|20|21)\d\d-/.test(value)) && edit({ due: value });
+  const send = async (method: string, to: string, body: object) => {
+    if (sending.has(path)) return null;
+    sending.add(path);
     setBusy(true);
-    const ok = await act("POST", `${path}/decide`, { answer, ...(text ? { text } : {}), ...(answer === "approve" ? { version: row.version ?? 0 } : {}), ...extra });
+    const ok = await act(method, to, body).finally(() => sending.delete(path));
     setBusy(false);
+    return ok;
+  };
+  const run = async (answer: string, text?: string, extra: object = {}) => {
+    const ok = await send("POST", `${path}/decide`, { answer, ...(text ? { text } : {}), ...(answer === "approve" ? { version: row.version ?? 0 } : {}), ...extra });
     if (ok) setReply("");
+    return ok;
+  };
+  // WHY: the note goes first, and the work is approved only once the note has landed, so the note is never lost or posted twice
+  const approve = async () => {
+    const note = reply.trim();
+    if (note && !(await send("POST", `${path}/reply`, { text: note }))) return;
+    await run("approve");
   };
   const post = async () => {
     const text = reply.trim();
     if (!text && !attached.length) return;
-    setBusy(true);
-    const ok = await act("POST", `${path}/reply`, { ...(text ? { text, mention: mentioned(text, others) } : {}), ...(attached.length ? { files: attached.map(({ name, type, text: body, base64 }) => ({ name, type, ...(body !== undefined ? { text: body } : { base64 }) })) } : {}) });
-    setBusy(false);
+    const ok = await send("POST", `${path}/reply`, { ...(text ? { text, mention: mentioned(text, others) } : {}), ...(attached.length ? { files: attached.map(({ name, type, text: body, base64 }) => ({ name, type, ...(body !== undefined ? { text: body } : { base64 }) })) } : {}) });
     if (!ok) return;
     setReply("");
     setAttached([]);
@@ -481,17 +498,25 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
     const title = step.trim();
     if (!title) return;
     setStep("");
-    await act("POST", "/tasks", { title: title.slice(0, LIMITS.title), step_of: row.id });
+    // WHY: a refused step comes back to the box, so what was typed is never lost
+    if (!(await act("POST", "/tasks", { title: title.slice(0, LIMITS.title), step_of: row.id }))) setStep((now) => now || title);
   };
 
   const blockers = detail?.blockers ?? [];
   const waiting = blockers.filter((one) => one.state !== "done");
   const startsAfter = waiting.length ? `Starts after ${waiting[0]!.title}${waiting.length > 1 ? ` and ${waiting.length - 1} more` : ""}` : "";
   const candidates = view.tasks.filter((task) => task.id !== row.id && !task.parent && task.parent !== row.id && !isClosed(task.state));
-  const waitsMenu: MenuItem[] = candidates.slice(0, 30).map((task) => {
-    const on = blockers.some((one) => one.id === task.id);
-    return { label: task.title, on, keep: true, run: () => edit({ blocked_by: on ? blockers.filter((one) => one.id !== task.id).map((one) => one.id) : [...blockers.map((one) => one.id), task.id] }) };
-  });
+  // WHY: the menu stays open, so each tick builds on the last one sent, not on what the board showed before it answered
+  const waits = { on: blockers.map((one) => one.id) };
+  const waitsMenu: MenuItem[] = candidates.slice(0, 30).map((task) => ({
+    label: task.title,
+    on: blockers.some((one) => one.id === task.id),
+    keep: true,
+    run: () => {
+      waits.on = waits.on.includes(task.id) ? waits.on.filter((one) => one !== task.id) : [...waits.on, task.id];
+      edit({ blocked_by: waits.on });
+    }
+  }));
   const whoMenu: MenuItem[] = [{ label: "Anyone", on: !row.for, run: () => edit({ for: "" }) }, ...active.map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, hint: member.you ? "You" : member.kind === "agent" ? "Agent" : "", on: row.for?.id === member.id, run: () => edit({ for: member.id }) }))];
   const priorityMenu: MenuItem[] = [
     { label: "High priority", on: row.priority === "high", run: () => edit({ priority: "high" }) },
@@ -514,7 +539,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
         ...(row.owner?.id === view.me.id ? [{ label: row.private ? "Show it to the board" : "Make it private", run: () => edit({ private: !row.private }) }] : []),
         ...(!closed ? [{ label: row.plan ? "Stop plan" : "Stop task", run: () => ask({ title: `Stop "${row.title}"?`, text: `${row.holder && row.holder.id !== view.me.id ? `${row.holder.name} will stop working on it. ` : ""}${row.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => void run("stop") }) }] : [{ label: "Reopen", run: () => void run("reopen") }]),
         "line",
-        { label: row.plan ? "Delete plan" : "Delete task", danger: true, run: () => ask({ title: row.plan ? "Delete this plan?" : "Delete this task?", text: `"${row.title}" goes for good, with its thread${row.plan ? " and its steps" : ""}.`, yes: "Delete", run: () => void act("DELETE", path).then(close) }) }
+        { label: row.plan ? "Delete plan" : "Delete task", danger: true, run: () => ask({ title: row.plan ? "Delete this plan?" : "Delete this task?", text: `"${row.title}" goes for good, with its thread${row.plan ? " and its steps" : ""}.`, yes: "Delete", run: () => void act("DELETE", path).then((ok) => ok && close()) }) }
       ]
     : [];
 
@@ -609,7 +634,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               ))}
             {row.private && <span className="w-dim">Private</span>}
             {canEdit && dating ? (
-              <input type="date" className="w-date" aria-label="Due date" autoFocus value={row.due ?? ""} onChange={(event) => edit({ due: event.target.value })} onBlur={() => setDating(false)} onKeyDown={(event) => (event.key === "Enter" || event.key === "Escape") && setDating(false)} />
+              <input type="date" className="w-date" aria-label="Due date" autoFocus defaultValue={row.due ?? ""} onChange={(event) => keepDue(event.target.value)} onBlur={(event) => (keepDue(event.currentTarget.value), setDating(false))} onKeyDown={(event) => (event.key === "Enter" || event.key === "Escape") && setDating(false)} />
             ) : (
               row.due &&
               (canEdit ? (
@@ -700,7 +725,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
             {canSplit && (
               <label className="w-add is-inline">
                 <Icon name="plus" />
-                <input className="w-bare" aria-label="Add a step" placeholder="Add a step" enterKeyHint="done" value={step} maxLength={LIMITS.title} autoFocus={stepping && !steps.length} onChange={(event) => setStep(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void addStep()} />
+                <input className="w-bare" aria-label="Add a step" placeholder="Add a step" enterKeyHint="done" value={step} maxLength={LIMITS.title} autoFocus={stepping && !steps.length} onChange={(event) => setStep(event.target.value)} onKeyDown={(event) => event.key === "Enter" && !composing(event) && void addStep()} />
               </label>
             )}
           </div>
@@ -828,7 +853,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               <button type="button" disabled={busy || !reply.trim()} data-tip={reply.trim() ? undefined : "Say what to change first"} onClick={() => void run("changes", reply.trim())}>
                 Ask for changes
               </button>
-              <button type="button" className="primary" disabled={busy} onClick={() => void (reply.trim() ? act("POST", `${path}/reply`, { text: reply.trim() }).then(() => run("approve")) : run("approve"))}>
+              <button type="button" className="primary" disabled={busy} onClick={() => void approve()}>
                 {(row.version ?? 1) > 1 ? `Approve version ${row.version}` : "Approve"}
               </button>
             </div>
@@ -857,7 +882,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
                   Ask for changes
                 </button>
               ) : (
-                <button type="button" disabled={busy} onClick={() => ask({ title: "Delete this task?", text: `"${row.title}" goes for good. If ${row.addedBy.name} is working on it, it stops.`, yes: "Delete", run: () => void act("DELETE", path).then(close) })}>
+                <button type="button" disabled={busy} onClick={() => ask({ title: "Delete this task?", text: `"${row.title}" goes for good. If ${row.addedBy.name} is working on it, it stops.`, yes: "Delete", run: () => void act("DELETE", path).then((ok) => ok && close()) })}>
                   Delete
                 </button>
               )}
@@ -868,7 +893,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
           )}
           {row.need === "offer" && (
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-              <button type="button" disabled={busy} onClick={() => void run("notnow").then(close)}>
+              <button type="button" disabled={busy} onClick={() => void run("notnow").then((ok) => ok && close())}>
                 Not now
               </button>
               <button type="button" className="primary" disabled={busy} onClick={() => void run("take")}>

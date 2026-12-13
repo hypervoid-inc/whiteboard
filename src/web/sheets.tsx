@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { MarkId } from "../shared/agents.ts";
 import { FIELD_TYPES, LEVELS, LIMITS, ROUTINE_URL, type BoardView, type FieldType, type Level, type ListField, type ListRow, type MemberRow, type Role, type Where } from "../shared/contract.ts";
 import { constructLink, joinMessage } from "../shared/guide.ts";
-import { Face, Icon, LookPicker, Menu, Popover, Segmented, Sheet, SheetHead, Swap, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import { Face, Icon, LookPicker, Menu, Popover, Segmented, Sheet, SheetHead, Swap, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
 import { listName, memberLine, slug, when } from "./words.ts";
 
@@ -114,11 +114,17 @@ export function Joins({ view, act, first = false, most, onMore }: { view: BoardV
 }
 
 const listItems = (view: BoardView, lists: string[] | null, onChange: (lists: string[] | null) => void): (MenuItem | "line")[] => {
-  const toggle = (id: string) => {
-    const next = lists?.includes(id) ? lists.filter((one) => one !== id) : [...(lists ?? []), id];
-    onChange(next.length && next.length < view.lists.length ? next : null);
+  // WHY: the menu stays open, so a second tick can land before the board answers the first; each tick builds on the last one sent, not on what the board showed
+  let current = lists;
+  const set = (next: string[] | null) => {
+    current = next;
+    onChange(next);
   };
-  return [{ label: "All lists", on: !lists, keep: true, run: () => onChange(null) }, "line", ...view.lists.map((list) => ({ label: list.name, on: Boolean(lists?.includes(list.id)), keep: true, run: () => toggle(list.id) }))];
+  const toggle = (id: string) => {
+    const next = current?.includes(id) ? current.filter((one) => one !== id) : [...(current ?? []), id];
+    set(next.length && next.length < view.lists.length ? next : null);
+  };
+  return [{ label: "All lists", on: !lists, keep: true, run: () => set(null) }, "line", ...view.lists.map((list) => ({ label: list.name, on: Boolean(lists?.includes(list.id)), keep: true, run: () => toggle(list.id) }))];
 };
 
 // WHY: one message connects any agent, so there is nothing to choose first: the message itself says what to do with a terminal and what to ask for without one
@@ -414,7 +420,7 @@ function Member({ member, view, act, ask }: { member: MemberRow; view: BoardView
             aria-label="Name"
             autoFocus
             onFocus={(event) => event.currentTarget.select()}
-            onKeyDown={(event) => (event.key === "Enter" ? event.currentTarget.blur() : event.key === "Escape" ? setNaming(false) : undefined)}
+            onKeyDown={(event) => composing(event) || (event.key === "Enter" ? event.currentTarget.blur() : event.key === "Escape" ? setNaming(false) : undefined)}
             onBlur={(event) => {
               const name = event.target.value.trim();
               setNaming(false);
@@ -580,7 +586,7 @@ export function ShareSheet({ view, act, ask, onClose, connect }: { view: BoardVi
               }
             />
             <span className="w-grow" />
-            <button type="button" className={view.members.some((member) => member.status === "pending") ? "w-copy" : "primary w-copy"} onClick={() => void act<{ code: string }>("POST", "/invites", { role, days }).then((made) => made && copy(`${location.origin}/b/${view.id}#i.${made.code}`, "Your browser didn't let Whiteboard copy the invite link. Press Copy a new link again."))}>
+            <button type="button" className={view.members.some((member) => member.status === "pending") ? "w-copy" : "primary w-copy"} onClick={() => void copy(act<{ code: string }>("POST", "/invites", { role, days }).then((made) => (made ? `${location.origin}/b/${view.id}#i.${made.code}` : Promise.reject(new Error("refused")))), "Your browser didn't let Whiteboard copy the invite link. Press Copy a new link again.")}>
               <Swap done={copied} label="Copy a new link" doneLabel="Copied" />
             </button>
           </div>

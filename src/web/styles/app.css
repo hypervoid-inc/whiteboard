@@ -983,3 +983,21 @@ body:has(.w-tools) .wb .w-toasts { bottom: calc(76px + env(safe-area-inset-botto
 @keyframes w-beam { from { offset-distance: 0%; opacity: 0; } 10% { opacity: 1; } 85% { opacity: 1; } to { offset-distance: 100%; opacity: 0; } }
 @keyframes w-beam-still { 0% { opacity: 0; } 25% { opacity: 1; } 100% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .wb .w-new[data-called]::before { inset: -1px; width: auto; height: auto; border-radius: 15px; background: none; box-shadow: 0 0 0 2px var(--accent-ink), 0 0 12px 2px var(--accent); offset-path: none; animation: w-beam-still 600ms ease-out both; } }
+
+/* Launch review, 13 December 2026 */
+/* WHY: the guide's contents list is for a wide screen; on a phone it stood a full screen above the guide itself, since `.w-docs > nav` outranked the phone helper */
+@media (max-width: 720px) { .wb .w-docs > nav.w-hide-phone { display: none; } }
+/* WHY: on a phone the board's name is what the header is for; tighter gaps give it about 40 more pixels next to the touch targets */
+@media (max-width: 720px) { .wb .w-top { gap: 4px; } }
+/* WHY: a finger leaves the kit's button hover stuck after a tap; on screens that can't hover, a button keeps its resting fill. Placed in the kit's own layer so the app's buttons still win */
+@layer kit.base {
+  @media (hover: none) {
+    :is(button, .button):hover { background: var(--surface); }
+    :is(button, .button).primary:hover { background: var(--primary); }
+    :is(button, .button).accent:hover { background: var(--accent); }
+    :is(button, .button).ghost:hover { background: transparent; color: var(--muted); }
+    :is(button, .button).danger:hover { background: var(--bad); }
+  }
+}
+/* WHY: the kit anchors any [popover] with position-area; our menus, toasts and tooltip place themselves, and Safari's position-area turned a phone's full-width menu sheet into a narrow box */
+.wb .w-pop, .wb .w-toasts, .wb.w-tip { position-area: none; position-try-fallbacks: none; }

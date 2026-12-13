@@ -5,6 +5,8 @@ const DELAY = 400;
 const BELOW = ".w-top, .w-pane > header, .w-nav";
 
 export function installTips() {
+  // WHY: without the Popover API (Safari before 17) tooltips stay off rather than sitting on the page; every control also has its own name
+  if (typeof HTMLElement.prototype.showPopover !== "function") return;
   const tip = document.createElement("div");
   tip.className = "wb w-tip";
   tip.setAttribute("popover", "manual");

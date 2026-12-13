@@ -103,7 +103,7 @@ export async function api<T>(method: string, path: string, body?: object, token?
     method,
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
     ...(sent ? { body: sent } : {}),
-    keepalive: method !== "GET" && (sent?.length ?? 0) < 60_000
+    keepalive: method !== "GET" && (sent ? new Blob([sent]).size : 0) < 60_000
   }).catch(() => null);
   const said: unknown = response ? await response.json().catch(() => DOWN) : DOWN;
   if (isRefusal(said)) throw new Refused(said.error);
@@ -147,7 +147,11 @@ function release(id: number) {
   run?.();
 }
 
-if (typeof window !== "undefined") addEventListener("pagehide", () => [...held.keys()].forEach(release));
+// WHY: a phone freezes or discards a tab put in the background without always firing pagehide, so a held done lands as the page is hidden
+if (typeof window !== "undefined") {
+  addEventListener("pagehide", () => [...held.keys()].forEach(release));
+  document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && [...held.keys()].forEach(release));
+}
 
 export const said = (error: unknown) => toast(error instanceof Refused ? `${error.message} ${error.next}` : "Something went wrong. Try again.");
 
