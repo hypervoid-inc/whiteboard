@@ -265,3 +265,38 @@ Back reopening a task on phones, a swipe sticking mid-redraw, Safari blocking a 
 3. **One "who decides" rule in `src/shared/`**, used by both `board.ts` and the app, so the buttons people see can't drift from what the board allows again.
 4. **Usage numbers for the side doors.** Report `/api/board`, A2A and `/oauth/allow` through `op()`, so D1 and later calls like it have numbers to go on.
 5. **A real-device pass after batches 2 and 9:** the keyboard on an iPhone and an Android phone, push on a device, and Safari on a Mac. None of these has been checked yet.
+
+## Second pass over the ten batches (14 December 2026)
+
+Four reviewers read `009c675..516de9e` against this plan, each with its own slice (board rules, Worker surfaces, runner and agent words, the app), and proved what they could with throwaway tests and a fake board. Nothing below is fixed yet. Proposed as batch 11.
+
+### P1
+
+1. **A paused board fires its alarm every second.** `nextAlarm()` counts a lapsed lease and a skipped routine wake, but `alarm()` sweeps only when not paused and `wakeQuiet()` returns early when paused, so both stay in the past and the next alarm is always now + 1 s until someone unpauses. Measured. Skip both terms while paused.
+2. **A cloud session that leaks its key gets a new paid session at once.** `revokeLeaked()` sets `runs.until = 0` but leaves the task working with the cloud agent, so the next `runs()` ends the run and starts a resumed one with a fresh key; the vendor session that leaked keeps going. Proved. Hand the task back as the 12 hour sweep does.
+
+### P2
+
+3. `free()` keeps `for_`, and a task given to you can be taken at view, so an agent lowered to view takes it straight back; for a cloud agent, `list_share` and `member_edit` each started another session. Proved. Clear `for_` in `free()` when it is that member.
+4. A key or `wbp_` token with a control character inside passes the key-leak rule, then `text()` strips the character and stores it whole; the key keeps working. Proved. Strip control characters in `secretsIn` before matching.
+5. An agent is never woken for work its own call frees: `flush()` skips the caller without setting `wake_at`, so `wakeQuiet()` never retries. Proved with a routine. Mark the caller's wake instead of skipping it.
+6. Private titles still reach people who can't see them: a stopped (now also failed) blocker's title in `stuckOn` and `waits_for`, and a check's "Fix <title>" task. Proved for the first. Name a blocker only to those who `sees()` it.
+7. The runner's `alive()` needs `ps -p`, which slim Linux images lack and busybox doesn't take, so `remove` reports off while the runner keeps going, and a reinstall runs two. Proved. Fall back to `/proc/$PID/cmdline`, then `kill -0`.
+8. The runner drops a `post` on a task the agent left for its person, since look doesn't return that task, so a person's reply there starts no session. Proved runner side. Send that event so the runner counts it.
+9. D7 reaches few agents: the reinstall line is only in `/skill.md`, which setup saved once. Add it to `mcpInstructions`, which every MCP session reads (guide 9 is unreleased, so no bump).
+10. App: the number field is uncontrolled for a task's list fields too, so Cancel and an agent's update don't show. Keep it controlled with its own typed text.
+11. App: the task menu offers Mark done on work waiting for review, and Start working on it on an offer the person can't decide; the board refuses both.
+12. App: `#back` during an in-flight ticket opens a second socket that is never closed, even after leaving the board.
+
+### P3 worth taking with them
+
+- Board: `reply { data: null }` stores an empty post; `drop()`'s person loop skips `parent()`; `inherit()` copies a board manager's stale grants; `take {}` from a person stalls on an offer they can't decide; `add for`, `edit for` and `edit list` can give a task to someone who can't view its list.
+- Worker: `wait.ts` re-reads from a fixed `from`, so 500 invisible events stall a wait; `wb_task_wait` on `/mcp/connect` doesn't answer 401 for a revoked key; the `/.well-known` 404 isn't a refusal.
+- Words: `wb_task_wait`'s description still says waiting counts ready tasks and lets agents end the loop unconditionally; the guide's example still finds only `ready` and shows an idle line the code doesn't send; `wb_task_add` doesn't say offers can't make lists.
+- Docs: the README badge says guide v7; the README's `WB_SECRET` row doesn't say it also signs chat apps' sign-in; STATE.md's 30 minute join line and its "Not fixed" list; DESIGN.md still keeps the demo files.
+- App: canvas notes show Review, OK and Take it on to people who can't decide; "waiting for you" and "once you say OK" on others' decisions; Escape while dragging a frame also closes the task; `URL.canParse` crashes the sign-in page before Safari 17; a rate-limited read shows "That task is gone"; a failed "Show earlier ones" looks empty; search hides on a board with only older history; blockers are still capped at 30.
+- Tests: the private `ready()` test never reaches `ready()`. Batch 3.4 refuses done on review for everyone, deciders included, rather than recording an approval; safe, but it differs from the plan.
+
+### Left alone
+
+Pre-existing or by design: systemd without linger (the runner dies at logout on a headless box), the runner's cursor lost on restart, its first look ignoring a pause, two runners bouncing a handed-back task, a newer script that parses but breaks, adapter renews counted as takes, `act()` resolving before its refresh draws, the notifications toast blaming the browser when the prompt was dismissed, a Done drop saving its place early, and the service worker's missing `skipWaiting` and `pushsubscriptionchange`.
