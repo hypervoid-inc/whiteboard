@@ -291,11 +291,13 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || !lifting.current?.moved) return;
+      // WHY: Escape here only puts the frame back, so it never also closes the task or clears the search, as a note's drag does
       event.preventDefault();
+      event.stopImmediatePropagation();
       dropFrame();
     };
-    document.addEventListener("keydown", key);
-    return () => document.removeEventListener("keydown", key);
+    document.addEventListener("keydown", key, true);
+    return () => document.removeEventListener("keydown", key, true);
   }, [dropFrame]);
   const phone = useMedia("(max-width: 720px)");
   const [copied, copy] = useCopied();
@@ -347,7 +349,8 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
                 setAsked(true);
                 setNotifying(granted);
                 if (granted) void subscribePush(view.id, (subscription) => act("POST", "/push", { subscription })).catch(() => undefined);
-                else toast("Your browser blocks notifications here. Allow them in its settings for this site, then turn them on again.");
+                // WHY: a prompt closed without an answer can be asked again, so only a real block is reported
+                else if (Notification.permission === "denied") toast("Your browser blocks notifications here. Allow them in its settings for this site, then turn them on again.");
               })
           };
   const [welcome, setWelcome] = useState(() => once(`wb:welcome:${view.id}`).value);
@@ -511,6 +514,8 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
   const chips = [...listed.slice(0, LIST_CHIPS), ...listed.slice(LIST_CHIPS).filter((list) => list.id === tag)];
   const moreLists = listed.slice(LIST_CHIPS).filter((list) => list.id !== tag);
   const fresh = view.tasks.length === 0 && !query;
+  // WHY: a board with nothing open or closed today can still have older history, and once it's shown it can be searched
+  const bare = fresh && !earlier?.length;
   // WHY: setup runs in the list until it's done or skipped, even after an agent adds the first task, since the add card, joins and the link strip wait for it there
   const setup = Boolean(stage) && canDo;
   const columns = mode === "columns" && !fresh && !setup;
@@ -599,6 +604,8 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
     for (let turn = 0; turn < 10; turn++) {
       // WHY: reading older pages changes nothing, so it doesn't refetch the whole board after each one
       const got = read ? await read<{ tasks: TaskRow[]; next_page?: string }>(`/tasks?state=done,failed,stopped${page ? `&page=${page}` : ""}`) : null;
+      // WHY: a first page that didn't come is a failure, not an empty history, so the button stays to try again
+      if (!got && !turn) return void toast("Whiteboard didn't answer. Try again in a moment.");
       if (!got) break;
       all.push(...got.tasks);
       if (!got.next_page) break;
@@ -654,7 +661,8 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
       : [])
   ];
 
-  function tick(task: TaskRow) {
+  // WHY: a done is held for Undo before it's sent, so what waits on it (a dropped note's place) hears whether it landed only then
+  function tick(task: TaskRow): Promise<boolean> {
     setTicked((held) => new Set(held).add(task.id));
     const untick = () =>
       setTicked((held) => {
@@ -662,7 +670,23 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
         left.delete(task.id);
         return left;
       });
-    toast(`"${task.title}" is done.`, { label: "Undo", run: untick }, () => void act("POST", `/tasks/${task.id}/decide`, { answer: "done" }).then(untick));
+    return new Promise((sent) =>
+      toast(
+        `"${task.title}" is done.`,
+        {
+          label: "Undo",
+          run: () => {
+            untick();
+            sent(false);
+          }
+        },
+        () =>
+          void act("POST", `/tasks/${task.id}/decide`, { answer: "done" }).then((ok) => {
+            untick();
+            sent(Boolean(ok));
+          })
+      )
+    );
   }
 
   async function bulk(fits: (task: TaskRow) => boolean, run: (task: TaskRow) => Promise<unknown>) {
@@ -688,7 +712,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
     ...(tickable ? [{ label: "Mark done", run: () => tick(task) }] : []),
     { label: "Copy link", run: () => void copyText(`${location.origin}/b/${view.id}/t/${task.id}`).then((done) => toast(done ? "The link is on your clipboard." : "Your browser didn't let Whiteboard copy the link.")) },
     ...(view.lists.length > 1 && !task.parent ? (["line", ...view.lists.map((list) => ({ label: `Move to ${list.name}`, lead: <Dot tint={list.tint} />, on: list.id === task.list, run: () => void act("PATCH", `/tasks/${task.id}`, { list: list.id }) }))] as (MenuItem | "line")[]) : []),
-    ...(task.state !== "done" && task.state !== "failed" && task.state !== "stopped" ? (["line", { label: task.plan ? "Stop plan" : "Stop task", danger: true, run: () => stop(task) }] as (MenuItem | "line")[]) : [])
+    ...(task.state !== "done" && task.state !== "failed" && task.state !== "stopped" && (task.need !== "offer" || asks(view, task)) ? (["line", { label: task.plan ? "Stop plan" : "Stop task", danger: true, run: () => stop(task) }] as (MenuItem | "line")[]) : [])
   ];
   // WHY: what a row asks of a person is answered on the row itself; only a question with no choices, or one too long to read in a menu, opens the task
   const rowAction = (task: TaskRow, action: string) => {
@@ -901,7 +925,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
     if (lanes === "list") return task.parent ? "A step stays on its plan's list." : lane === task.list ? null : () => act("PATCH", `/tasks/${task.id}`, { list: lane });
     if (lane === groupOf(task, view)) return null;
     if (groupOf(task, view) === "closed") return "Open it and choose Reopen first.";
-    if (task.need) return "This is waiting for you. Open it to see what it needs.";
+    if (task.need) return asks(view, task) ? "This is waiting for you. Open it to see what it needs." : `This is waiting for ${task.owner?.name ?? "a person"}.`;
     if (task.plan) return "A plan moves along as its steps do.";
     if (task.state === "blocked" && lane !== "next") return "This waits on another task, so it can't start yet.";
     if (lane === "closed") return tickable(task) ? () => tick(task) : `${task.holder?.name ?? "Someone"} is working on this. Move it back to Up next first.`;
@@ -1012,8 +1036,6 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
               { label: "Starts now", on: !task.blockedBy.length, run: () => void act("PATCH", `/tasks/${task.id}`, { blocked_by: [] }) },
               ...openTasks
                 .filter((one) => one.id !== task.id)
-                .sort((a, b) => Number(task.blockedBy.includes(b.id)) - Number(task.blockedBy.includes(a.id)))
-                .slice(0, 30)
                 .map((one) => ({ label: `After ${one.title}`, on: task.blockedBy.includes(one.id), run: () => void act("PATCH", `/tasks/${task.id}`, { blocked_by: task.blockedBy.includes(one.id) ? task.blockedBy.filter((id) => id !== one.id) : [...task.blockedBy, one.id] }) }))
             ]}
             button={
@@ -1133,7 +1155,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
           {view.lists.length > 1 && list?.name}
           <span className="w-grow" />
           {task.plan ? `${task.plan.done} of ${task.plan.total}` : task.closedAt ? <span className="w-when">{clock(task.closedAt)}</span> : task.due ? due(task.due) : task.priority === "high" ? "High" : null}
-          {action && canDo ? <span className="button small">{action}</span> : placed && task.holder && task.state === "working" && !task.plan ? null : faces(task, children)}
+          {action && canDo && asks(view, task) ? <span className="button small">{action}</span> : placed && task.holder && task.state === "working" && !task.plan ? null : faces(task, children)}
         </footer>
       </article>
     );
@@ -1414,7 +1436,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
                   <Menu
                     label="When it starts"
                     className={`w-pick${after ? "" : " is-quiet"}`}
-                    items={[{ label: "Starts now", on: !after, run: () => setAfter(null) }, ...openTasks.slice(0, 30).map((task) => ({ label: `After ${task.title}`, on: after === task.id, run: () => setAfter(task.id) }))]}
+                    items={[{ label: "Starts now", on: !after, run: () => setAfter(null) }, ...openTasks.map((task) => ({ label: `After ${task.title}`, on: after === task.id, run: () => setAfter(task.id) }))]}
                     button={
                       <>
                         <span className="w-clip">{after ? `After ${view.tasks.find((task) => task.id === after)?.title ?? "a task"}` : "Starts now"}</span>
@@ -1501,12 +1523,12 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
               Agents are paused
             </span>
           ))}
-        {!fresh && (
+        {!bare && (
           <button type="button" className="icon ghost w-only-phone" aria-label="Search tasks" onClick={() => setSearching(!searching)}>
             <Icon name="search" />
           </button>
         )}
-        <label className="w-find w-hide-phone" hidden={fresh}>
+        <label className="w-find w-hide-phone" hidden={bare}>
           <Icon name="search" size={16} />
           <input ref={findInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or jump to" aria-label="Search tasks" enterKeyHint="search" autoCapitalize="none" onKeyDown={(event) => event.key === "Enter" && !composing(event) && shown[0] && go({ task: shown[0].id })} />
           <kbd>⌘K</kbd>

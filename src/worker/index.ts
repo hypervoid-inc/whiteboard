@@ -41,7 +41,7 @@ const app = new Hono<{ Bindings: Env }>()
   .get("/.well-known/oauth-protected-resource", (c) => c.json(resource(new URL(c.req.url).origin)))
   .get("/.well-known/oauth-protected-resource/mcp/connect", (c) => c.json(resource(new URL(c.req.url).origin)))
   // WHY: a client probing for something Whiteboard doesn't publish gets a plain 404, not the app's page
-  .all("/.well-known/*", (c) => c.json({ error: "not_found" }, 404))
+  .all("/.well-known/*", () => say(refusal("not_found", "Whiteboard doesn't publish that.", "Read /skill.md for what Whiteboard does.")))
   .post("/oauth/register", async (c) => {
     const client = registration(await c.req.json().catch(() => null));
     if (typeof client === "string") return c.json({ error: "invalid_redirect_uri", error_description: client }, 400);

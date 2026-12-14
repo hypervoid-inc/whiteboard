@@ -268,7 +268,7 @@ Back reopening a task on phones, a swipe sticking mid-redraw, Safari blocking a 
 
 ## Second pass over the ten batches (14 December 2026)
 
-Four reviewers read `009c675..516de9e` against this plan, each with its own slice (board rules, Worker surfaces, runner and agent words, the app), and proved what they could with throwaway tests and a fake board. Nothing below is fixed yet. Proposed as batch 11.
+Four reviewers read `009c675..516de9e` against this plan, each with its own slice (board rules, Worker surfaces, runner and agent words, the app), and proved what they could with throwaway tests and a fake board. Built as batch 11 on 15 December 2026 (see STATE.md), with one more found while checking it in a browser: a teammate could close someone else's offer with done or stop.
 
 ### P1
 
@@ -299,4 +299,4 @@ Four reviewers read `009c675..516de9e` against this plan, each with its own slic
 
 ### Left alone
 
-Pre-existing or by design: systemd without linger (the runner dies at logout on a headless box), the runner's cursor lost on restart, its first look ignoring a pause, two runners bouncing a handed-back task, a newer script that parses but breaks, adapter renews counted as takes, `act()` resolving before its refresh draws, the notifications toast blaming the browser when the prompt was dismissed, a Done drop saving its place early, and the service worker's missing `skipWaiting` and `pushsubscriptionchange`.
+Fixed in batch 11 after all: systemd linger (asked for at install), the runner's place kept across restarts, its first look respecting a pause, adapter renews, `act()` and refresh order, the notifications toast, a Done drop's place, and `skipWaiting`. Still open: two runners bouncing a task both hand back (it needs a rule for who may take a handed-back task, not a fix), a newer runner that parses but breaks replacing older ones (by design: `sh -n` is the gate), and `pushsubscriptionchange` (the worker has no person's token to send a new endpoint with; the app sends it when the board is next opened).

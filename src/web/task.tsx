@@ -215,9 +215,8 @@ function Form({ fields, values, onChange }: { fields: AskField[]; values: Record
               ))}
             </select>
           ) : (
-            // WHY: a number is typed through steps like "1." that aren't numbers yet, so its field keeps what's typed while the answer keeps the number
             field.type === "number" ? (
-              <input className="w-area" type="number" inputMode="decimal" defaultValue={values[field.name] === undefined ? "" : String(values[field.name])} onChange={(event) => set(field.name, event.target.value === "" ? undefined : Number(event.target.value))} />
+              <NumberField value={typeof values[field.name] === "number" ? (values[field.name] as number) : undefined} onChange={(value) => set(field.name, value)} />
             ) : (
               <input className="w-area" type={field.type === "date" ? "date" : "text"} value={String(values[field.name] ?? "")} onChange={(event) => set(field.name, event.target.value)} />
             )
@@ -225,6 +224,24 @@ function Form({ fields, values, onChange }: { fields: AskField[]; values: Record
         </label>
       ))}
     </div>
+  );
+}
+
+// WHY: a number is typed through steps like "1." that aren't numbers yet, so the field shows what was typed while it means the number held, and shows the number held when that changes anywhere else: Cancel, an agent, or a field this person can't edit
+function NumberField({ value, onChange }: { value: number | undefined; onChange: (value: number | undefined) => void }) {
+  const [typed, setTyped] = useState("");
+  const shown = typed !== "" && Number(typed) === value ? typed : value === undefined ? "" : String(value);
+  return (
+    <input
+      className="w-area"
+      type="number"
+      inputMode="decimal"
+      value={shown}
+      onChange={(event) => {
+        setTyped(event.target.value);
+        onChange(event.target.value === "" ? undefined : Number(event.target.value));
+      }}
+    />
   );
 }
 
@@ -520,8 +537,8 @@ export function TaskPane({ view, detail, missing = false, id, act, close, open, 
   const candidates = view.tasks.filter((task) => task.id !== row.id && !task.parent && task.parent !== row.id && !isClosed(task.state));
   // WHY: the menu stays open, so each tick builds on the last one sent, not on what the board showed before it answered
   const waits = { on: blockers.map((one) => one.id) };
-  // WHY: what it already waits on comes first, so a long board never pushes one out of reach of being unticked
-  const waitsMenu: MenuItem[] = [...candidates.filter((task) => blockers.some((one) => one.id === task.id)), ...candidates.filter((task) => !blockers.some((one) => one.id === task.id))].slice(0, 30).map((task) => ({
+  // WHY: every open task is offered, in the board's order, so none is out of reach and nothing moves under the pointer while ticking; the menu scrolls
+  const waitsMenu: MenuItem[] = candidates.map((task) => ({
     label: task.title,
     on: blockers.some((one) => one.id === task.id),
     keep: true,
@@ -546,13 +563,14 @@ export function TaskPane({ view, detail, missing = false, id, act, close, open, 
   ];
   const taskMenu: (MenuItem | "line")[] = canDo
     ? [
-        ...(row.state === "open" && !row.plan ? [{ label: "Start working on it", run: () => void act("POST", `${path}/take`) }] : []),
+        ...(row.state === "open" && !row.plan && (row.need !== "offer" || asks(view, row)) ? [{ label: "Start working on it", run: () => void act("POST", `${path}/take`) }] : []),
         ...(row.state === "working" && !row.plan ? [{ label: "Move back to Up next", run: () => void run("release") }] : []),
-        ...(!closed && !row.plan ? [{ label: "Mark done", run: () => void run("done", reply.trim() || undefined) }] : []),
+        ...(!closed && !row.plan && row.need !== "review" && (row.need !== "offer" || asks(view, row)) ? [{ label: "Mark done", run: () => void run("done", reply.trim() || undefined) }] : []),
         ...(row.owner?.id === view.me.id ? [{ label: row.private ? "Show it to the board" : "Make it private", run: () => edit({ private: !row.private }) }] : []),
-        ...(!closed ? [{ label: row.plan ? "Stop plan" : "Stop task", run: () => ask({ title: `Stop "${row.title}"?`, text: `${row.holder && row.holder.id !== view.me.id ? `${row.holder.name} will stop working on it. ` : ""}${row.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => void run("stop") }) }] : [{ label: "Reopen", run: () => void run("reopen") }]),
-        "line",
-        { label: row.plan ? "Delete plan" : "Delete task", danger: true, run: () => ask({ title: row.plan ? "Delete this plan?" : "Delete this task?", text: `"${row.title}" goes for good, with its thread${row.plan ? " and its steps" : ""}.`, yes: "Delete", run: () => void act("DELETE", path).then((ok) => ok && close()) }) }
+        ...(closed ? [{ label: "Reopen", run: () => void run("reopen") }] : row.need !== "offer" || asks(view, row) ? [{ label: row.plan ? "Stop plan" : "Stop task", run: () => ask({ title: `Stop "${row.title}"?`, text: `${row.holder && row.holder.id !== view.me.id ? `${row.holder.name} will stop working on it. ` : ""}${row.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => void run("stop") }) }] : []),
+        ...(row.need !== "offer" || asks(view, row)
+          ? (["line", { label: row.plan ? "Delete plan" : "Delete task", danger: true, run: () => ask({ title: row.plan ? "Delete this plan?" : "Delete this task?", text: `"${row.title}" goes for good, with its thread${row.plan ? " and its steps" : ""}.`, yes: "Delete", run: () => void act("DELETE", path).then((ok) => ok && close()) }) }] as (MenuItem | "line")[])
+          : [])
       ]
     : [];
 

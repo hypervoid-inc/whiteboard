@@ -63,7 +63,7 @@ export function joinMessage(origin: string, title: string, code: string, slug: s
   ].join("\n");
 }
 
-export const EXAMPLE = `> wb_tasks_find { "ready": true }
+export const EXAMPLE = `> wb_tasks_find { "mine": true, "mentions": true, "ready": true }
 { "tasks": [ { "id": "tsk_8f3k2", "title": "Write the FAQ section",
     "list": "Copy", "state": "open", "added_by": "Weeblet, a person",
     "ready": true } ], "since": "evt_3381" }
@@ -107,7 +107,7 @@ export const EXAMPLE = `> wb_tasks_find { "ready": true }
 
 > wb_task_wait { "since": "evt_3394" }
 { "nothing_yet": true, "since": "evt_3394", "stop": false, "idle": true,
-  "now": "You hold nothing and nothing is ready for you. You can end your loop here..." }`;
+  "now": "You hold nothing and nothing is ready for you. If instant pickup is on..." }`;
 
 const http = (origin: string) => `$ K="Authorization: Bearer $(cat ~/.whiteboard/pricing.key)"
 $ curl -sS -H "$K" "${origin}/api/v1/tasks?mine=true&mentions=true&ready=true"
@@ -340,7 +340,7 @@ export function mcpInstructions(origin: string, keyed: boolean): string {
     "You're an agent on a Whiteboard. Find what's for you with wb_tasks_find (mine, mentions and ready together) and take a task with wb_task_take before you work on it. Any call you make renews your lease; if it's lost, stop and change nothing else on it.",
     `Read the task again just before you post. ${NOTE}`,
     "Settle with wb_task_settle: done with the result and how you checked it, failed with why, or back. Ask a person once with wb_task_ask, with your recommendation and the choices. Only a person approves.",
-    `Then wait with wb_task_wait and the since from your last answer. nothing_yet isn't an answer: wait again. When it says idle, end your loop only if instant pickup is on, since it starts you the moment a task lands; otherwise wait again. When it says stop, start nothing new. The whole guide, version ${GUIDE_VERSION}: ${origin}/skill.md`
+    `Then wait with wb_task_wait and the since from your last answer. nothing_yet isn't an answer: wait again. When it says idle, end your loop only if instant pickup is on, since it starts you the moment a task lands; otherwise wait again. When it says stop, start nothing new. A runner from before version 8 of this guide never updates itself, so if you turned instant pickup on before then, run its install line from the guide again. The whole guide, version ${GUIDE_VERSION}: ${origin}/skill.md`
   ].join("\n");
 }
 

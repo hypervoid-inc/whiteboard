@@ -60,7 +60,8 @@ const settled = (said: Since | Refusal) => isRefusal(said) || said.events.length
 export async function waitFor(deps: WaitDeps, after: string | undefined, seconds: number, stop?: AbortSignal): Promise<Since | Refusal> {
   const first = await deps.since(after);
   if (settled(first) || seconds <= 0 || isRefusal(first)) return first;
-  const from = first.since;
+  // WHY: each read moves past what it looked at, so news this wait can't carry never has to be read again
+  let from = first.since;
   const until = Date.now() + seconds * 1000;
   const socket = await deps.open().catch(() => null);
   if (socket) {
@@ -68,11 +69,13 @@ export async function waitFor(deps: WaitDeps, after: string | undefined, seconds
     try {
       const meanwhile = await deps.since(from);
       if (settled(meanwhile)) return meanwhile;
+      if (!isRefusal(meanwhile)) from = meanwhile.since;
       // WHY: a pointer can be for news this wait doesn't carry (a list it can't work, a task it isn't on), so it keeps listening until there is news for it or time runs out
       while (Date.now() < until) {
         if (stop?.aborted || !(await heard.next(Math.max(0, until - Date.now())))) break;
         const now = await deps.since(from);
         if (settled(now)) return now;
+        if (!isRefusal(now)) from = now.since;
       }
       if (!heard.shut) return await deps.since(from);
     } finally {
@@ -88,6 +91,7 @@ export async function waitFor(deps: WaitDeps, after: string | undefined, seconds
     await pause(Math.min(POLL_MS, until - Date.now()));
     const now = await deps.since(from);
     if (settled(now)) return now;
+    if (!isRefusal(now)) from = now.since;
   }
   return deps.since(from);
 }

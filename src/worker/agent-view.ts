@@ -39,10 +39,10 @@ export function agentTask(row: TaskRow, lists: Record<string, string>) {
   });
 }
 
-export type Found = { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number; waiting?: number; seen?: { name: string; fields?: ListField[] }[]; members?: { name: string; kind: string }[] };
+export type Found = { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number; waiting?: number; stop?: boolean; seen?: { name: string; fields?: ListField[] }[]; members?: { name: string; kind: string }[] };
 
 export function agentFind(found: Found) {
-  return clean({ tasks: found.tasks.map((row) => agentTask(row, found.lists)), next_page: found.next_page, since: `evt_${found.cursor}`, waiting: found.waiting, lists: found.seen, members: found.members, ...(found.tasks.length ? { note: NOTE } : {}) });
+  return clean({ tasks: found.tasks.map((row) => agentTask(row, found.lists)), next_page: found.next_page, since: `evt_${found.cursor}`, waiting: found.waiting, stop: found.stop, lists: found.seen, members: found.members, ...(found.tasks.length ? { note: NOTE } : {}) });
 }
 
 export function agentRead(detail: TaskDetail & { lists: Record<string, string>; waiting?: number; fields?: ListField[] }) {

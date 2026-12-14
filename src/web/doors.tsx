@@ -158,7 +158,7 @@ export function Consent() {
   if (!app) return <Stage>{null}</Stage>;
   const picked = boards.find((one) => one.id === board);
   // WHY: anyone can register an app under any name, so the page names the site the key will be sent to
-  const host = URL.canParse(redirect) ? new URL(redirect).host : "";
+  const host = hostOf(redirect);
   return (
     <Stage>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -199,4 +199,13 @@ export function Consent() {
       </div>
     </Stage>
   );
+}
+
+// WHY: URL.canParse is missing before Safari 17, so a bad address is caught instead
+function hostOf(address: string): string {
+  try {
+    return new URL(address).host;
+  } catch {
+    return "";
+  }
 }

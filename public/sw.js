@@ -19,6 +19,9 @@ self.addEventListener("push", (event) => {
   );
 });
 
+// A new version takes over at once rather than after every board tab closes, since it keeps nothing an older one relies on
+self.addEventListener("install", () => self.skipWaiting());
+
 // A worker that was just installed takes over the open tabs, so a click works in the tab that turned notifications on
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 

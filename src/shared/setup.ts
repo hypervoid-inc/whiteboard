@@ -110,8 +110,15 @@ SELF="$DIR/runner.sh"
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }
 
-# Only a runner for this key counts as on: a pid file outlives a restart, and its number can then belong to anything
-alive() { RPID="$(cat "$DIR/runner-$ID.pid" 2>/dev/null)"; [ -n "$RPID" ] && ps -p "$RPID" -o command= 2>/dev/null | grep -Eq "runner\.sh run $ID( |\$)"; }
+# Only a runner for this key counts as on: a pid file outlives a restart, and its number can then belong to anything.
+# Its command line comes from /proc on Linux, from ps elsewhere, and where neither can tell, that the pid is alive has to do
+alive() {
+  RPID="$(cat "$DIR/runner-$ID.pid" 2>/dev/null)"
+  [ -n "$RPID" ] || return 1
+  if [ -r "/proc/$RPID/cmdline" ]; then CMD="$(tr '\0' ' ' < "/proc/$RPID/cmdline")"
+  elif ! CMD="$(ps -p "$RPID" -o command= 2>/dev/null)"; then kill -0 "$RPID" 2>/dev/null; return; fi
+  printf '%s\n' "$CMD" | grep -Eq "runner\.sh run $ID( |\$)"
+}
 
 # The key reaches curl on its input, never on its command line, where anyone on this computer could read it
 get() {
@@ -177,6 +184,8 @@ RestartSec=30
 WantedBy=default.target
 UNIT
     systemctl --user daemon-reload && systemctl --user enable --now "$UNIT" || { echo "systemd didn't take it."; exit 1; }
+    # Without lingering, systemd stops a user's services when they log out and starts them only at their next login
+    loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || echo "It stops when you log out of this computer, until you log in again: ask an admin to run loginctl enable-linger $(id -un) to keep it on."
   else
     nohup /bin/sh "$SELF" run "$ID" "$HARNESS" "$WORK" >/dev/null 2>&1 &
     echo "This computer has no launchd or systemd user session, so it runs until you log out."
@@ -203,13 +212,15 @@ start() {
   kill "$WATCH" >/dev/null 2>&1
 }
 
-# The tasks this agent can work on now, one id a line: given to it, held by it or ready to take, and neither waiting on a person nor on other tasks
-ACTIONABLE="$ORIGIN/api/v1/tasks?mine=true&ready=true&state=open,working"
-look() {
+# The tasks this agent can work on now, one id a line: the ones it holds, and the ones it can take, given to it or ready, that wait
+# neither on a person's OK nor on other tasks
+HOLDS="$ORIGIN/api/v1/tasks?mine=true&state=working"
+READY="$ORIGIN/api/v1/tasks?ready=true"
+pages() {
   PAGE=""
   PAGES=0
   while [ "$PAGES" -lt 25 ]; do
-    GOT="$(get "$ACTIONABLE$PAGE" 60)"
+    GOT="$(get "$1$PAGE" 60)"
     [ "$(printf '%s\n' "$GOT" | tail -n 1)" = 200 ] || return 1
     printf '%s\n' "$GOT" | grep -o '"id":"tsk_[a-z0-9]*"' | cut -d'"' -f4
     PAGE="$(printf '%s\n' "$GOT" | grep -o '"next_page":"[0-9]*"' | cut -d'"' -f4)"
@@ -218,6 +229,7 @@ look() {
     PAGES=$((PAGES + 1))
   done
 }
+look() { pages "$HOLDS" && pages "$READY"; }
 
 # Which tasks in a wait's answer start a session. stopped and approved never do. given, ready and post can be stale by the time they're read
 # (taken by another agent, finished, or waiting on a person), so they start one only for a task this agent can work on now, and given and
@@ -242,13 +254,17 @@ run() {
   trap 'rm -f "$DIR/runner-$ID.pid"; exit 0' INT TERM
   cd "$WORK" 2>/dev/null || cd "$HOME"
   log "On for $ORIGIN with $HARNESS in $(pwd), runner version $VERSION."
+  # Where the last wait left off is kept, so what landed while this runner was off is still heard
+  SAVED="$DIR/runner-$ID.since"
   SINCE=""
+  KEPT="$(cat "$SAVED" 2>/dev/null)"
+  case "$KEPT" in evt_[0-9]*) ;; *) KEPT="" ;; esac
   FIRST=1
   HELD=0
   PAUSE=5
   RAN=""
   while :; do
-    if [ "$FIRST" = 1 ]; then URL="$ACTIONABLE"
+    if [ "$FIRST" = 1 ]; then URL="$READY"
     # Right after sessions ran, a wait that answers at once collects what happened during them, so only those events are checked against what just ran
     elif [ -n "$RAN" ]; then URL="$ORIGIN/api/v1/wait?seconds=0$SINCE"
     else URL="$ORIGIN/api/v1/wait?seconds=$WAIT$SINCE"; fi
@@ -260,6 +276,13 @@ run() {
       rm -f "$DIR/runner-$ID.pid"
       remove >> "$LOG" 2>&1
       exit 0
+    fi
+    # A kept place this board doesn't know (it was made again, or the place is too old) is dropped for the board's own
+    if [ "$CODE" = 422 ] && [ -n "$SINCE" ]; then
+      log "The board didn't take where this runner left off, so it starts from now."
+      SINCE=""
+      rm -f "$SAVED"
+      continue
     fi
     if [ "$CODE" = 403 ] && [ "$FIRST" = 1 ]; then
       [ "$PAUSE" = 5 ] && log "Waiting for your person to allow this agent onto the board."
@@ -275,9 +298,20 @@ run() {
       PAUSE=$((PAUSE * 2)); [ "$PAUSE" -gt 300 ] && PAUSE=300
       continue
     fi
-    if [ "$FIRST" = 1 ]; then
-      TASKS="$(printf '%s' "$BODY" | grep -o '"id":"tsk_[a-z0-9]*"' | cut -d'"' -f4)"
+    if [ "$FIRST" = 1 ] && printf '%s' "$BODY" | grep -q '"stop":true'; then
+      TASKS=""
       FIRST=0
+      HELD=1
+    elif [ "$FIRST" = 1 ]; then
+      if ! TASKS="$(look)"; then
+        log "The board didn't say what's ready. Trying again in $PAUSE s."
+        sleep "$PAUSE"
+        PAUSE=$((PAUSE * 2)); [ "$PAUSE" -gt 300 ] && PAUSE=300
+        continue
+      fi
+      FIRST=0
+      # The first wait after a restart starts where the last one left off
+      if [ -n "$KEPT" ]; then NEXT="$KEPT"; KEPT=""; fi
     elif printf '%s' "$BODY" | grep -q '"stop":true'; then
       # Agents are paused: start nothing, and look for ready tasks again once they may work
       TASKS=""
@@ -293,6 +327,7 @@ run() {
     fi
     PAUSE=5
     SINCE="&since=$NEXT"
+    printf '%s\n' "$NEXT" > "$SAVED"
     RAN=""
     for TASK in $TASKS; do start "$TASK"; RAN="$RAN $TASK"; done
   done

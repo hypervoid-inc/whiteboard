@@ -69,10 +69,12 @@ export class BoardStore {
   #state: BoardState = { view: null, detail: null, missing: false, gone: null, failed: false };
   #listeners = new Set<() => void>();
   #socket: WebSocket | null = null;
+  #connecting = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #beat: ReturnType<typeof setInterval> | undefined;
   #pong: ReturnType<typeof setTimeout> | undefined;
   #asked = { view: 0, detail: 0 };
+  #drawn = { view: 0, detail: 0 };
   #retry = 1000;
   #alive = false;
   #task: string | null = null;
@@ -142,7 +144,7 @@ export class BoardStore {
   #back = () => {
     void this.refresh();
     if (this.#socket?.readyState === WebSocket.OPEN) return this.#ping();
-    if (this.#socket?.readyState === WebSocket.CONNECTING) return;
+    if (this.#connecting || this.#socket?.readyState === WebSocket.CONNECTING) return;
     clearTimeout(this.#timer);
     this.#retry = 1000;
     void this.#connect();
@@ -169,8 +171,12 @@ export class BoardStore {
     this.#retry = Math.min(this.#retry * 2, 30_000);
   }
 
+  // WHY: one socket a board, so a wake that fires while a ticket is still being fetched doesn't open a second one nothing tracks or closes
   async #connect() {
+    if (this.#connecting) return;
+    this.#connecting = true;
     const ticket = await api<{ ticket: string }>("POST", "/live", undefined, this.token).catch(() => null);
+    this.#connecting = false;
     if (!this.#alive) return;
     if (!ticket) {
       void this.refresh();
@@ -245,9 +251,10 @@ export class BoardStore {
     if (!task || !this.token) return;
     const asked = ++this.#asked.detail;
     // WHY: a blip in the network keeps the open task's question and thread on screen; only a task that is really gone clears it
-    const detail = await api<TaskDetail>("GET", `/tasks/${task}`, undefined, this.token).catch((error: unknown) => (error instanceof Refused && error.code !== "unavailable" ? null : undefined));
-    // WHY: answers can come back out of order, so only the newest one is shown
-    if (!this.#alive || this.#task !== task || detail === undefined || asked !== this.#asked.detail) return;
+    const detail = await api<TaskDetail>("GET", `/tasks/${task}`, undefined, this.token).catch((error: unknown) => (error instanceof Refused && error.code === "not_found" ? null : undefined));
+    // WHY: answers can come back out of order, so one older than what's shown is dropped, and one newer is shown even while a later one is still coming
+    if (!this.#alive || this.#task !== task || detail === undefined || asked < this.#drawn.detail) return;
+    this.#drawn.detail = asked;
     const raw = JSON.stringify(detail);
     if (raw === this.#shown.detail) return;
     this.#shown.detail = raw;
@@ -260,8 +267,9 @@ export class BoardStore {
     try {
       const view = await api<BoardView>("GET", "/board", undefined, this.token);
       if (!this.#alive) return;
-      // WHY: an action's refresh and the socket's can cross; only the newest is drawn, so an older answer never puts back what just changed
-      if (asked !== this.#asked.view) return;
+      // WHY: an action's refresh and the socket's can cross, so an answer older than what's drawn never puts back what just changed; one newer is drawn even while a later one is still coming, so an action's own change is on screen when it returns, and a busy board still redraws
+      if (asked < this.#drawn.view) return;
+      this.#drawn.view = asked;
       remember(this.id, this.secret, view.title);
       // WHY: an action refreshes the board and so does the socket's notice of the same change; an answer that matches what is shown draws nothing, so a big board redraws once, not twice
       const raw = JSON.stringify(view);

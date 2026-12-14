@@ -79,6 +79,11 @@ export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: str
     return rpc(id, { result: { content: [{ type: "text", text: new TextDecoder().decode(got.data) }], isError: false } });
   }
   if (name !== "wb_task_wait") return answer(await runTool(request, ctx, token, name, args, LIMITS.waitMost));
+  // WHY: a chat app whose key was revoked hears 401 and signs in again, which a wait can't say once its answer has started
+  if (signIn && token) {
+    const known = await call(ctx, token, "ping", {});
+    if (isRefusal(known)) return answer(known);
+  }
   return wait(request, ctx, id, token, args, params);
 }
 

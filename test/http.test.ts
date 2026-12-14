@@ -428,6 +428,18 @@ describe("cloud agents", () => {
     expect(await heardAt(inbox, 1, 800)).toHaveLength(0);
   });
 
+  it("starts no new session when a session posts its own key", async () => {
+    const { person } = await agentBoard();
+    const inbox = `cloud${Math.floor(Math.random() * 1e9)}`;
+    const added = await http("/api/v1/agents/cloud", { token: person, json: { service: "url", name: "Runner", url: `https://hook.test/${inbox}/brief` } });
+    const given = await http("/api/v1/tasks", { token: person, json: { title: "Draft the release notes", for: added.body.id } });
+    const [sent] = await heardAt(inbox, 1);
+    const key = /Bearer (wb_live_\S+)/.exec((JSON.parse(sent!.body) as { text: string }).text)![1]!;
+    expect((await http(`/api/v1/tasks/${given.body.id}/reply`, { token: key, json: { text: `Using ${key}` } })).body.error).toMatchObject({ code: "invalid" });
+    expect(await heardAt(inbox, 1, 800)).toHaveLength(0);
+    expect((await http(`/api/v1/tasks/${given.body.id}`, { token: person })).body).toMatchObject({ task: { state: "open" } });
+  });
+
   it("shows a session's key nothing of other tasks while it waits", async () => {
     const { person } = await agentBoard();
     const inbox = `cloud${Math.floor(Math.random() * 1e9)}`;

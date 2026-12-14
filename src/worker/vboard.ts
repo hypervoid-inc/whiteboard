@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { LIMITS, headline, isRefusal, type Post, type Refusal, type State, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
 import { isRecord } from "./input.ts";
-import { acted, bearer, wait } from "./service.ts";
+import { acted, bearer, call, wait } from "./service.ts";
 
 // WHY: Vercel Board's tools (vb and its skill) work against this prefix with BOARD_URL and an agent key in BOARD_TOKEN: lists are channels, tasks are threads, and posts are replies. The shapes follow the release Construct checked with `vb conformance`
 export const BOARD_VERSION = "0.56.1";
@@ -151,7 +151,8 @@ async function settled(at: At, id: string, body: Json, args: Json | null): Promi
     const done = await ask<object>(() => doing(at, args.ask ? "ask" : "settle", { id, lease: epoch, ...args }));
     if (done instanceof Response) return done;
   } else {
-    const renewed = await ask<object>(() => doing(at, "take", { id }));
+    // WHY: renewing a claim isn't a new take, so it isn't counted as one
+    const renewed = await ask<object>(() => call(at.ctx, at.token, "take", { id }));
     if (renewed instanceof Response) return renewed;
   }
   const now = await read(at, id);

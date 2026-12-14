@@ -22,9 +22,14 @@ export type Args = Record<string, unknown>;
 
 export const isRecord = (value: unknown): value is Args => typeof value === "object" && value !== null && !Array.isArray(value);
 
+// WHY: control characters other than a newline or a tab are taken out of text before it's kept, so a secret is looked for in text as it will be kept too
+const CONTROL = /(?![\n\t])\p{Cc}/gu;
+
+const wordsIn = (value: unknown): string[] => (typeof value === "string" ? [value.replace(CONTROL, "")] : Array.isArray(value) ? value.flatMap(wordsIn) : isRecord(value) ? Object.values(value).flatMap(wordsIn) : []);
+
 // WHY: a secret can ride in what a call says or inside a file it sends as base64, so both are read for one
 export function secretsIn(input: unknown, shape: RegExp): string[] {
-  const texts = [JSON.stringify(input ?? null)];
+  const texts = [JSON.stringify(input ?? null), ...wordsIn(input)];
   for (const file of isRecord(input) && Array.isArray(input.files) ? input.files : []) {
     if (!isRecord(file) || typeof file.base64 !== "string") continue;
     try {
@@ -44,7 +49,7 @@ export function text(args: Args, key: string, most: number, required = false): s
   }
   if (typeof value !== "string") refuse("invalid", `${key} takes text.`, `Send ${key} as a string.`);
   // WHY: control characters other than a newline or a tab are never meant, and text made only of them would be stored empty
-  const clean = value.replace(/\r\n/g, "\n").replace(/(?![\n\t])\p{Cc}/gu, "").trim();
+  const clean = value.replace(/\r\n/g, "\n").replace(CONTROL, "").trim();
   if (!clean) {
     if (required) refuse("invalid", `${key} is empty.`, `Send ${key}, up to ${most} characters.`);
     return undefined;

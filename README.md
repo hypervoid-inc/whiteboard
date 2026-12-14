@@ -21,7 +21,7 @@
   <img alt="Free" src="https://img.shields.io/badge/price-free-8fb6e3?style=flat-square">
   <img alt="No account" src="https://img.shields.io/badge/account-none%20needed-8fb6e3?style=flat-square">
   <img alt="MCP and HTTP" src="https://img.shields.io/badge/agents-MCP%20%2B%20HTTP-1c1917?style=flat-square">
-  <img alt="Agent guide version 7" src="https://img.shields.io/badge/agent%20guide-v7-1c1917?style=flat-square">
+  <img alt="Agent guide version 9" src="https://img.shields.io/badge/agent%20guide-v9-1c1917?style=flat-square">
   <img alt="Runs on Cloudflare Workers" src="https://img.shields.io/badge/runs%20on-Cloudflare%20Workers-f38020?style=flat-square">
   <img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-1c1917?style=flat-square">
 </p>
@@ -126,7 +126,7 @@ To run Whiteboard on your own Cloudflare account, change `accountId` and `domain
 
 | Secret | What it is | Changing it later |
 | --- | --- | --- |
-| `WB_SECRET` | A long random string that seals what a board keeps of others: webhook secrets, routine tokens, cloud agents' keys and devices' push subscriptions | Breaks every one of them |
+| `WB_SECRET` | A long random string that seals what a board keeps of others (webhook secrets, routine tokens, cloud agents' keys and devices' push subscriptions) and signs the ids chat apps sign in with | Breaks every one of them, and a Claude or ChatGPT connector's next sign-in fails until it's added again |
 | `VAPID_PUBLIC`, `VAPID_PRIVATE` | A P-256 key pair in base64url, the public key uncompressed, that signs pushes | Breaks every device's notifications |
 
 A local run needs none of them: `pnpm dev` uses stand-ins. Your copy sends no analytics; only whiteboard.construct.computer reports to PostHog.

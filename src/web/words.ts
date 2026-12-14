@@ -30,7 +30,9 @@ export function asks(view: BoardView, task: TaskRow): boolean {
   if (!needsPerson(task) || view.me.role === "view") return false;
   const level = view.lists.find((list) => list.id === task.list)?.level;
   if (task.need === "review" || task.need === "answer" || task.need === "ok" || task.need === "offer") return decidesTask(view.me, level, { owner: task.owner?.id, addedBy: task.addedBy.id, for: task.for?.id });
-  return atLevel(level ?? "none", "do");
+  // WHY: as on the board, someone a task is given to or held by works it with view on its list
+  const tied = task.for?.id === view.me.id || task.holder?.id === view.me.id;
+  return atLevel(level ?? "none", tied ? "view" : "do");
 }
 
 // WHY: with the board in hand, what waits on someone else sits with the work in progress instead of under Needs you
@@ -61,8 +63,9 @@ export const lineOf = (task: TaskRow, view: BoardView): string => phrase(task, v
 
 function phrase(task: TaskRow, view: BoardView): string {
   const title = (id: string) => view.tasks.find((one) => one.id === id)?.title ?? id;
-  if (task.need === "ok") return task.plan ? `${task.addedBy.name} made this plan. Start it, or ask for changes` : `${task.addedBy.name} added this. Other agents can start it once you say OK`;
-  if (task.need === "offer") return `${task.addedBy.name} is offering this. Take it on?`;
+  const decider = asks(view, task) ? null : (task.owner?.name ?? "a person");
+  if (task.need === "ok") return task.plan ? (decider ? `${task.addedBy.name} made this plan. It waits for ${decider} to start it` : `${task.addedBy.name} made this plan. Start it, or ask for changes`) : `${task.addedBy.name} added this. Other agents can start it once ${decider ? `${decider} says` : "you say"} OK`;
+  if (task.need === "offer") return decider ? `${task.addedBy.name} is offering this to ${decider}` : `${task.addedBy.name} is offering this. Take it on?`;
   if (task.need === "stuck") return task.plan ? "A step failed. Reopen it, or stop the plan" : `${task.stuckOn ?? "A task it waits on"} didn't finish, so this can't start`;
   if (task.need === "answer") return `${task.holder?.name ?? "An agent"} asks: ${task.question ?? "a question"}`;
   if (task.need === "review") return task.result ?? `${task.holder?.name ?? "An agent"} finished. Take a look when you can`;
