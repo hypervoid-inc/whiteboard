@@ -31,7 +31,9 @@ function FileChip({ task, file, fetcher }: { task: string; file: FileRef; fetche
       live = false;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [image, fetcher, task, file]);
+    // WHY: a file never changes once posted, so its thumbnail is fetched once per file, not again each time the thread redraws
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [image, fetcher, task, file.id]);
   const openIt = async () => {
     const blob = fetcher ? await fetcher(task, file) : null;
     if (!blob) return toast("Couldn't open that file. Try again.");
@@ -213,7 +215,12 @@ function Form({ fields, values, onChange }: { fields: AskField[]; values: Record
               ))}
             </select>
           ) : (
-            <input className="w-area" type={field.type === "number" ? "number" : field.type === "date" ? "date" : "text"} inputMode={field.type === "number" ? "decimal" : undefined} value={String(values[field.name] ?? "")} onChange={(event) => set(field.name, field.type === "number" ? (event.target.value === "" ? undefined : Number(event.target.value)) : event.target.value)} />
+            // WHY: a number is typed through steps like "1." that aren't numbers yet, so its field keeps what's typed while the answer keeps the number
+            field.type === "number" ? (
+              <input className="w-area" type="number" inputMode="decimal" defaultValue={values[field.name] === undefined ? "" : String(values[field.name])} onChange={(event) => set(field.name, event.target.value === "" ? undefined : Number(event.target.value))} />
+            ) : (
+              <input className="w-area" type={field.type === "date" ? "date" : "text"} value={String(values[field.name] ?? "")} onChange={(event) => set(field.name, event.target.value)} />
+            )
           )}
         </label>
       ))}
@@ -279,11 +286,13 @@ async function pick(file: File): Promise<Picked | string> {
   if (!type) return `${file.name} isn't a kind of file a board keeps.`;
   if (file.size > LIMITS.fileBytes) return `${file.name} is bigger than ${LIMITS.fileBytes / 1_000_000} MB.`;
   if (type.startsWith("text/") || type === "application/json") return { name: file.name, type, size: file.size, text: await file.text() };
-  const data = await new Promise<string>((resolve) => {
+  const data = await new Promise<string | null>((resolve) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
+    reader.onerror = () => resolve(null);
     reader.readAsDataURL(file);
   });
+  if (data === null) return `Couldn't read ${file.name}. Try it again.`;
   return { name: file.name, type, size: file.size, base64: data };
 }
 
@@ -427,7 +436,7 @@ const mentioned = (text: string, members: MemberRow[]) => members.filter((member
 // WHY: a second Enter or press while the first is on its way would post or answer twice; this is seen at once, before React re-renders
 const sending = new Set<string>();
 
-export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: { view: BoardView; detail: TaskDetail | null; id: string; act: Act; close: () => void; open: (id: string) => void; ask: (asking: Asking) => void; fetcher?: Fetcher }) {
+export function TaskPane({ view, detail, missing = false, id, act, close, open, ask, fetcher }: { view: BoardView; detail: TaskDetail | null; missing?: boolean; id: string; act: Act; close: () => void; open: (id: string) => void; ask: (asking: Asking) => void; fetcher?: Fetcher }) {
   const [reply, setReply] = useState("");
   const [attached, setAttached] = useState<Picked[]>([]);
   const [busy, setBusy] = useState(false);
@@ -452,9 +461,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
             <Icon name="close" />
           </button>
         </header>
-        <div className="w-scroll">
-          <p className="w-dim">That task is gone.</p>
-        </div>
+        <div className="w-scroll">{missing ? <p className="w-dim">That task is gone.</p> : <Skeleton lines={4} />}</div>
       </aside>
     );
 
@@ -513,7 +520,8 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
   const candidates = view.tasks.filter((task) => task.id !== row.id && !task.parent && task.parent !== row.id && !isClosed(task.state));
   // WHY: the menu stays open, so each tick builds on the last one sent, not on what the board showed before it answered
   const waits = { on: blockers.map((one) => one.id) };
-  const waitsMenu: MenuItem[] = candidates.slice(0, 30).map((task) => ({
+  // WHY: what it already waits on comes first, so a long board never pushes one out of reach of being unticked
+  const waitsMenu: MenuItem[] = [...candidates.filter((task) => blockers.some((one) => one.id === task.id)), ...candidates.filter((task) => !blockers.some((one) => one.id === task.id))].slice(0, 30).map((task) => ({
     label: task.title,
     on: blockers.some((one) => one.id === task.id),
     keep: true,

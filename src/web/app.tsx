@@ -18,13 +18,14 @@ const INVITE = /^#i\.([1-9A-HJ-NP-Za-km-z]{32})$/;
 const MODE = "wb:mode";
 
 // WHY: a personal link carries its secret after the #, which browsers never send anywhere; it is kept on this device and taken out of the address bar at once
-function arrive(id: string): { secret: string | null; spare: string | null; invite: string | null } {
+function arrive(id: string): { secret: string | null; spare: string | null; invite: string | null; later?: string | null } {
   const own = SECRET.exec(location.hash)?.[1] ?? null;
   const invite = INVITE.exec(location.hash)?.[1] ?? null;
   const held = secretOf(id);
   if (own && !held) remember(id, own);
   if (own || invite) history.replaceState(null, "", location.pathname);
-  return { secret: held ?? own, spare: held && own && own !== held ? own : null, invite: invite && !held ? `${id}.${invite}` : null };
+  // WHY: an invite opened on a device that already holds a link is kept aside, and used only if that link turns out to be taken back
+  return { secret: held ?? own, spare: held && own && own !== held ? own : null, invite: invite && !held ? `${id}.${invite}` : null, later: invite && held ? `${id}.${invite}` : null };
 }
 
 // WHY: while the board loads, its frame is already there, so nothing jumps when the tasks arrive
@@ -52,7 +53,7 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
       return "columns";
     }
   });
-  const { view, detail, gone, failed, act, read, secret, retry, live } = useBoard(id, door.invite ? null : door.secret, door.spare, task);
+  const { view, detail, missing, gone, failed, act, read, secret, retry, live } = useBoard(id, door.invite ? null : door.secret, door.spare, task);
 
   useAttention(view);
   // What happens on this board is grouped under it in PostHog, and its opening says what it held
@@ -99,6 +100,7 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
 
   if (door.invite) return <Door kind="invite" code={door.invite} onIn={() => setDoor({ secret: secretOf(id), spare: null, invite: null })} />;
   if (!door.secret) return <Notice title="You need your own link" text="This device doesn't have your link to this board. Open the board on a device you've used it on and choose Open on your phone from its menu. If someone shared it with you, ask them for a new link." />;
+  if (gone?.code === "key_revoked" && door.later) return <Door kind="invite" code={door.later} onIn={() => setDoor({ secret: secretOf(id), spare: null, invite: null })} />;
   if (gone) return <Notice title={gone.code === "board_gone" ? "This board is gone" : "Your link stopped working"} text={gone.code === "board_gone" ? "It was deleted, or nobody used it for a long time." : "It may not have been copied whole, or someone who manages this board removed it. Ask them for a new link."} />;
   if (!view && failed)
     return (
@@ -116,7 +118,7 @@ function BoardRoute({ id, task }: { id: string; task: string | null }) {
 
   return (
     <>
-      <BoardScreen view={view} detail={detail} selected={task} mode={mode} secret={secret ?? undefined} act={act} read={read} presence={live} ask={setAsking} fetcher={fetcher} go={go} />
+      <BoardScreen view={view} detail={detail} missing={missing} selected={task} mode={mode} secret={secret ?? undefined} act={act} read={read} presence={live} ask={setAsking} fetcher={fetcher} go={go} />
       {sheet === "share" && (
         <div className="wb">
           <ShareSheet view={view} act={act} ask={setAsking} onClose={() => setSheet(null)} connect={() => setSheet("connect")} />

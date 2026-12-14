@@ -154,7 +154,14 @@ function release(id: number) {
 // WHY: a phone freezes or discards a tab put in the background without always firing pagehide, so a held done lands as the page is hidden
 if (typeof window !== "undefined") {
   addEventListener("pagehide", () => [...held.keys()].forEach(release));
-  document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && [...held.keys()].forEach(release));
+  // WHY: once a held done has landed, Undo can't take it back, so its toast goes with it
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "hidden" || !held.size) return;
+    const landed = [...held.keys()];
+    landed.forEach(release);
+    toasts = toasts.filter((one) => !landed.includes(one.id));
+    for (const listener of listeners) listener(toasts);
+  });
 }
 
 export const said = (error: unknown) => toast(error instanceof Refused ? `${error.message} ${error.next}` : "Something went wrong. Try again.");

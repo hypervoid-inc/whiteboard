@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { LIMITS, personToken, type Who } from "../shared/contract.ts";
 import { randomLook } from "../shared/look.ts";
 import { Refused, api, known, myName, once, remember } from "./api.ts";
@@ -47,17 +47,34 @@ const plural = (count: number, one: string, many: string) => `${count} ${count =
 export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: string; onIn: (id: string) => void }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // WHY: the code is already out of the address bar, so a network that doesn't answer must not lose it: the page stays, with Try again
+  const [quiet, setQuiet] = useState(false);
   const [name, setName] = useState(myName.get());
   const [look, setLook] = useState(() => randomLook());
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    api<Preview>("POST", `/${kind}`, { code, peek: true })
-      .then(setPreview)
-      .catch((caught: unknown) => setError(caught instanceof Refused ? `${caught.message} ${caught.next}` : "This link doesn't work."));
-  }, [kind, code]);
+  const peek = useCallback(
+    () =>
+      void api<Preview>("POST", `/${kind}`, { code, peek: true })
+        .then(setPreview)
+        .catch((caught: unknown) => (caught instanceof Refused && caught.code !== "unavailable" ? setError(`${caught.message} ${caught.next}`) : setQuiet(true))),
+    [kind, code]
+  );
+  useEffect(peek, [peek]);
 
   if (error) return <Notice title="This link can't be used" text={error} />;
+  if (preview === null && quiet)
+    return (
+      <Stage>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <h1>Whiteboard didn't answer</h1>
+          <p className="w-dim">Your link is still good.</p>
+        </div>
+        <button type="button" className="primary block" onClick={() => (setQuiet(false), peek())}>
+          Try again
+        </button>
+      </Stage>
+    );
   if (preview === null) return <div className="wb w-stage" />;
 
   const by = preview.by;
@@ -91,7 +108,7 @@ export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: str
               if (kind === "claim") once(`wb:welcome:${got.id}`).set(by?.name ?? "An agent");
               onIn(got.id);
             })
-            .catch((caught: unknown) => setError(caught instanceof Refused ? `${caught.message} ${caught.next}` : "That didn't work. Try again."));
+            .catch((caught: unknown) => (caught instanceof Refused && caught.code !== "unavailable" ? setError(`${caught.message} ${caught.next}`) : (setBusy(false), setQuiet(true))));
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -102,6 +119,11 @@ export function Door({ kind, code, onIn }: { kind: "claim" | "invite"; code: str
             <input className="w-bare" value={name} maxLength={LIMITS.name} placeholder="Your name" autoFocus aria-label="Your name" autoComplete="name" autoCapitalize="words" enterKeyHint="go" onChange={(event) => setName(event.target.value)} />
           </label>
         </div>
+        {quiet && (
+          <p className="w-dim" role="alert">
+            Whiteboard didn't answer. Try again.
+          </p>
+        )}
         <button type="submit" className="primary block" disabled={busy}>
           {kind === "claim" ? "Open my board" : "Join the board"}
         </button>

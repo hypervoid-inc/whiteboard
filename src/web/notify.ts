@@ -36,11 +36,12 @@ export async function askToNotify(): Promise<boolean> {
   return answer === "granted";
 }
 
-const pushedFor = (board: string) => {
+// WHY: the address a board was given for this device, so a browser that changes it sends the new one on the next visit
+const pushedTo = (board: string) => {
   try {
-    return localStorage.getItem(`wb:push:${board}`) === "on";
+    return localStorage.getItem(`wb:push:${board}`);
   } catch {
-    return false;
+    return null;
   }
 };
 
@@ -48,19 +49,35 @@ const fromBase64url = (text: string) => Uint8Array.from(atob(text.replaceAll("-"
 
 // WHY: with notifications on, this device also asks the board to push what needs this person, so it reaches them with no tab open; each board is asked once per device
 export async function subscribePush(board: string, send: (subscription: PushSubscriptionJSON) => Promise<unknown>): Promise<void> {
-  if (pushedFor(board) || !("serviceWorker" in navigator) || !("PushManager" in window) || Notification.permission !== "granted") return;
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || Notification.permission !== "granted") return;
   await navigator.serviceWorker.register("/sw.js");
   // WHY: a worker that was just registered isn't active yet, and subscribing before it is fails until a reload
   const registration = await navigator.serviceWorker.ready;
-  const { key } = (await fetch("/api/v1/push/key").then((response) => response.json())) as { key: string | null };
-  if (!key) return;
-  const subscription = (await registration.pushManager.getSubscription()) ?? (await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64url(key) }));
+  let subscription = await registration.pushManager.getSubscription();
+  if (subscription && pushedTo(board) === subscription.endpoint) return;
+  if (!subscription) {
+    const { key } = (await fetch("/api/v1/push/key").then((response) => response.json())) as { key: string | null };
+    if (!key) return;
+    subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64url(key) });
+  }
   if (!(await send(subscription.toJSON()))) return;
   try {
-    localStorage.setItem(`wb:push:${board}`, "on");
+    localStorage.setItem(`wb:push:${board}`, subscription.endpoint);
   } catch {
     return;
   }
+}
+
+// WHY: turning notifications off ends this device's subscription, so the push service refuses the board's pushes and nothing more arrives here
+export async function turnOff(): Promise<void> {
+  notNow();
+  try {
+    for (const key of Object.keys(localStorage)) if (key.startsWith("wb:push:")) localStorage.removeItem(key);
+  } catch {
+    // a device that keeps nothing has nothing to clear
+  }
+  const registration = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : undefined;
+  await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }
 
 export function notNow() {
@@ -100,7 +117,7 @@ export function useAttention(view: BoardView | null) {
     const keys = new Set([...needs.map((task) => `${task.id}:${task.need}:${task.version ?? 0}`), ...view.members.filter((member) => member.status === "pending").map((member) => `join:${member.id}`)]);
     const before = seen.current;
     seen.current = keys;
-    if (!before || !document.hidden || !notifyOn() || pushedFor(view.id)) return;
+    if (!before || !document.hidden || !notifyOn() || pushedTo(view.id)) return;
     const fresh = [...keys].filter((key) => !before.has(key));
     if (!fresh.length) return;
     const first = fresh[0]!;

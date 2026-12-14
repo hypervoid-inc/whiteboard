@@ -19,19 +19,29 @@ self.addEventListener("push", (event) => {
   );
 });
 
+// A worker that was just installed takes over the open tabs, so a click works in the tab that turned notifications on
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+
 self.addEventListener("notificationclick", (event) => {
   const data = event.notification.data || {};
   event.notification.close();
   const token = event.action && data.act ? data.act[event.action] : null;
   if (token) {
-    event.waitUntil(fetch("/api/v1/notify/act", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) }).catch(() => undefined));
+    // A button that didn't go through says so, rather than looking as if it did
+    const failed = () => self.registration.showNotification("That didn't go through", { body: "Open the task to answer there.", icon: "/icon-maskable-192.png", badge: "/favicon-32.png", data: { url: data.url, act: {} } });
+    event.waitUntil(
+      fetch("/api/v1/notify/act", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) })
+        .then((response) => (response.ok ? undefined : failed()))
+        .catch(failed)
+    );
     return;
   }
   const url = typeof data.url === "string" ? data.url : "/";
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
       const open = windows.find((one) => one.url.startsWith(self.location.origin));
-      if (open) return open.navigate(url).then((one) => one && one.focus());
+      // A tab this worker doesn't control can't be steered, so a new one opens instead
+      if (open) return open.navigate(url).then((one) => one && one.focus()).catch(() => self.clients.openWindow(url));
       return self.clients.openWindow(url);
     })
   );

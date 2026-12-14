@@ -160,7 +160,7 @@ export const composing = (event: { nativeEvent: { isComposing: boolean }; keyCod
 const PHONE = "(max-width: 720px)";
 
 // WHY: on a phone a menu opens from the bottom edge, in reach of the thumb that opened it, over a dimmed board; the system back gesture closes it like any sheet
-export function Popover({ button, label, className = "", align = "left", up = false, tip, children }: { button: ReactNode; label: string; className?: string; align?: "left" | "right"; up?: boolean; tip?: string; children: (close: () => void) => ReactNode }) {
+export function Popover({ button, label, className = "", align = "left", up = false, tip, role = "menu", children }: { button: ReactNode; label: string; className?: string; align?: "left" | "right"; up?: boolean; tip?: string; role?: "menu" | "dialog"; children: (close: () => void) => ReactNode }) {
   const [open, setOpen] = useState(false);
   const [sheet, setSheet] = useState(false);
   const [closed, setClosed] = useState(0);
@@ -187,6 +187,9 @@ export function Popover({ button, label, className = "", align = "left", up = fa
     // WHY: a menu opens in the top layer, so a row that slides or a parent with a transform can't carry it away from its button, and it shows above an open sheet
     // WHY: without the Popover API (Safari before 17) the menu still opens, fixed over the page, instead of throwing and blanking it
     if (typeof box.showPopover === "function" && !box.matches(":popover-open")) box.showPopover();
+    // WHY: inside the zoomed canvas the menu would be zoomed too, at half its place or off the screen; it undoes the zoom it inherits, so it sits by its button at its own size
+    const inherited = Number(Reflect.get(box.parentElement ?? {}, "currentCSSZoom") ?? 1) || 1;
+    box.style.zoom = inherited === 1 ? "" : String(1 / inherited);
     if (sheet) return void box.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
     const size = box.getBoundingClientRect();
     const below = innerHeight - from.bottom - 12;
@@ -216,6 +219,8 @@ export function Popover({ button, label, className = "", align = "left", up = fa
     }
     document.addEventListener("mousedown", away);
     document.addEventListener("scroll", away, true);
+    // WHY: the canvas pans on the wheel without scrolling, which would leave a menu behind
+    document.addEventListener("wheel", away, { capture: true, passive: true });
     // WHY: a phone's address bar showing or hiding is a resize too, and must not close a menu someone is reading
     if (!sheet) window.addEventListener("resize", away);
     return () => {
@@ -226,6 +231,7 @@ export function Popover({ button, label, className = "", align = "left", up = fa
       }
       document.removeEventListener("mousedown", away);
       document.removeEventListener("scroll", away, true);
+      document.removeEventListener("wheel", away, { capture: true });
       window.removeEventListener("resize", away);
     };
   }, [open, sheet, close]);
@@ -237,7 +243,8 @@ export function Popover({ button, label, className = "", align = "left", up = fa
       return close();
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
-    const items = [...(root.current?.querySelectorAll<HTMLElement>(".w-pop button:not(:disabled)") ?? [])];
+    // WHY: items shown only on a phone are in the menu but not drawn, so the keys skip them
+    const items = [...(root.current?.querySelectorAll<HTMLElement>(".w-pop button:not(:disabled)") ?? [])].filter((item) => item.getClientRects().length > 0);
     if (!items.length) return;
     event.preventDefault();
     const at = items.indexOf(document.activeElement as HTMLElement);
@@ -251,7 +258,7 @@ export function Popover({ button, label, className = "", align = "left", up = fa
         type="button"
         className={className}
         aria-label={label}
-        aria-haspopup="menu"
+        aria-haspopup={role}
         aria-expanded={open}
         onClick={() => {
           setSheet(matchMedia(PHONE).matches);
@@ -263,7 +270,7 @@ export function Popover({ button, label, className = "", align = "left", up = fa
       </button>
       {open && sheet && <div className="w-scrim" aria-hidden="true" onClick={close} ref={scrimLeaving} />}
       {open && (
-        <div className={`w-pop is-${align}${sheet ? " is-sheet" : ""}`} role="menu" aria-label={label} ref={popRef} popover="manual">
+        <div className={`w-pop is-${align}${sheet ? " is-sheet" : ""}`} role={role} aria-label={label} ref={popRef} popover="manual">
           {children(close)}
         </div>
       )}

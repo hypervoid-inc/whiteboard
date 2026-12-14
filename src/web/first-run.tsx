@@ -122,7 +122,7 @@ function NameStep({ view, act, link, onCopied, onPhone, onNext }: { view: BoardV
         <input className="w-bare" value={boardValue} maxLength={LIMITS.boardTitle} placeholder="Board name" aria-label="Board name" enterKeyHint="next" autoFocus onChange={(event) => setBoard(event.target.value)} onKeyDown={(event) => event.key === "Enter" && !composing(event) && (event.preventDefault(), event.currentTarget.form?.querySelector<HTMLInputElement>("input[aria-label='Your name']")?.focus())} />
       </label>
       <div className="w-step-row">
-        <Popover label="Change your face" className="w-face-button" tip="Change your face" button={<Face who={view.me} size="lg" tip={false} />}>
+        <Popover label="Change your face" role="dialog" className="w-face-button" tip="Change your face" button={<Face who={view.me} size="lg" tip={false} />}>
           {() => <LookPicker look={view.me.look} kind="person" onChange={(look) => void act("PATCH", "/members/me", { look })} />}
         </Popover>
         <label className="w-field w-grow">

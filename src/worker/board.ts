@@ -160,9 +160,13 @@ function dataOf(given: unknown): string | null {
 function fieldsOf(given: unknown): AskField[] {
   if (given === undefined) return [];
   if (!Array.isArray(given) || given.length > LIMITS.fields) refuse("invalid", `fields takes a list of up to ${LIMITS.fields} fields.`, 'Send fields like [{ "name": "Budget", "type": "number" }].');
+  const named = new Set<string>();
   return given.map((field, index) => {
     if (!isRecord(field)) refuse("invalid", `Field ${index + 1} isn't an object.`, "Send each field as { name, type, options, required }.");
     const name = oneLine(text(field, "name", 40, true), 40);
+    // WHY: values are kept by a field's name, so two fields with one name would share one value
+    if (named.has(name.toLowerCase())) refuse("invalid", `Two fields are called ${quote(name)}.`, "Give each field a name of its own.");
+    named.add(name.toLowerCase());
     const type = (FIELD_TYPES as readonly string[]).includes(String(field.type)) ? (field.type as FieldType) : refuse("invalid", `Field ${index + 1} has type ${quote(String(field.type))}.`, `Use one of: ${FIELD_TYPES.join(", ")}.`);
     const options = type === "choice" ? strings(field, "options", LIMITS.choices).map((one) => oneLine(one, LIMITS.choice)) : [];
     if (type === "choice" && options.length < 2) refuse("invalid", `Field ${quote(name)} is a choice with fewer than 2 options.`, "Send options with 2 or more.");

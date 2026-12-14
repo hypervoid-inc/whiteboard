@@ -1001,3 +1001,19 @@ body:has(.w-tools) .wb .w-toasts { bottom: calc(76px + env(safe-area-inset-botto
 }
 /* WHY: the kit anchors any [popover] with position-area; our menus, toasts and tooltip place themselves, and Safari's position-area turned a phone's full-width menu sheet into a narrow box */
 .wb .w-pop, .wb .w-toasts, .wb.w-tip { position-area: none; position-try-fallbacks: none; }
+
+/* End-to-end review, batch 9 */
+/* A phone's keyboard shrinks the screen, so the app follows it rather than running on under the keyboard */
+@media (max-width: 720px) { .wb.w-app { min-height: 0; } }
+/* A box or a choice shows where the keyboard is, as every other field does */
+.wb input:is([type="checkbox"], [type="radio"]):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+/* In dark the danger colour is light, so its button's words are dark */
+.wb[data-theme$="-dark"] button.primary.is-danger, [data-theme$="-dark"] .wb button.primary.is-danger { color: #111110; }
+/* On the canvas a task takes at most half the width, as the camera, the floating panel and Fit already count it */
+@media (min-width: 721px) {
+  .wb.w-app.is-columns .w-pane { width: min(520px, 50%); }
+  .wb.w-app.on-task .w-tools, .wb.w-app.on-task .w-back-board { left: calc((100% - min(520px, 50%)) / 2); }
+  .wb.w-app.on-task .w-zoom { right: calc(min(520px, 50%) + 16px); }
+}
+/* Beside an open task, a canvas narrower than about 1100 pixels has room for the tools or the zoom, not both; the zoom goes, and pinch and Ctrl with the wheel still zoom */
+@media (min-width: 721px) and (max-width: 1095px) { .wb.w-app.on-task .w-zoom { display: none; } }

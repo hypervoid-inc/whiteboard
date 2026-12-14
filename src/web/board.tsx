@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { LANE_KEY, LIMITS, PEOPLE, TINTS, personToken, type BoardView, type MemberRow, type Place, type Spot, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { isSaved, known, markSaved, once, toast } from "./api.ts";
 import { Arrows, Cursors, NOTE, Pin, Tools, layout, nearest, useCanvas, useCarry, useMedia, type Frame, type Tool } from "./canvas.tsx";
-import { askToNotify, needing, notNow, notifyAsked, notifyOn, subscribePush } from "./notify.ts";
+import { askToNotify, needing, notNow, notifyAsked, notifyOn, subscribePush, turnOff } from "./notify.ts";
 import { qr } from "./qr.ts";
 import { Joins, ListSheet } from "./sheets.tsx";
 import { Setup, keepStage, setupStage, type Stage } from "./first-run.tsx";
@@ -15,6 +15,7 @@ import { actionOf, asks, clock, due, groupOf, lineOf, listName, many, onList, wh
 export interface BoardProps {
   view: BoardView;
   detail: TaskDetail | null;
+  missing?: boolean;
   selected: string | null;
   mode: "list" | "columns";
   secret?: string;
@@ -131,8 +132,10 @@ class Glide extends Component<{ watch: readonly unknown[]; root: RefObject<HTMLE
       const was = places.get(item.dataset.glide ?? "");
       const box = now[index]!;
       if (!was) return void item.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: EASE_OUT, id: "glide" });
-      const dx = was.left - box.left;
-      const dy = was.top - box.top;
+      // WHY: inside the zoomed canvas a move is drawn at the canvas's zoom, so the screen distance is divided by it
+      const zoom = Number(Reflect.get(item, "currentCSSZoom") ?? 1) || 1;
+      const dx = (was.left - box.left) / zoom;
+      const dy = (was.top - box.top) / zoom;
       const seen = (one: DOMRect) => one.bottom > 0 && one.top < innerHeight;
       if (still || (Math.abs(dx) < 1 && Math.abs(dy) < 1) || (!seen(was) && !seen(box))) return;
       item.animate([{ translate: `${dx}px ${dy}px` }, { translate: "0 0" }], { duration: 300, easing: EASE_OUT, id: "glide" });
@@ -245,7 +248,7 @@ function Notes({ children }: { children: ReactElement[] }) {
 }
 const LIST_CHIPS = 8;
 
-export function BoardScreen({ view, detail, selected, mode, secret, demo, act, read, presence, ask, fetcher, go }: BoardProps) {
+export function BoardScreen({ view, detail, missing, selected, mode, secret, demo, act, read, presence, ask, fetcher, go }: BoardProps) {
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [showClosed, setShowClosed] = useState(false);
@@ -277,7 +280,24 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const [tool, setTool] = useState<Tool>("select");
   // WHY: a note or a frame is drawn where it was let go before the board answers, so nothing snaps back on a slow connection
   const [dropped, setDropped] = useState<{ notes: Record<string, Place>; frames: Record<string, Spot> }>({ notes: {}, frames: {} });
-  const lifting = useRef<{ key: string; x: number; y: number; moved: boolean } | null>(null);
+  const lifting = useRef<{ key: string; x: number; y: number; moved: boolean; box?: HTMLElement } | null>(null);
+  // WHY: a frame let go by Escape, or by a pointer the browser takes away, goes back where it was, as a held note does
+  const dropFrame = useCallback(() => {
+    const box = lifting.current?.box;
+    lifting.current = null;
+    if (!box) return;
+    box.style.translate = "";
+    delete box.dataset.carry;
+  }, []);
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !lifting.current?.moved) return;
+      event.preventDefault();
+      dropFrame();
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [dropFrame]);
   const phone = useMedia("(max-width: 720px)");
   const [copied, copy] = useCopied();
   const canDo = view.me.role !== "view";
@@ -314,6 +334,23 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
     return () => removeEventListener("resize", measure);
   }, []);
   const [asked, setAsked] = useState(() => demo || notifyAsked());
+  const [notifying, setNotifying] = useState(() => notifyOn());
+  // WHY: notifications stay a choice after the first one, from the board's menu, on or off
+  const notifyItem: MenuItem | null =
+    demo || !("Notification" in window)
+      ? null
+      : notifying
+        ? { label: "Turn notifications off", run: () => void turnOff().then(() => setNotifying(false)) }
+        : {
+            label: "Turn notifications on",
+            run: () =>
+              void askToNotify().then((granted) => {
+                setAsked(true);
+                setNotifying(granted);
+                if (granted) void subscribePush(view.id, (subscription) => act("POST", "/push", { subscription })).catch(() => undefined);
+                else toast("Your browser blocks notifications here. Allow them in its settings for this site, then turn them on again.");
+              })
+          };
   const [welcome, setWelcome] = useState(() => (demo ? null : once(`wb:welcome:${view.id}`).value));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -456,10 +493,13 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const picked = who ? crew.find((one) => one.member.id === who) : undefined;
   // WHY: lanes run in the order work moves, Up next to Done; by who or by list, they hold only open work, so dragging between them gives or moves it
   const openShown = shown.filter((task) => groupOf(task, view) !== "closed");
+  // WHY: by who, a task sits in its holder's or person's lane, and anything with no lane of its own (left for people, or for someone who only views) sits under Anyone rather than nowhere
+  const laned = new Set(view.members.filter((member) => member.status === "active" && member.role !== "view").map((member) => member.id));
+  const whoLane = (task: TaskRow) => { const id = (task.holder ?? task.for)?.id; return id && laned.has(id) ? id : "anyone"; };
   const laneList: { id: string; title: string; lead?: ReactNode; tasks: TaskRow[]; empty: string }[] =
     lanes === "who"
       ? [
-          { id: "anyone", title: "Anyone", tasks: openShown.filter((task) => !task.holder && !task.for), empty: "Nothing for anyone" },
+          { id: "anyone", title: "Anyone", tasks: openShown.filter((task) => whoLane(task) === "anyone"), empty: "Nothing for anyone" },
           ...view.members
             .filter((member) => member.status === "active" && member.role !== "view")
             .map((member) => ({ id: member.id, title: member.you ? "You" : member.name, lead: <Face who={member} size="sm" tip={false} />, tasks: openShown.filter((task) => (task.holder ?? task.for)?.id === member.id), empty: "Nothing assigned" }))
@@ -552,7 +592,8 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
     const all: TaskRow[] = [];
     let page: string | undefined;
     for (let turn = 0; turn < 10; turn++) {
-      const got = await act<{ tasks: TaskRow[]; next_page?: string }>("GET", `/tasks?state=done,failed,stopped${page ? `&page=${page}` : ""}`);
+      // WHY: reading older pages changes nothing, so it doesn't refetch the whole board after each one
+      const got = read ? await read<{ tasks: TaskRow[]; next_page?: string }>(`/tasks?state=done,failed,stopped${page ? `&page=${page}` : ""}`) : null;
       if (!got) break;
       all.push(...got.tasks);
       if (!got.next_page) break;
@@ -582,7 +623,10 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   ];
   const moreMenu: (MenuItem | "line")[] = [
     ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => void copyLink() }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") }]),
+    ...(notifyItem ? [notifyItem] : []),
     ...(canDo && view.lists.length < 2 ? [{ label: "New list", run: () => setNaming("list") }] : []),
+    // WHY: with one list there's no list to pick, so its sharing and fields are reached from here
+    ...(view.lists.length < 2 && view.lists[0]?.level === "manage" ? [{ label: `Sharing and fields for ${view.lists[0].name}`, run: () => setListSheet(view.lists[0]!.id) }] : []),
     ...(setup ? [] : [{ label: mode === "columns" ? "Show as a list" : "Show as a canvas", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) }]),
     // WHY: on a phone the header has no room for the lanes choice beside the board's name, so it sits here with the view
     ...(columns ? laneItems.map((item) => ({ ...item, phone: true })) : []),
@@ -626,10 +670,13 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
 
   const decide = (task: TaskRow, answer: string, extra: object = {}) => void act("POST", `/tasks/${task.id}/decide`, { answer, ...extra });
   const stop = (task: TaskRow) => ask({ title: `Stop "${task.title}"?`, text: `${task.holder && task.holder.id !== view.me.id ? `${task.holder.name} will stop working on it. ` : ""}${task.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => decide(task, "stop") });
-  const giveItems = (task: TaskRow): MenuItem[] =>
-    view.members
+  // WHY: giving a task back to anyone is a choice beside each name, as it is in the task itself
+  const giveItems = (task: TaskRow): MenuItem[] => [
+    { label: "Anyone", lead: <Anyone />, on: !task.for, run: () => void act("PATCH", `/tasks/${task.id}`, { for: "" }) },
+    ...view.members
       .filter((member) => member.status === "active" && member.role !== "view")
-      .map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, hint: member.you ? "You" : member.kind === "agent" ? "Agent" : "", on: task.for?.id === member.id, run: () => void act("PATCH", `/tasks/${task.id}`, { for: member.id }) }));
+      .map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, hint: member.you ? "You" : member.kind === "agent" ? "Agent" : "", on: task.for?.id === member.id, run: () => void act("PATCH", `/tasks/${task.id}`, { for: member.id }) }))
+  ];
   const rowMenu = (task: TaskRow, tickable: boolean): (MenuItem | "line")[] => [
     { label: "Open", run: () => go({ task: task.id }) },
     { label: chosen.has(task.id) ? "Unselect" : "Select", run: () => choose(task.id) },
@@ -845,7 +892,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
 
   // WHY: a card dropped on a lane does what the lane means, and only where that works: Working starts it, Up next moves it back, Done marks it done, a person's lane gives it, a list's lane moves it. A lane that can't take it says why
   const dropOf = (task: TaskRow, lane: string): (() => unknown) | string | null => {
-    if (lanes === "who") return task.plan ? "Give a plan's steps one at a time." : lane === ((task.holder ?? task.for)?.id ?? "anyone") ? null : () => act("PATCH", `/tasks/${task.id}`, { for: lane === "anyone" ? "" : lane });
+    if (lanes === "who") return task.plan ? "Give a plan's steps one at a time." : lane === whoLane(task) ? null : () => act("PATCH", `/tasks/${task.id}`, { for: lane === "anyone" ? "" : lane });
     if (lanes === "list") return task.parent ? "A step stays on its plan's list." : lane === task.list ? null : () => act("PATCH", `/tasks/${task.id}`, { list: lane });
     if (lane === groupOf(task, view)) return null;
     if (groupOf(task, view) === "closed") return "Open it and choose Reopen first.";
@@ -859,14 +906,15 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   };
   const place = (task: TaskRow, lane: string, at: { x: number; y: number }) => {
     const key = `${lanes}:${lane}`;
-    if (!LANE_KEY.test(key)) return;
+    if (!LANE_KEY.test(key)) return () => undefined;
     const snap = (value: number) => Math.min(LIMITS.placeMost, Math.max(0, Math.round(value / 8) * 8));
     // WHY: a note moved out of its slot in this lane leaves the slot empty, so the notes after it stay where they are
     const before = dropped.notes[task.id] ?? task.place;
     const stays = laneList.find((one) => one.id === lane)?.tasks.some((one) => one.id === task.id);
     const to: Place = { lane: key, x: snap(at.x), y: snap(at.y), ...(stays && (before?.lane !== key || before.gap) ? { gap: true as const } : {}) };
     flushSync(() => setDropped((was) => ({ ...was, notes: { ...was.notes, [task.id]: to } })));
-    void act("PATCH", `/tasks/${task.id}`, { place: to }).then(() => setDropped((was) => ({ ...was, notes: Object.fromEntries(Object.entries(was.notes).filter(([id]) => id !== task.id)) })));
+    const drawn = () => setDropped((was) => ({ ...was, notes: Object.fromEntries(Object.entries(was.notes).filter(([id]) => id !== task.id)) }));
+    return (keep: boolean) => (keep ? void act("PATCH", `/tasks/${task.id}`, { place: to }).then(drawn) : drawn());
   };
   const moveFrame = (key: string, at: Spot) => {
     const snap = (value: number) => Math.min(LIMITS.placeMost, Math.max(-LIMITS.placeMost, Math.round(value / 8) * 8));
@@ -892,6 +940,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
       if (!held.moved) {
         if (Math.hypot(dx, dy) < 5) return;
         held.moved = true;
+        held.box = box;
         box.dataset.carry = "drag";
       }
       box.style.translate = `${dx / canvas.camera.z}px ${dy / canvas.camera.z}px`;
@@ -906,7 +955,8 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
       box.style.translate = "";
       void box.offsetWidth;
       delete box.dataset.carry;
-    }
+    },
+    onPointerCancel: dropFrame
   });
   const carry = useCarry(canvas.camera, frames, dropOf, place, toast);
   const strayed = Object.keys(view.frames ?? {}).filter((lane) => lane.startsWith(`${lanes}:`));
@@ -957,6 +1007,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
               { label: "Starts now", on: !task.blockedBy.length, run: () => void act("PATCH", `/tasks/${task.id}`, { blocked_by: [] }) },
               ...openTasks
                 .filter((one) => one.id !== task.id)
+                .sort((a, b) => Number(task.blockedBy.includes(b.id)) - Number(task.blockedBy.includes(a.id)))
                 .slice(0, 30)
                 .map((one) => ({ label: `After ${one.title}`, on: task.blockedBy.includes(one.id), run: () => void act("PATCH", `/tasks/${task.id}`, { blocked_by: task.blockedBy.includes(one.id) ? task.blockedBy.filter((id) => id !== one.id) : [...task.blockedBy, one.id] }) }))
             ]}
@@ -1163,6 +1214,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
               <button type="button" className="small" onClick={() =>
                   void askToNotify().then((granted) => {
                     setAsked(true);
+                    setNotifying(granted);
                     if (granted) void subscribePush(view.id, (subscription) => act("POST", "/push", { subscription })).catch(() => undefined);
                   })
                 }>
@@ -1587,7 +1639,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
           </main>
         )}
 
-        {selected && <TaskPane key={selected} view={view} detail={detail} id={selected} act={act} close={() => go({ task: null })} open={(task) => go({ task })} ask={ask} fetcher={fetcher} />}
+        {selected && <TaskPane key={selected} view={view} detail={detail} missing={Boolean(missing)} id={selected} act={act} close={() => go({ task: null })} open={(task) => go({ task })} ask={ask} fetcher={fetcher} />}
         {notices.length > 0 && <Notes>{notices}</Notes>}
       </div>
 
@@ -1598,7 +1650,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
           <button type="button" className="small" onClick={() => bulk((task) => !task.plan && !task.need && ["open", "working", "blocked"].includes(task.state), (task) => act("POST", `/tasks/${task.id}/decide`, { answer: "done" }))}>
             Done
           </button>
-          <Menu label="Give the selected tasks to" className="small" up items={view.members.filter((member) => member.status === "active" && member.role !== "view").map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, run: () => bulk((task) => !task.plan, (task) => act("PATCH", `/tasks/${task.id}`, { for: member.id })) }))} button="Give" />
+          <Menu label="Give the selected tasks to" className="small" up items={[{ label: "Anyone", lead: <Anyone />, run: () => bulk((task) => !task.plan, (task) => act("PATCH", `/tasks/${task.id}`, { for: "" })) }, ...view.members.filter((member) => member.status === "active" && member.role !== "view").map((member) => ({ label: member.name, lead: <Face who={member} size="sm" tip={false} />, run: () => bulk((task) => !task.plan, (task) => act("PATCH", `/tasks/${task.id}`, { for: member.id })) }))]} button="Give" />
           {view.lists.length > 1 && <Menu label="Move the selected tasks to" className="small" up items={view.lists.map((list) => ({ label: list.name, lead: <Dot tint={list.tint} />, run: () => bulk((task) => !task.parent, (task) => act("PATCH", `/tasks/${task.id}`, { list: list.id })) }))} button="Move" />}
           <button type="button" className="small" onClick={() => ask({ title: `Stop ${many(chosen.size, "task", "tasks")}?`, text: "Anyone working on them will stop. You can reopen them later.", yes: "Stop", run: () => bulk((task) => !["done", "failed", "stopped"].includes(task.state), (task) => act("POST", `/tasks/${task.id}/decide`, { answer: "stop" })) })}>
             Stop

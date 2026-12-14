@@ -3,6 +3,7 @@ import type { MarkId } from "../shared/agents.ts";
 import { FIELD_TYPES, LEVELS, LIMITS, atLevel, ROUTINE_URL, type BoardView, type FieldType, type Level, type ListField, type ListRow, type MemberRow, type Role, type Where } from "../shared/contract.ts";
 import { constructLink, joinMessage } from "../shared/guide.ts";
 import { Face, Icon, LookPicker, Menu, Popover, Segmented, Sheet, SheetHead, Swap, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
+import { toast } from "./api.ts";
 import type { Act } from "./use-board.ts";
 import { listName, memberLine, slug, when } from "./words.ts";
 
@@ -297,7 +298,7 @@ export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardVie
           type="button"
           className="ghost is-danger"
           style={{ alignSelf: "flex-start" }}
-          onClick={() => ask({ title: `Disconnect ${member.name}?`, text: "It loses access right away, and the tasks it was working on go back to Up next.", yes: "Disconnect", run: () => void act("DELETE", path).then(onClose) })}
+          onClick={() => ask({ title: `Disconnect ${member.name}?`, text: "It loses access right away, and the tasks it was working on go back to Up next.", yes: "Disconnect", run: () => void act("DELETE", path).then((ok) => ok && onClose()) })}
         >
           Disconnect
         </button>
@@ -406,7 +407,7 @@ function Member({ member, view, act, ask }: { member: MemberRow; view: BoardView
   return (
     <div className="w-row w-member">
       {mine ? (
-        <Popover label={`Change ${member.you ? "your" : `${member.name}'s`} face`} className="w-face-button" tip="Change face" button={<Face who={member} size="lg" live={member.kind === "agent" && member.live} tip={false} />}>
+        <Popover label={`Change ${member.you ? "your" : `${member.name}'s`} face`} role="dialog" className="w-face-button" tip="Change face" button={<Face who={member} size="lg" live={member.kind === "agent" && member.live} tip={false} />}>
           {() => <LookPicker look={member.look} kind={member.kind} onChange={(look) => void act("PATCH", path, { look })} {...(manage && member.kind === "agent" ? { apps: { mark: member.mark, pick: (mark: MarkId | "off") => void act("PATCH", path, { mark }) } } : {})} />}
         </Popover>
       ) : (
@@ -454,7 +455,10 @@ export function ListSheet({ view, list, act, onClose }: { view: BoardView; list:
   const saveFields = (next: ListField[]) => void act("PATCH", `/lists/${list.id}`, { fields: next });
   const addField = () => {
     const picked = options.split(",").map((one) => one.trim()).filter(Boolean);
-    if (!name.trim() || (type === "choice" && picked.length < 2)) return;
+    if (!name.trim()) return;
+    // WHY: a field that can't be added says why, rather than the button doing nothing
+    if (fields.some((field) => field.name.toLowerCase() === name.trim().toLowerCase())) return toast(`This list already has a field called ${name.trim()}.`);
+    if (type === "choice" && picked.length < 2) return toast("A choice needs at least two options, with commas between them.");
     saveFields([...fields, { name: name.trim(), type, ...(type === "choice" ? { options: picked } : {}), ...(required ? { required: true as const } : {}) }]);
     setName("");
     setOptions("");

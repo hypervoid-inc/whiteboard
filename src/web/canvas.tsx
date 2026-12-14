@@ -262,7 +262,7 @@ export class Camera {
       }
       const left = -this.x / this.z;
       const top = -this.y / this.z;
-      const right = left + view.clientWidth / this.z;
+      const right = left + this.#room(view).w / this.z;
       const bottom = top + view.clientHeight / this.z;
       const lost = this.#frames.length > 0 && this.#frames.every((frame) => frame.x > right || frame.x + frame.w < left || frame.y - NOTE.label > bottom || frame.y + frame.h < top);
       if (lost === this.lost) return;
@@ -467,7 +467,7 @@ interface Carried {
 }
 
 // WHY: a held note is the pointer. The note itself moves, written straight to the page with nothing easing it, and the board is not redrawn until it is let go. While it is held, the frame its middle is over stretches to hold it and its arrows follow, and nothing else moves. Let go, it stays: in its own frame it settles the last few pixels, and on another frame it waits where it was let go while the board does that frame's work, then goes back if the board said no
-export function useCarry(camera: Camera, frames: Frame[], rule: (task: TaskRow, lane: string) => Verdict, put: (task: TaskRow, lane: string, at: Spot) => void, say: (why: string) => void) {
+export function useCarry(camera: Camera, frames: Frame[], rule: (task: TaskRow, lane: string) => Verdict, put: (task: TaskRow, lane: string, at: Spot) => (keep: boolean) => void, say: (why: string) => void) {
   const held = useRef<Carried | null>(null);
   const swallow = useRef(false);
   const now = useRef({ frames, rule, put, say });
@@ -560,7 +560,7 @@ export function useCarry(camera: Camera, frames: Frame[], rule: (task: TaskRow, 
       const before = h.el.getBoundingClientRect();
       // WHY: the arrows go back to what the board last drew, so that when it draws them again for the note's new place nothing stale is left behind
       for (const line of h.lines.splice(0)) line.path.setAttribute("d", line.was);
-      now.current.put(h.task, onto.id, h.spot);
+      now.current.put(h.task, onto.id, h.spot)(true);
       h.el.style.translate = "";
       const after = h.el.getBoundingClientRect();
       h.el.style.translate = `${(before.left - after.left) / camera.z}px ${(before.top - after.top) / camera.z}px`;
@@ -569,8 +569,9 @@ export function useCarry(camera: Camera, frames: Frame[], rule: (task: TaskRow, 
     }
     h.el.dataset.carry = "land";
     const source = h.el.closest(".w-col");
-    now.current.put(h.task, onto.id, h.spot);
-    void Promise.resolve(said()).then(() =>
+    // WHY: the note is drawn where it was let go at once, and its place is kept only if the board takes the move; refused, it goes back to the place it had
+    const keep = now.current.put(h.task, onto.id, h.spot);
+    void Promise.resolve(said()).then((took) => keep(took !== null && took !== false)).then(() =>
       requestAnimationFrame(() => {
         source?.removeAttribute("data-source");
         if (h.el.isConnected) back(h);
@@ -726,7 +727,7 @@ export function Tools({
   useEffect(() => {
     const down = (event: KeyboardEvent) => {
       const target = event.target instanceof HTMLElement ? event.target : null;
-      if (event.key !== " " || event.metaKey || event.ctrlKey || event.altKey || target?.closest("input, textarea, select, button, a, summary, [contenteditable]")) return;
+      if (event.key !== " " || event.metaKey || event.ctrlKey || event.altKey || target?.closest("input, textarea, select, button, a, summary, [contenteditable]") || document.querySelector("dialog[open], .w-pop")) return;
       event.preventDefault();
       if (spaced.current) return;
       spaced.current = tool;
@@ -737,11 +738,19 @@ export function Tools({
       onTool(spaced.current);
       spaced.current = null;
     };
+    // WHY: a Space let go in another window never comes back as a key up, so leaving the window gives the tool back too
+    const away = () => {
+      if (!spaced.current) return;
+      onTool(spaced.current);
+      spaced.current = null;
+    };
     document.addEventListener("keydown", down);
     document.addEventListener("keyup", up);
+    window.addEventListener("blur", away);
     return () => {
       document.removeEventListener("keydown", down);
       document.removeEventListener("keyup", up);
+      window.removeEventListener("blur", away);
     };
   }, [tool, onTool]);
 

@@ -3,13 +3,15 @@ import type { Who } from "../shared/contract.ts";
 
 // WHY: agents write Markdown, and a person should read it as they meant it. Only a safe subset is drawn, as React elements: no HTML is ever passed through, and links go only to http and https.
 
-const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>"')]+[^\s<>"').,;:!?])/g;
+// WHY: an underscore inside a word, as in wb_task_add or my_var, is part of the word, so underscore emphasis starts and ends at a word's edge
+const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![\p{L}\p{N}])__[^_\n]+__(?![\p{L}\p{N}])|\*[^*\s][^*\n]*\*|(?<![\p{L}\p{N}])_[^_\s][^_\n]*_(?![\p{L}\p{N}])|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>"')]+[^\s<>"').,;:!?])/gu;
 
 function mentionsIn(text: string, names: string[], key: string): ReactNode[] {
   if (!names.length) return [text];
-  const found = names.map((name) => `@${name}`).filter((tag) => text.toLowerCase().includes(tag.toLowerCase()));
+  // WHY: the longest name is tried first and a mention ends where a word does, so @Dan never takes @Danny or the start of @Dan Smith
+  const found = names.map((name) => `@${name}`).filter((tag) => text.toLowerCase().includes(tag.toLowerCase())).sort((a, b) => b.length - a.length);
   if (!found.length) return [text];
-  const splitter = new RegExp(`(${found.map((tag) => tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi");
+  const splitter = new RegExp(`(${found.map((tag) => tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}])`, "giu");
   return text.split(splitter).map((piece, index) =>
     index % 2 ? (
       <b className="w-at" key={`${key}-${index}`}>

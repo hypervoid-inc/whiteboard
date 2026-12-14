@@ -17,6 +17,8 @@ function heard(data: unknown): { type?: unknown } | null {
 export interface BoardState {
   view: BoardView | null;
   detail: TaskDetail | null;
+  // WHY: the open task is known to be gone only when the board says so, not while it loads or the network blinks
+  missing: boolean;
   gone: Refused | null;
   failed: boolean;
 }
@@ -64,11 +66,13 @@ export interface Live {
 
 // WHY: the board is the server's; this only refetches it when the socket says something changed, so two people and three agents never drift apart
 export class BoardStore {
-  #state: BoardState = { view: null, detail: null, gone: null, failed: false };
+  #state: BoardState = { view: null, detail: null, missing: false, gone: null, failed: false };
   #listeners = new Set<() => void>();
   #socket: WebSocket | null = null;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #beat: ReturnType<typeof setInterval> | undefined;
+  #pong: ReturnType<typeof setTimeout> | undefined;
+  #asked = { view: 0, detail: 0 };
   #retry = 1000;
   #alive = false;
   #task: string | null = null;
@@ -111,21 +115,52 @@ export class BoardStore {
     if (!this.token || this.#alive) return;
     this.#alive = true;
     void this.#connect();
-    this.#beat = setInterval(() => this.#socket?.readyState === WebSocket.OPEN && this.#socket.send("ping"), 30_000);
+    this.#beat = setInterval(this.#ping, 30_000);
     document.addEventListener("visibilitychange", this.#seen);
+    addEventListener("online", this.#back);
   }
+
+  // WHY: a socket cut by sleep or a lost network can sit open and silent, so a ping that gets no pong within 10 seconds counts it dead, and it's made again
+  #ping = () => {
+    const socket = this.#socket;
+    if (socket?.readyState !== WebSocket.OPEN || this.#pong) return;
+    socket.send("ping");
+    this.#pong = setTimeout(() => this.#dead(socket), 10_000);
+  };
+
+  #dead(socket: WebSocket) {
+    this.#pong = undefined;
+    if (this.#socket !== socket) return;
+    this.#socket = null;
+    socket.close();
+    void this.refresh();
+    this.#retry = 1000;
+    this.#again();
+  }
+
+  // WHY: back on the network, or back on the tab, the board is read again, a closed socket is made again at once, and an open one is asked if it's alive
+  #back = () => {
+    void this.refresh();
+    if (this.#socket?.readyState === WebSocket.OPEN) return this.#ping();
+    if (this.#socket?.readyState === WebSocket.CONNECTING) return;
+    clearTimeout(this.#timer);
+    this.#retry = 1000;
+    void this.#connect();
+  };
 
   stop() {
     this.#alive = false;
     clearTimeout(this.#timer);
     clearTimeout(this.#pointing);
     clearInterval(this.#beat);
+    clearTimeout(this.#pong);
     this.#socket?.close();
     document.removeEventListener("visibilitychange", this.#seen);
+    removeEventListener("online", this.#back);
   }
 
   #seen = () => {
-    if (document.visibilityState === "visible") void this.refresh();
+    if (document.visibilityState === "visible") this.#back();
   };
 
   #again() {
@@ -151,7 +186,7 @@ export class BoardStore {
       void this.refresh();
     });
     socket.addEventListener("message", (event) => {
-      if (event.data === "pong") return;
+      if (event.data === "pong") return void (clearTimeout(this.#pong), (this.#pong = undefined));
       const note = heard(event.data);
       if (note?.type === "at") return this.seen.set(note as PointerNote);
       // WHY: nobody else has the canvas in front of them, so this screen stops sending its pointer until the board says someone looks
@@ -201,27 +236,32 @@ export class BoardStore {
     if (task === this.#task) return;
     this.#task = task;
     this.#shown.detail = "";
-    this.#set({ detail: null });
+    this.#set({ detail: null, missing: false });
     void this.#load();
   }
 
   async #load() {
     const task = this.#task;
     if (!task || !this.token) return;
+    const asked = ++this.#asked.detail;
     // WHY: a blip in the network keeps the open task's question and thread on screen; only a task that is really gone clears it
     const detail = await api<TaskDetail>("GET", `/tasks/${task}`, undefined, this.token).catch((error: unknown) => (error instanceof Refused && error.code !== "unavailable" ? null : undefined));
-    if (!this.#alive || this.#task !== task || detail === undefined) return;
+    // WHY: answers can come back out of order, so only the newest one is shown
+    if (!this.#alive || this.#task !== task || detail === undefined || asked !== this.#asked.detail) return;
     const raw = JSON.stringify(detail);
     if (raw === this.#shown.detail) return;
     this.#shown.detail = raw;
-    this.#set({ detail });
+    this.#set({ detail, missing: detail === null });
   }
 
   refresh = async (): Promise<void> => {
     if (!this.token || !this.secret) return;
+    const asked = ++this.#asked.view;
     try {
       const view = await api<BoardView>("GET", "/board", undefined, this.token);
       if (!this.#alive) return;
+      // WHY: an action's refresh and the socket's can cross; only the newest is drawn, so an older answer never puts back what just changed
+      if (asked !== this.#asked.view) return;
       remember(this.id, this.secret, view.title);
       // WHY: an action refreshes the board and so does the socket's notice of the same change; an answer that matches what is shown draws nothing, so a big board redraws once, not twice
       const raw = JSON.stringify(view);
