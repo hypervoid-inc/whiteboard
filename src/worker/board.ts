@@ -24,7 +24,7 @@ const FILE_NAME = 80;
 const QUIET_MS = 2 * HOUR;
 const STATE_NAMES = ["open", "blocked", "working", "needs-person", "done", "failed", "stopped"];
 
-const steps: MigrationStep[] = [
+export const steps: MigrationStep[] = [
   (sql) =>
     void sql.exec(`
       CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), board TEXT NOT NULL, title TEXT NOT NULL, created_at INTEGER NOT NULL, opened_at INTEGER, active_at INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0, review INTEGER NOT NULL DEFAULT 1, claim_hash TEXT, task_seq INTEGER NOT NULL DEFAULT 0);
@@ -67,8 +67,8 @@ const steps: MigrationStep[] = [
   (sql) => void sql.exec("ALTER TABLE members ADD COLUMN wake_at INTEGER;"),
   // WHY: the agents that handed a task back, as a JSON list, so it isn't offered to them again until a person does something with it, and two agents can't pass it between them forever
   (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN backed TEXT;"),
-  // WHY: whether this board asks a person to confirm a task an agent adds before other agents start it (off unless a manager turns it on), and each agent's one line on what it's for
-  (sql) => void sql.exec("ALTER TABLE meta ADD COLUMN confirm INTEGER NOT NULL DEFAULT 0; ALTER TABLE members ADD COLUMN about TEXT;")
+  // WHY: whether this board asks a person to confirm a task an agent adds before other agents start it, and each agent's one line on what it's for. A board made before this kept confirming (its people expected it); a new board runs this before its meta row exists, so it starts off
+  (sql) => void sql.exec("ALTER TABLE meta ADD COLUMN confirm INTEGER NOT NULL DEFAULT 0; ALTER TABLE members ADD COLUMN about TEXT; UPDATE meta SET confirm = 1;")
 ];
 
 // WHY: a socket can close between being listed and being written to; a failed notice must never fail the call that caused it

@@ -2,8 +2,10 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KEY_PREFIX, LIMITS, personToken, type BoardView, type TaskDetail } from "../src/shared/contract.ts";
+import { steps } from "../src/worker/board.ts";
 import { SERVICES } from "../src/worker/cloud.ts";
 import { boardId } from "../src/worker/ids.ts";
+import { migrate } from "../src/worker/migrate.ts";
 
 type Said = Record<string, any>;
 
@@ -261,6 +263,18 @@ describe("what stays shut", () => {
     await call(ines, "list_remove", { id: scratch.id });
     expect(await call(key, "find")).toMatchObject({ tasks: [] });
     expect(await call(key, "read", { id: secret.id })).toMatchObject({ error: { code: "not_found" } });
+  });
+});
+
+describe("confirming agents' tasks", () => {
+  it("starts a new board without it, and keeps a board made before the setting asking for it", async () => {
+    const { stub, call, ines } = await board();
+    expect(((await call(ines, "view")) as unknown as BoardView).confirm).toBe(false);
+    await runInDurableObject(stub, (_board, state) => {
+      state.storage.sql.exec("ALTER TABLE meta DROP COLUMN confirm; ALTER TABLE members DROP COLUMN about; UPDATE _schema SET version = ?", steps.length - 1);
+      migrate(state.storage, steps);
+    });
+    expect(((await call(ines, "view")) as unknown as BoardView).confirm).toBe(true);
   });
 });
 

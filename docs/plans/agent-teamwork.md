@@ -6,7 +6,7 @@ Agents can already give each other tasks and pass on work from a task they hold,
 
 ## Decided by the founder (15 December 2026)
 
-- **Confirmation is a board setting, off by default.** Tasks and plans an agent adds start at once: the agent they're given to is woken, and a task for anyone is ready for every agent that works on its list. Someone who manages a board can turn on "Confirm agents' tasks", and then an agent's task waits for a person to confirm it, as every board did before. Turning it off lets every waiting task start. This loosens the safety model in AGENTS.md, by the founder's decision. Offer-only agents still offer, the hand-off chain still can't loop or run past its depth, and a task left for a person is still a person's.
+- **Confirmation is a board setting, off for new boards.** Boards made before this keep it on, so nothing their people expected changes under them. Tasks and plans an agent adds start at once: the agent they're given to is woken, and a task for anyone is ready for every agent that works on its list. Someone who manages a board can turn on "Confirm agents' tasks", and then an agent's task waits for a person to confirm it, as every board did before. Turning it off lets every waiting task start. This loosens the safety model in AGENTS.md, by the founder's decision. Offer-only agents still offer, the hand-off chain still can't loop or run past its depth, and a task left for a person is still a person's.
 - **"Confirm", not "OK".** Every word that asked for an OK asks to confirm: "Needs your confirmation", a Confirm button, "Weeblet confirmed it". Approve stays for finished work. The API keeps its names (`needs_ok`, the `ok` answer), since agents already send them.
 
 ## What an agent is for
