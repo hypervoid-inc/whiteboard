@@ -473,8 +473,11 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const chips = [...listed.slice(0, LIST_CHIPS), ...listed.slice(LIST_CHIPS).filter((list) => list.id === tag)];
   const moreLists = listed.slice(LIST_CHIPS).filter((list) => list.id !== tag);
   const fresh = view.tasks.length === 0 && !query;
+  // WHY: setup runs in the list until it's done or skipped, even after an agent adds the first task, since the add card, joins and the link strip wait for it there
+  const setup = Boolean(stage) && canDo;
+  const columns = mode === "columns" && !fresh && !setup;
   // WHY: wider than a phone, Canvas is a board of frames you pan and zoom, with every note at a place of its own; on a phone it stays lanes you swipe between, where a finger scrolls and nothing is dragged
-  const canvasOn = mode === "columns" && !fresh && !phone;
+  const canvasOn = columns && !phone;
   const holding = useRef({ from: null as { x: number; y: number } | null, ghost: null as HTMLElement | null, over: null as HTMLElement | null, moved: false });
   const frames = layout(laneList, lanes, { ...view.frames, ...dropped.frames }, dropped.notes);
   const canvas = useCanvas(cols, canvasOn, frames, lanes);
@@ -580,9 +583,9 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const moreMenu: (MenuItem | "line")[] = [
     ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => void copyLink() }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") }]),
     ...(canDo && view.lists.length < 2 ? [{ label: "New list", run: () => setNaming("list") }] : []),
-    { label: mode === "columns" ? "Show as a list" : "Show as a canvas", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) },
+    ...(setup ? [] : [{ label: mode === "columns" ? "Show as a list" : "Show as a canvas", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) }]),
     // WHY: on a phone the header has no room for the lanes choice beside the board's name, so it sits here with the view
-    ...(mode === "columns" && !fresh ? laneItems.map((item) => ({ ...item, phone: true })) : []),
+    ...(columns ? laneItems.map((item) => ({ ...item, phone: true })) : []),
     ...(demo ? [] : [{
       label: "Copy board as Markdown",
       run: () =>
@@ -1373,7 +1376,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   );
 
   return (
-    <div ref={app} className={`wb w-app${selected ? " on-task" : ""}${demo ? " is-embed" : ""}${mode === "columns" ? " is-columns" : ""}`}>
+    <div ref={app} className={`wb w-app${selected ? " on-task" : ""}${demo ? " is-embed" : ""}${columns ? " is-columns" : ""}`}>
       <Glide watch={[view, tasks, unfold, showClosed]} root={app} />
       <header className="w-top">
         <a
@@ -1412,8 +1415,8 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
             }
           />
         )}
-        {!fresh && <Segmented className="w-hide-phone" label="View" name={demo ? "view-demo" : "view"} value={mode} options={[["list", "List"], ["columns", "Canvas"]]} onChange={(next) => go({ mode: next })} />}
-        {!fresh && mode === "columns" && (
+        {!fresh && !setup && <Segmented className="w-hide-phone" label="View" name={demo ? "view-demo" : "view"} value={mode} options={[["list", "List"], ["columns", "Canvas"]]} onChange={(next) => go({ mode: next })} />}
+        {columns && (
           <Menu
             label="Group by"
             className="ghost small w-hide-phone"
@@ -1477,7 +1480,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
             {top}
           </div>
         )}
-        {mode === "columns" && !fresh ? (
+        {columns ? (
           canvasOn ? (
             <main key="columns" className="w-cols is-canvas" ref={cols} data-tool={tool} {...panning} onPointerMove={pointed} onPointerLeave={() => presence?.point(null)}>
               <div className="w-world">
@@ -1554,7 +1557,8 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
                       <div className="w-tasks">{[...groups.closed, ...found.filter((task) => !groups.closed.some((one) => one.id === task.id) && (!tag || task.list === tag))].map((task) => plan(task))}</div>
                     </section>
                   )
-                ) : (groups.closed.length > 0 || earlier) && (
+                ) : (
+                  // WHY: always there, since a board whose last tasks closed before today has no other way back to them
                   <div data-glide="closed">
                     <button type="button" className="ghost small w-fold" aria-expanded={showClosed} onClick={() => setShowClosed(!showClosed)}>
                       <Icon name={showClosed ? "down" : "right"} size={16} />

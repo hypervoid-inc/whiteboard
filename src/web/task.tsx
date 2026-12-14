@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { FILE_TYPES, LIMITS, isClosed, typeOfName, type AskField, type BoardView, type Data, type FileRef, type MemberRow, type Post, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { toast } from "./api.ts";
 import { Rich } from "./rich.tsx";
@@ -292,6 +292,8 @@ function Composer({ value, onChange, onSend, placeholder, members, action, files
   const area = useRef<HTMLTextAreaElement>(null);
   const chooser = useRef<HTMLInputElement>(null);
   const jump = useRef<number | null>(null);
+  // WHY: the box's label also holds its buttons, so it names the text area outright; a click in its padding then lands in the text, not on Attach or @
+  const field = useId();
   const [caret, setCaret] = useState(0);
   // WHY: the caret moves in the same frame the name lands, so typing straight on never splits around it
   useLayoutEffect(() => {
@@ -356,7 +358,7 @@ function Composer({ value, onChange, onSend, placeholder, members, action, files
           ))}
         </div>
       )}
-      <label className="w-field w-compose">
+      <label className="w-field w-compose" htmlFor={field}>
         {offers.length > 0 && (
           <div className="w-pop is-anchored" role="listbox" aria-label="Mention">
             {offers.map((member, index) => (
@@ -398,6 +400,7 @@ function Composer({ value, onChange, onSend, placeholder, members, action, files
         )}
         <textarea
           ref={area}
+          id={field}
           className="w-bare"
           aria-label="Reply"
           enterKeyHint="send"
@@ -544,6 +547,9 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
     : [];
 
   const question = detail?.ask;
+  // WHY: Enter in the reply box answers exactly as the Answer button does, with what's picked and filled in
+  const answerReady = question?.multi ? picks.length > 0 || Boolean(reply.trim()) : question?.fields?.length ? !question.fields.some((field) => field.required && (values[field.name] === undefined || values[field.name] === "")) : Boolean(reply.trim());
+  const answer = () => (question?.multi ? run("answer", [picks.join(", "), reply.trim()].filter(Boolean).join(". ")) : question?.fields?.length ? run("answer", reply.trim() || undefined, { values }) : run("answer", reply.trim()));
   // WHY: open work nobody has touched for a month is asked about once, closed or kept, instead of being erased behind anyone's back
   const stale = !row.need && !closed && !row.plan && (row.state === "open" || row.state === "blocked") && opened - row.updatedAt > 30 * 86_400_000;
   const result = detail?.result;
@@ -831,12 +837,12 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               <span className="w-meta">Nothing has happened on it since {when(row.updatedAt)}.</span>
             </div>
           )}
-          {row.need !== "ok" && (
+          {(row.need !== "ok" || Boolean(row.plan)) && (
             <Composer
               value={reply}
               onChange={setReply}
-              onSend={() => void (row.need === "answer" ? run("answer", reply.trim()) : post())}
-              placeholder={row.need === "review" ? "Reply, or say what to change" : row.need === "answer" ? "Or write your own answer" : who && who.id !== view.me.id && !closed ? `Message ${who.name}` : "Reply, or @ someone"}
+              onSend={() => void (row.need === "answer" ? answerReady && answer() : row.need === "ok" ? run("change", reply.trim()) : post())}
+              placeholder={row.need === "ok" ? "Say what to change" : row.need === "review" ? "Reply, or say what to change" : row.need === "answer" ? "Or write your own answer" : who && who.id !== view.me.id && !closed ? `Message ${who.name}` : "Reply, or @ someone"}
               {...(!row.need ? { files: attached, onFiles: setAttached } : {})}
               members={others}
               action={
@@ -860,19 +866,9 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
           )}
           {row.need === "answer" && (
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-              {question?.multi ? (
-                <button type="button" className="primary" disabled={busy || (!picks.length && !reply.trim())} onClick={() => void run("answer", [picks.join(", "), reply.trim()].filter(Boolean).join(". "))}>
-                  Answer
-                </button>
-              ) : question?.fields?.length ? (
-                <button type="button" className="primary" disabled={busy || question.fields.some((field) => field.required && (values[field.name] === undefined || values[field.name] === ""))} onClick={() => void run("answer", reply.trim() || undefined, { values })}>
-                  Answer
-                </button>
-              ) : (
-                <button type="button" className={question?.choices.length ? undefined : "primary"} disabled={busy || !reply.trim()} onClick={() => void run("answer", reply.trim())}>
-                  Answer
-                </button>
-              )}
+              <button type="button" className={question?.choices.length && !question.multi && !question.fields?.length ? undefined : "primary"} disabled={busy || !answerReady} onClick={() => void answer()}>
+                Answer
+              </button>
             </div>
           )}
           {row.need === "ok" && (

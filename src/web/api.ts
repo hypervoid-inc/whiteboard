@@ -10,8 +10,11 @@ export interface Known {
 
 const BOARDS = "wb:boards";
 const NAME = "wb:name";
+// WHY: where the browser refuses storage, the page keeps the links itself, so a claim, invite or new board whose one-time code is already spent still opens
+let kept: Known[] | null = null;
 
 export function known(): Known[] {
+  if (kept) return kept;
   try {
     const list: unknown = JSON.parse(localStorage.getItem(BOARDS) ?? "[]");
     return Array.isArray(list) ? (list as Known[]) : [];
@@ -24,7 +27,7 @@ function keep(list: Known[]) {
   try {
     localStorage.setItem(BOARDS, JSON.stringify(list));
   } catch {
-    return;
+    kept = list;
   }
 }
 
@@ -42,7 +45,8 @@ export function once(key: string): { seen: boolean; done: () => void; set: (valu
   try {
     value = localStorage.getItem(key);
   } catch {
-    value = "seen";
+    // Where storage is refused, a one-time note counts as already seen
+    value = "done";
   }
   return {
     seen: value === "done",
