@@ -10,7 +10,7 @@ import { Setup, keepStage, setupStage, type Stage } from "./first-run.tsx";
 import { TaskPane, type Fetcher } from "./task.tsx";
 import { Dot, Face, Icon, Mark, Menu, Ring, Segmented, Sheet, SheetHead, copyFetched, copyText, leaving, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act, Live } from "./use-board.ts";
-import { actionOf, asks, clock, due, groupOf, lineOf, listName, many, onList, when, type Group } from "./words.ts";
+import { actionOf, asks, clock, due, groupOf, lineOf, listName, locked, many, onList, when, type Group } from "./words.ts";
 
 export interface BoardProps {
   view: BoardView;
@@ -689,7 +689,9 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
     );
   }
 
-  async function bulk(fits: (task: TaskRow) => boolean, run: (task: TaskRow) => Promise<unknown>) {
+  async function bulk(may: (task: TaskRow) => boolean, run: (task: TaskRow) => Promise<unknown>) {
+    // WHY: an offer waiting for someone else's decision is left as it is, like any other task this person can't change
+    const fits = (task: TaskRow) => may(task) && !locked(view, task);
     const these = tasks.filter((task) => chosen.has(task.id));
     const doable = these.filter(fits);
     for (const task of doable) await run(task);
@@ -711,8 +713,8 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
     { label: chosen.has(task.id) ? "Unselect" : "Select", run: () => choose(task.id) },
     ...(tickable ? [{ label: "Mark done", run: () => tick(task) }] : []),
     { label: "Copy link", run: () => void copyText(`${location.origin}/b/${view.id}/t/${task.id}`).then((done) => toast(done ? "The link is on your clipboard." : "Your browser didn't let Whiteboard copy the link.")) },
-    ...(view.lists.length > 1 && !task.parent ? (["line", ...view.lists.map((list) => ({ label: `Move to ${list.name}`, lead: <Dot tint={list.tint} />, on: list.id === task.list, run: () => void act("PATCH", `/tasks/${task.id}`, { list: list.id }) }))] as (MenuItem | "line")[]) : []),
-    ...(task.state !== "done" && task.state !== "failed" && task.state !== "stopped" && (task.need !== "offer" || asks(view, task)) ? (["line", { label: task.plan ? "Stop plan" : "Stop task", danger: true, run: () => stop(task) }] as (MenuItem | "line")[]) : [])
+    ...(view.lists.length > 1 && !task.parent && !locked(view, task) ? (["line", ...view.lists.map((list) => ({ label: `Move to ${list.name}`, lead: <Dot tint={list.tint} />, on: list.id === task.list, run: () => void act("PATCH", `/tasks/${task.id}`, { list: list.id }) }))] as (MenuItem | "line")[]) : []),
+    ...(task.state !== "done" && task.state !== "failed" && task.state !== "stopped" && !locked(view, task) ? (["line", { label: task.plan ? "Stop plan" : "Stop task", danger: true, run: () => stop(task) }] as (MenuItem | "line")[]) : [])
   ];
   // WHY: what a row asks of a person is answered on the row itself; only a question with no choices, or one too long to read in a menu, opens the task
   const rowAction = (task: TaskRow, action: string) => {
@@ -862,7 +864,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
         {action && asks(view, task) && rowAction(task, action)}
         {canDo && (
           <span className={`w-hovers${action ? " is-quiet" : ""}`}>
-            {open && !task.plan && <Menu label={`Give "${task.title}" to`} className="icon ghost" align="right" tip="Give" items={giveItems(task)} button={<Icon name="give" size={16} />} />}
+            {open && !task.plan && !locked(view, task) && <Menu label={`Give "${task.title}" to`} className="icon ghost" align="right" tip="Give" items={giveItems(task)} button={<Icon name="give" size={16} />} />}
             <span className="w-row-more">
               <Menu label={`More for "${task.title}"`} className="icon ghost" align="right" tip="More" items={rowMenu(task, canTick)} button={<Icon name="dots" size={16} />} />
             </span>
@@ -921,6 +923,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
 
   // WHY: a card dropped on a lane does what the lane means, and only where that works: Working starts it, Up next moves it back, Done marks it done, a person's lane gives it, a list's lane moves it. A lane that can't take it says why
   const dropOf = (task: TaskRow, lane: string): (() => unknown) | string | null => {
+    if (locked(view, task) && lane !== (lanes === "who" ? whoLane(task) : lanes === "list" ? task.list : groupOf(task, view))) return `This is waiting for ${task.owner?.name ?? "a person"}.`;
     if (lanes === "who") return task.plan ? "Give a plan's steps one at a time." : lane === whoLane(task) ? null : () => act("PATCH", `/tasks/${task.id}`, { for: lane === "anyone" ? "" : lane });
     if (lanes === "list") return task.parent ? "A step stays on its plan's list." : lane === task.list ? null : () => act("PATCH", `/tasks/${task.id}`, { list: lane });
     if (lane === groupOf(task, view)) return null;
@@ -995,7 +998,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
     for (const task of untidy) await act("PATCH", `/tasks/${task.id}`, { place: null });
   };
   const bar = (task: TaskRow) => {
-    if (["done", "failed", "stopped"].includes(task.state)) return null;
+    if (["done", "failed", "stopped"].includes(task.state) || locked(view, task)) return null;
     const owner = view.members.find((member) => member.id === (task.for?.id ?? task.holder?.id));
     const list = view.lists.find((one) => one.id === task.list);
     return (

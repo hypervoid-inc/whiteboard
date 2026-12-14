@@ -64,7 +64,9 @@ const steps: MigrationStep[] = [
   (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN place TEXT;"),
   (sql) => void sql.exec("CREATE TABLE frames (lane TEXT PRIMARY KEY, x INTEGER NOT NULL, y INTEGER NOT NULL);"),
   // WHY: when a routine's wake is skipped because its agent was still calling, when that was, so the alarm can wake it once it's quiet
-  (sql) => void sql.exec("ALTER TABLE members ADD COLUMN wake_at INTEGER;")
+  (sql) => void sql.exec("ALTER TABLE members ADD COLUMN wake_at INTEGER;"),
+  // WHY: the agents that handed a task back, as a JSON list, so it isn't offered to them again until a person does something with it, and two agents can't pass it between them forever
+  (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN backed TEXT;")
 ];
 
 // WHY: a socket can close between being listed and being written to; a failed notice must never fail the call that caused it
@@ -131,7 +133,7 @@ type PushDb = { e: string; s: string; o: string }[];
 // WHY: a key a cloud session got for one task can read, post in and settle that task, and nothing else
 const RUN_OPS = new Set(["read", "reply", "settle", "ask", "file", "ping", "hello", "since"]);
 type ListDb = { id: string; name: string; tint: Tint; pos: number; review: number; private_: number; fields: string | null };
-type TaskDb = { id: string; n: number; title: string; list: string; state: Stored; for_: string | null; holder: string | null; epoch: number; lease_until: number | null; parent: string | null; done_when: string | null; due: string | null; priority: Priority | null; added_by: string; ok_by: string | null; need: "review" | "answer" | "stuck" | null; ask: string | null; asked_by: string | null; asked_at: number | null; result: string | null; checked: string | null; version: number; result_by: string | null; result_at: number | null; why: string | null; approved_by: string | null; approved_version: number | null; approved_at: number | null; note: string | null; summary: string | null; created_at: number; updated_at: number; closed_at: number | null; nudged_at: number | null; show: string | null; next_step: string | null; chain: string | null; check_: number; fixes: string | null; offer_at: number | null; owner: string | null; private_: number; fields: string | null; place: string | null };
+type TaskDb = { id: string; n: number; title: string; list: string; state: Stored; for_: string | null; holder: string | null; epoch: number; lease_until: number | null; parent: string | null; done_when: string | null; due: string | null; priority: Priority | null; added_by: string; ok_by: string | null; need: "review" | "answer" | "stuck" | null; ask: string | null; asked_by: string | null; asked_at: number | null; result: string | null; checked: string | null; version: number; result_by: string | null; result_at: number | null; why: string | null; approved_by: string | null; approved_version: number | null; approved_at: number | null; note: string | null; summary: string | null; created_at: number; updated_at: number; closed_at: number | null; nudged_at: number | null; show: string | null; next_step: string | null; chain: string | null; check_: number; fixes: string | null; offer_at: number | null; owner: string | null; private_: number; fields: string | null; place: string | null; backed: string | null };
 type PostDb = { seq: number; task: string; by: string | null; kind: PostKind; text: string; mentions: string | null; ref: string | null; at: number; data: string | null };
 type AskDb = { question: string; choices: string[]; multi?: true; fields?: AskField[]; recommend?: string; board?: true; why?: string };
 
@@ -1037,6 +1039,23 @@ export class Board extends DurableObject<Env> {
   }
 
   // WHY: only the task's own person, or someone who manages its list, approves, answers or OKs it
+  // WHY: an agent that handed a task back doesn't get it again on its own, only once a person posts in it, changes it or gives it to that agent
+  private backedBy(me: Member, task: TaskDb): boolean {
+    return me.kind === "agent" && task.for_ !== me.id && Boolean(task.backed && (JSON.parse(task.backed) as string[]).includes(me.id));
+  }
+
+  // WHY: whatever a person does with a task is a fresh start for the agents that handed it back
+  private unback(me: Member, task: TaskDb): boolean {
+    if (me.kind !== "person" || !task.backed) return false;
+    this.exec("UPDATE tasks SET backed = NULL WHERE id = ?", task.id);
+    return true;
+  }
+
+  // WHY: an offer waits for its own person, so until it's taken on only someone who decides it changes, closes or turns it down; anyone else can read it and post in it
+  private offerHeld(me: Member, task: TaskDb, doing: string) {
+    if (task.offer_at && !task.ok_by && !this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, ${doing}.`, "Post in it, or ask them on the board.");
+  }
+
   private decides(me: Member, task: TaskDb): boolean {
     return decidesTask(me, me.kind === "person" ? this.level(me, task.list) : undefined, { owner: task.owner, addedBy: task.added_by, for: task.for_ });
   }
@@ -1048,6 +1067,7 @@ export class Board extends DurableObject<Env> {
     if (task.for_ === PEOPLE) return me.kind === "person";
     if (task.for_ && task.for_ !== me.id) return false;
     if (me.kind === "agent" && me.lists && !me.lists.includes(task.list) && task.for_ !== me.id) return false;
+    if (this.backedBy(me, task)) return false;
     // WHY: a person starting on an offer takes it on, which only someone who decides it may do
     if (me.kind === "person") return !task.offer_at || Boolean(task.ok_by) || this.decides(me, task);
     return task.added_by === me.id || this.okd(task);
@@ -1314,8 +1334,9 @@ export class Board extends DurableObject<Env> {
     if (task.for_ === PEOPLE && me.kind === "agent") refuse("not_allowed", "That task is for your person.", "Take another, or wait with wb_task_wait for what they decide.");
     if (task.for_ && task.for_ !== PEOPLE && task.for_ !== me.id) refuse("not_allowed", `That task is for ${this.who(task.for_).name}.`, "Take another.");
     if (me.kind === "agent" && me.lists && !me.lists.includes(task.list) && task.for_ !== me.id) refuse("not_allowed", "That task is on a list you don't work on.", "Take one from your own lists.");
-    // WHY: starting on an offer takes it on, which only its own person or someone who manages its list decides, and an offer taken on is no longer cleared after its days
-    if (task.offer_at && !task.ok_by && !this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, takes on an offer.`, "Ask them on the board.");
+    if (this.backedBy(me, task)) refuse("not_allowed", "You handed this task back, so it's for someone else now.", "Take another. It can be yours again once a person posts in it, changes it or gives it to you.");
+    // WHY: starting on an offer takes it on, and an offer taken on is no longer cleared after its days
+    this.offerHeld(me, task, "takes on an offer");
     if (!this.takeable(me, task, false)) refuse("not_allowed", `${this.who(task.added_by).name} added this and no person has OK'd it yet.`, "Take another. A person OKs it on the board.");
     if (task.offer_at && !task.ok_by) {
       this.exec("UPDATE tasks SET ok_by = ?, offer_at = NULL WHERE id = ?", me.id, task.id);
@@ -1516,6 +1537,7 @@ export class Board extends DurableObject<Env> {
     if (before) return { ok: true, id: `pst_${before.seq}`, again: true };
     this.can(me, task, "comment", "post");
     this.fresh(me, task);
+    if (this.unback(me, task)) this.ready({ ...task, backed: null });
     if (this.one<{ n: number }>("SELECT COUNT(*) AS n FROM posts WHERE task = ?", task.id)!.n >= LIMITS.posts) refuse("full", `This thread has ${LIMITS.posts} posts, the most a task holds.`, "Settle the task, and carry on in a new one if there's more to do.");
     // WHY: "person" in a mention means the person this task answers to, so it reaches them as a mention and on their devices like any other
     const person = this.answerable(task);
@@ -1621,7 +1643,8 @@ export class Board extends DurableObject<Env> {
       // WHY: a cloud agent that hands a task back is done with it, or the board would start a new paid session on it at once
       const given = me.cloud ? null : task.for_;
       this.#handed.add(task.id);
-      this.exec("UPDATE tasks SET state = 'open', holder = NULL, for_ = ?, lease_until = NULL, updated_at = ? WHERE id = ?", given, now, task.id);
+      const backed = me.kind === "agent" ? JSON.stringify([...new Set([...(task.backed ? (JSON.parse(task.backed) as string[]) : []), me.id])]) : task.backed;
+      this.exec("UPDATE tasks SET state = 'open', holder = NULL, for_ = ?, backed = ?, lease_until = NULL, updated_at = ? WHERE id = ?", given, backed, now, task.id);
       this.line(task.id, `${me.name} moved this back to Up next${why ? `: ${why}` : ""}`);
       this.ready({ ...task, state: "open", holder: null, for_: given });
       this.parent(task.parent);
@@ -1756,10 +1779,11 @@ export class Board extends DurableObject<Env> {
     const task = this.task(me, args.id);
     const answer = text(args, "answer", 10, true) as Decision;
     // WHY: closing an offer nobody has taken on decides it as much as taking it on does
-    const undecided = Boolean(task.offer_at && !task.ok_by && (answer === "done" || answer === "stop"));
-    if (undecided || ["approve", "changes", "answer", "ok", "take", "notnow", "change"].includes(answer)) {
+    if (answer === "done" || answer === "stop") this.offerHeld(me, task, "closes an offer before it's taken on");
+    if (["approve", "changes", "answer", "ok", "take", "notnow", "change"].includes(answer)) {
       if (!this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, decides this.`, "Ask them on the board.");
     } else this.can(me, task, "do", "change tasks");
+    this.unback(me, task);
     const words = text(args, "text", LIMITS.post);
     const now = Date.now();
     const kids = this.kids(task.id);
@@ -1988,6 +2012,8 @@ export class Board extends DurableObject<Env> {
       this.#changed = true;
       if (Object.keys(args).every((key) => key === "id" || key === "place")) return { ok: true };
     }
+    this.offerHeld(me, task, "changes an offer before it's taken on");
+    const unbacked = this.unback(me, task);
     const now = Date.now();
     if ("title" in args) this.exec("UPDATE tasks SET title = ? WHERE id = ?", oneLine(text(args, "title", LIMITS.title, true), LIMITS.title), task.id);
     if ("list" in args) {
@@ -2048,7 +2074,7 @@ export class Board extends DurableObject<Env> {
       const after = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", task.id)!;
       if (after.for_ !== task.for_ || after.list !== task.list) this.reach(after.for_, after.list);
     }
-    if ("blocked_by" in args || "for" in args || "list" in args) for (const one of this.all<TaskDb>("SELECT * FROM tasks WHERE id = ? OR parent = ?", task.id, task.id)) this.ready(one);
+    if (unbacked || "blocked_by" in args || "for" in args || "list" in args) for (const one of this.all<TaskDb>("SELECT * FROM tasks WHERE id = ? OR parent = ?", task.id, task.id)) this.ready(one);
     return { ok: true };
   }
 
@@ -2062,7 +2088,7 @@ export class Board extends DurableObject<Env> {
   remove(me: Member, args: Args) {
     const task = this.task(me, args.id);
     // WHY: turning down an offer is the decision of whoever takes offers on; anything else needs do on its list
-    if (me.kind === "person" && task.offer_at && !this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, turns down an offer.`, "Ask them on the board.");
+    if (me.kind === "person") this.offerHeld(me, task, "turns down an offer");
     if (me.kind === "person" && !task.offer_at) this.can(me, task, "do", "remove tasks");
     const ids = [task.id, ...this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ?", task.id).map((row) => row.id)];
     // WHY: what waited on a removed task may now be free to start, as when a blocker is done

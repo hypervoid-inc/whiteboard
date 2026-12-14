@@ -126,17 +126,43 @@ get() {
 %{http_code}' -H "User-Agent: whiteboard-runner-sh/$VERSION" "$1" 2>>"$LOG"
 }
 
-# A newer runner from the board replaces this one, so a fix reaches runners that are already on
+fetched() { curl -fsS --max-time 30 -H "User-Agent: whiteboard-runner-sh/$VERSION" "$ORIGIN/runner.sh" -o "$1" 2>>"$LOG"; }
+
+# A newer runner from the board replaces this one, so a fix reaches runners that are already on. It must first prove it can do a
+# runner's work here (read the key, reach the board, and fetch the runner after it), and the one it replaces is kept beside it
 update() {
   NEW="$DIR/runner-$ID.new"
-  if curl -fsS --max-time 30 -H "User-Agent: whiteboard-runner-sh/$VERSION" "$ORIGIN/runner.sh" -o "$NEW" 2>>"$LOG"; then
+  if fetched "$NEW"; then
     SERVED="$(sed -n 's/^VERSION=\([0-9][0-9]*\)$/\1/p' "$NEW" | head -n 1)"
-    if [ -n "$SERVED" ] && [ "$SERVED" -gt "$VERSION" ] && sh -n "$NEW" 2>/dev/null && mv "$NEW" "$SELF"; then
-      log "Updated this runner to version $SERVED."
-      exec /bin/sh "$SELF" run "$ID" "$HARNESS" "$WORK"
+    if [ -n "$SERVED" ] && [ "$SERVED" -gt "$VERSION" ] && sh -n "$NEW" 2>/dev/null; then
+      # Its check gets two minutes, so one that hangs can't keep this runner from starting
+      /bin/sh "$NEW" selftest "$ID" >/dev/null 2>&1 &
+      CHECK=$!
+      ( sleep 120; kill "$CHECK" >/dev/null 2>&1 ) &
+      LIMIT=$!
+      wait "$CHECK"
+      PASSED=$?
+      kill "$LIMIT" >/dev/null 2>&1
+      if [ "$PASSED" = 0 ] && cp "$SELF" "$DIR/runner.previous.sh" && mv "$NEW" "$SELF"; then
+        log "Updated this runner to version $SERVED. The one before is at $DIR/runner.previous.sh."
+        exec /bin/sh "$SELF" run "$ID" "$HARNESS" "$WORK"
+      fi
+      log "Version $SERVED didn't pass its own check here, so this runner stays at version $VERSION."
     fi
   fi
   rm -f "$NEW"
+}
+
+# What a newer runner must pass before it replaces an older one: the key is here, the board answers it, and the next runner can be fetched
+selftest() {
+  [ -r "$KEY" ] || exit 1
+  CODE="$(get "$ORIGIN/api/v1/tasks?ready=true" 30 | tail -n 1)"
+  [ "$CODE" = 200 ] || [ "$CODE" = 403 ] || exit 1
+  NEXT="$DIR/runner-$ID.check"
+  fetched "$NEXT" && grep -q '^VERSION=[0-9][0-9]*$' "$NEXT"
+  OK=$?
+  rm -f "$NEXT"
+  exit "$OK"
 }
 
 # The service's file goes first, since stopping the service can stop this very script
@@ -337,6 +363,7 @@ case "$ACTION" in
   install) install ;;
   remove) remove ;;
   run) run ;;
+  selftest) selftest ;;
   *) usage ;;
 esac
 `;

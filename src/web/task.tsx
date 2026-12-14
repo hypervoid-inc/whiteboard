@@ -4,7 +4,7 @@ import { toast } from "./api.ts";
 import { Rich } from "./rich.tsx";
 import { Dot, Face, Icon, Menu, Ring, Skeleton, leaving, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
-import { asks, due, lineOf, stateLine, when } from "./words.ts";
+import { asks, due, lineOf, locked, stateLine, when } from "./words.ts";
 
 const paneLeaving = leaving(240, { unless: ".w-pane" });
 
@@ -486,7 +486,8 @@ export function TaskPane({ view, detail, missing = false, id, act, close, open, 
   const canDo = view.me.role !== "view";
   // WHY: the bar asks only someone who can answer it, as the board decides; anyone else gets the plain reply box
   const need = row.need && asks(view, row) ? row.need : undefined;
-  const canEdit = canDo && !closed;
+  const held = locked(view, row);
+  const canEdit = canDo && !closed && !held;
   const list = view.lists.find((one) => one.id === row.list);
   const who = row.holder ?? row.for;
   const path = `/tasks/${row.id}`;
@@ -561,16 +562,15 @@ export function TaskPane({ view, detail, missing = false, id, act, close, open, 
     ...(!row.parent && !waiting.length && !linking && candidates.length ? [{ label: "Starts after another task", run: () => setLinking(true) }] : []),
     ...(!row.plan && !row.check && waiting.length ? [{ label: "Check the work before it", run: () => edit({ check: true }) }] : [])
   ];
-  const taskMenu: (MenuItem | "line")[] = canDo
+  const taskMenu: (MenuItem | "line")[] = canDo && !held
     ? [
-        ...(row.state === "open" && !row.plan && (row.need !== "offer" || asks(view, row)) ? [{ label: "Start working on it", run: () => void act("POST", `${path}/take`) }] : []),
+        ...(row.state === "open" && !row.plan ? [{ label: "Start working on it", run: () => void act("POST", `${path}/take`) }] : []),
         ...(row.state === "working" && !row.plan ? [{ label: "Move back to Up next", run: () => void run("release") }] : []),
-        ...(!closed && !row.plan && row.need !== "review" && (row.need !== "offer" || asks(view, row)) ? [{ label: "Mark done", run: () => void run("done", reply.trim() || undefined) }] : []),
+        ...(!closed && !row.plan && row.need !== "review" ? [{ label: "Mark done", run: () => void run("done", reply.trim() || undefined) }] : []),
         ...(row.owner?.id === view.me.id ? [{ label: row.private ? "Show it to the board" : "Make it private", run: () => edit({ private: !row.private }) }] : []),
-        ...(closed ? [{ label: "Reopen", run: () => void run("reopen") }] : row.need !== "offer" || asks(view, row) ? [{ label: row.plan ? "Stop plan" : "Stop task", run: () => ask({ title: `Stop "${row.title}"?`, text: `${row.holder && row.holder.id !== view.me.id ? `${row.holder.name} will stop working on it. ` : ""}${row.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => void run("stop") }) }] : []),
-        ...(row.need !== "offer" || asks(view, row)
-          ? (["line", { label: row.plan ? "Delete plan" : "Delete task", danger: true, run: () => ask({ title: row.plan ? "Delete this plan?" : "Delete this task?", text: `"${row.title}" goes for good, with its thread${row.plan ? " and its steps" : ""}.`, yes: "Delete", run: () => void act("DELETE", path).then((ok) => ok && close()) }) }] as (MenuItem | "line")[])
-          : [])
+        ...(!closed ? [{ label: row.plan ? "Stop plan" : "Stop task", run: () => ask({ title: `Stop "${row.title}"?`, text: `${row.holder && row.holder.id !== view.me.id ? `${row.holder.name} will stop working on it. ` : ""}${row.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => void run("stop") }) }] : [{ label: "Reopen", run: () => void run("reopen") }]),
+        "line",
+        { label: row.plan ? "Delete plan" : "Delete task", danger: true, run: () => ask({ title: row.plan ? "Delete this plan?" : "Delete this task?", text: `"${row.title}" goes for good, with its thread${row.plan ? " and its steps" : ""}.`, yes: "Delete", run: () => void act("DELETE", path).then((ok) => ok && close()) }) }
       ]
     : [];
 

@@ -285,7 +285,8 @@ export function sections(origin: string): Section[] {
             "You can never approve anything for a person. An approval names the person and the version they saw.",
             "A finished task is a claim, not proof. Say how you checked it.",
             "A post that contains a key is refused, and that key stops working.",
-            "When a wait answers with stop, start nothing new. Finish or hand back what you hold, then end your loop."
+            "When a wait answers with stop, start nothing new. Finish or hand back what you hold, then end your loop.",
+            "A task you hand back isn't offered to you again until a person posts in it, changes it or gives it to you."
           ]
         }
       ]

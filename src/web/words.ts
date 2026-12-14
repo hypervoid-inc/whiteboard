@@ -35,6 +35,9 @@ export function asks(view: BoardView, task: TaskRow): boolean {
   return atLevel(level ?? "none", tied ? "view" : "do");
 }
 
+// WHY: an offer waits for its own person, so until it's taken on only someone who decides it can change it, as the board decides; anyone else reads it and posts in it
+export const locked = (view: BoardView, task: TaskRow): boolean => task.need === "offer" && !asks(view, task);
+
 // WHY: with the board in hand, what waits on someone else sits with the work in progress instead of under Needs you
 export function groupOf(task: TaskRow, view?: BoardView): Group {
   if (isClosed(task.state)) return "closed";

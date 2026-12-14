@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import type { BoardView, TaskRow } from "../shared/contract.ts";
+import { personToken, type BoardView, type TaskRow } from "../shared/contract.ts";
+import { api, known } from "./api.ts";
 import { asks, onList } from "./words.ts";
 
 const PREF = "wb:notify";
@@ -47,6 +48,14 @@ const pushedTo = (board: string) => {
 
 const fromBase64url = (text: string) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/") + "===".slice((text.length + 3) % 4)), (char) => char.charCodeAt(0));
 
+const pushedAt = (board: string, endpoint: string) => {
+  try {
+    localStorage.setItem(`wb:push:${board}`, endpoint);
+  } catch {
+    return;
+  }
+};
+
 // WHY: with notifications on, this device also asks the board to push what needs this person, so it reaches them with no tab open; each board is asked once per device
 export async function subscribePush(board: string, send: (subscription: PushSubscriptionJSON) => Promise<unknown>): Promise<void> {
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || Notification.permission !== "granted") return;
@@ -54,17 +63,24 @@ export async function subscribePush(board: string, send: (subscription: PushSubs
   // WHY: a worker that was just registered isn't active yet, and subscribing before it is fails until a reload
   const registration = await navigator.serviceWorker.ready;
   let subscription = await registration.pushManager.getSubscription();
-  if (subscription && pushedTo(board) === subscription.endpoint) return;
+  // WHY: an address about to run out is swapped for a new one while a board is open, rather than going quiet with none open
+  if (subscription?.expirationTime && subscription.expirationTime < Date.now() + 86_400_000) {
+    await subscription.unsubscribe().catch(() => undefined);
+    subscription = null;
+  }
   if (!subscription) {
     const { key } = (await fetch("/api/v1/push/key").then((response) => response.json())) as { key: string | null };
     if (!key) return;
     subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64url(key) });
   }
-  if (!(await send(subscription.toJSON()))) return;
-  try {
-    localStorage.setItem(`wb:push:${board}`, subscription.endpoint);
-  } catch {
-    return;
+  const { endpoint } = subscription;
+  const json = subscription.toJSON();
+  if (pushedTo(board) !== endpoint && (await send(json))) pushedAt(board, endpoint);
+  // WHY: the address belongs to the device, not the board, so when it changed, every other board here that had notifications on gets the new one now, not only when it is next opened
+  for (const other of known()) {
+    const was = pushedTo(other.id);
+    if (other.id === board || !was || was === endpoint) continue;
+    if (await api("POST", "/push", { subscription: json }, personToken(other.id, other.secret)).then(() => true, () => false)) pushedAt(other.id, endpoint);
   }
 }
 

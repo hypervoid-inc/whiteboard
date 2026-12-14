@@ -173,6 +173,21 @@ describe("what an agent can count on", () => {
     expect(await call(builder, "settle", { id: second.id, lease: two.lease.epoch, state: "done", result: "Written", checked: "Read it" })).toMatchObject({ ok: true });
   });
 
+  it("never passes a task between two agents that both hand it back, until a person says something", async () => {
+    const { call, builder, ines, agent } = await board();
+    const scout = await agent("Scout");
+    const { id } = await call(ines, "add", { title: "Migrate the old invoices" });
+    const first = await call(builder, "take", { id });
+    await call(builder, "settle", { id, lease: first.lease.epoch, state: "back", why: "Needs billing access" });
+    const second = await call(scout, "take", {});
+    expect(second).toMatchObject({ id });
+    await call(scout, "settle", { id, lease: second.lease.epoch, state: "back", why: "Needs billing access" });
+    expect(await call(builder, "take", {})).toMatchObject({ error: { code: "not_found" } });
+    expect(await call(builder, "take", { id })).toMatchObject({ error: { code: "not_allowed" } });
+    await call(ines, "reply", { id, text: "Billing access is on now" });
+    expect(await call(builder, "take", {})).toMatchObject({ id });
+  });
+
   it("keeps a task for the person out of every agent's hands", async () => {
     const { call, builder, ines, agent } = await board();
     const scout = await agent("Scout");
@@ -516,7 +531,7 @@ describe("how work moves", () => {
     expect(await call(ines, "read", { id: offer.id })).toMatchObject({ task: { state: "working" } });
   });
 
-  it("lets only an offer's own person close it before it's taken on", async () => {
+  it("lets only an offer's own person change or close it before it's taken on, while anyone can post in it", async () => {
     const { stub, call, ines, agent, id } = await board();
     const offerer = await agent("Offerer");
     const { code } = await call(ines, "invite", { role: "do", days: 7 });
@@ -526,6 +541,10 @@ describe("how work moves", () => {
     const offer = await call(offerer, "add", { title: "Translate the FAQ" });
     expect(await call(teammate, "decide", { id: offer.id, answer: "done" })).toMatchObject({ error: { code: "not_allowed" } });
     expect(await call(teammate, "decide", { id: offer.id, answer: "stop" })).toMatchObject({ error: { code: "not_allowed" } });
+    const site = await call(ines, "list_add", { name: "Site" });
+    await call(ines, "list_share", { id: site.id, member: view.members.find((member) => member.name === "Teammate")!.id, level: "manage" });
+    expect(await call(teammate, "edit", { id: offer.id, list: "Site" })).toMatchObject({ error: { code: "not_allowed" } });
+    expect(await call(teammate, "reply", { id: offer.id, text: "Worth doing before launch" })).toMatchObject({ ok: true });
     expect(await call(ines, "decide", { id: offer.id, answer: "stop" })).toMatchObject({ ok: true });
   });
 
