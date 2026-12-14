@@ -227,7 +227,6 @@ const CONSTRUCT = { kind: "agent" as const, name: "Construct Computer", look: { 
 // WHY: an agent's own page puts everything about it in one place: what it is, how it wakes, what it works on, a new key or a reconnect, and disconnecting it
 export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardView; member: MemberRow; act: Act; ask: (asking: Asking) => void; onClose: () => void }) {
   const [hooking, setHooking] = useState(false);
-  const [key, setKey] = useState<string | null>(null);
   const [code, setCode] = useState<string | null>(null);
   const [copied, copy] = useCopied();
   const path = `/members/${member.id}`;
@@ -259,11 +258,8 @@ export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardVie
           <button type="button" className="small" onClick={() => setHooking(!hooking)}>
             {member.hook ? "Change how it wakes" : "Wake it by webhook"}
           </button>
-          {chat ? (
-            <button type="button" className="small" onClick={() => ask({ title: `New address for ${member.name}?`, text: "The old address stops working right away. Paste the new one into the chat app's connector.", yes: "Make a new address", run: () => void act<{ key: string }>("POST", `${path}/key`).then((got) => got && setKey(`${location.origin}/mcp?key=${got.key}`)) })}>
-              New address
-            </button>
-          ) : (
+          {/* WHY: an agent in a chat app reconnects by signing in from the app again, so only the others get a code here */}
+          {!chat && (
             <button type="button" className="small" onClick={() => void act<{ code: string }>("POST", "/agents", { again: member.id }).then((got) => got && setCode(got.code))}>
               Reconnect
             </button>
@@ -271,17 +267,6 @@ export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardVie
         </div>
       )}
       {hooking && <HookForm member={member} path={path} act={act} onDone={() => setHooking(false)} />}
-      {key && (
-        <div className="w-code is-sunk ph-no-capture">
-          <header>
-            <span>Its new address, shown once</span>
-            <button type="button" className="small" onClick={() => copy(key)}>
-              <Swap done={copied} label="Copy" doneLabel="Copied" />
-            </button>
-          </header>
-          <pre className="is-prose">{key}</pre>
-        </div>
-      )}
       {code && (
         <div className="w-code is-sunk">
           <header>

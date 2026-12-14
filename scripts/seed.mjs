@@ -1,11 +1,14 @@
 // Makes a board with people, agents and tasks in every state on a running dev server, and prints your link.
 // Usage: pnpm seed [origin]
-const origin = process.argv[2] ?? "http://localhost:5183";
+const origin = (process.argv[2] ?? "http://localhost:5183").replace(/\/+$/, "");
 
 function stop(message) {
   console.error(`\n${message}\n`);
   process.exit(1);
 }
+
+// WHY: the seed makes made-up people and agents, which belong on a dev server, never on the live site
+if (URL.canParse(origin) && new URL(origin).hostname === "whiteboard.construct.computer") stop("pnpm seed fills a board on a dev server. Give it a local address, like http://localhost:5183.");
 
 async function reach(path, init) {
   try {
@@ -47,10 +50,11 @@ async function agent(name, where, only, app) {
     return key;
   }
   const { code } = await call("/agents", { token: ines, body: { where, ...(only ? { lists: only } : {}) } });
-  const key = await (await reach("/join", { method: "POST", body: new URLSearchParams({ code, name, host: "weeblet-mbp", agent: app }) })).text();
+  const key = (await (await reach("/join", { method: "POST", body: new URLSearchParams({ code, name, host: "weeblet-mbp", agent: app }) })).text()).trim();
+  if (!key.startsWith("wb_live_")) stop(`/join was refused for ${name}: ${key}`);
   const board = await call("/board", { token: ines });
   await call(`/joins/${board.members.find((member) => member.name === name).id}`, { token: ines, body: { allow: true } });
-  return key.trim();
+  return key;
 }
 
 const builder = await agent("Builder", "terminal", [lists.Site, lists.Billing], "Claude Code");
@@ -79,5 +83,11 @@ await call("/tasks/take", { token: kofi, body: { id: docs.id } });
 await call("/tasks/take", { token: builder, body: { id: discount.id } });
 await call(`/tasks/${discount.id}/ask`, { token: builder, body: { question: "15% like most of the field, or 20%?", choices: ["15%", "20%"], recommend: "15%, it matches what people expect" } });
 await call(`/tasks/${old.id}/decide`, { token: ines, body: { answer: "done", text: "Picked the second headline." } });
+// WHY: one task in every state, so each screen has something to show
+const legacy = await add(builder, { title: "Import the old plan names", list: "Billing" });
+await call("/tasks/take", { token: builder, body: { id: legacy.id } });
+await call(`/tasks/${legacy.id}/settle`, { token: builder, body: { lease: 1, state: "failed", why: "The old billing export stops at 2023, so the plan names before that aren't in it." } });
+const banner = await add(ines, { title: "Add a launch banner to the docs", list: "Site" });
+await call(`/tasks/${banner.id}/decide`, { token: ines, body: { answer: "stop", text: "The docs redesign replaces the banner." } });
 
 console.log(`\nBoard ready. Open it as Weeblet:\n  ${origin}/b/${made.id}#${made.secret}\n\nAs Teammate, in another browser profile:\n  ${origin}/b/${made.id}#${kofiIn.secret}\n\nFor calling the API by hand, Builder's key and Weeblet's token:\n  ${builder}\n  ${ines}\n`);

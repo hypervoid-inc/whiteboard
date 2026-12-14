@@ -19,7 +19,6 @@ export interface BoardProps {
   selected: string | null;
   mode: "list" | "columns";
   secret?: string;
-  demo?: boolean;
   act: Act;
   read?: <T>(path: string) => Promise<T | null>;
   presence?: Live;
@@ -248,7 +247,7 @@ function Notes({ children }: { children: ReactElement[] }) {
 }
 const LIST_CHIPS = 8;
 
-export function BoardScreen({ view, detail, missing, selected, mode, secret, demo, act, read, presence, ask, fetcher, go }: BoardProps) {
+export function BoardScreen({ view, detail, missing, selected, mode, secret, act, read, presence, ask, fetcher, go }: BoardProps) {
   const [tag, setTag] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [showClosed, setShowClosed] = useState(false);
@@ -304,12 +303,12 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
   const [searching, setSearching] = useState(false);
   const [sheet, setSheet] = useState<"phone" | "keys" | null>(null);
   const [listSheet, setListSheet] = useState<string | null>(null);
-  const [stage, setStage] = useState<Stage | null>(() => (demo ? null : setupStage(view.id)));
+  const [stage, setStage] = useState<Stage | null>(() => setupStage(view.id));
   const toStage = (next: Stage | null) => {
     keepStage(view.id, next);
     setStage(next);
   };
-  const [saved, setSaved] = useState(() => demo || isSaved(view.id));
+  const [saved, setSaved] = useState(() => isSaved(view.id));
   const app = useRef<HTMLDivElement>(null);
   const paneOpen = Boolean(selected);
   const listLeft = useRef<number | null>(null);
@@ -333,11 +332,11 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
     addEventListener("resize", measure);
     return () => removeEventListener("resize", measure);
   }, []);
-  const [asked, setAsked] = useState(() => demo || notifyAsked());
+  const [asked, setAsked] = useState(() => notifyAsked());
   const [notifying, setNotifying] = useState(() => notifyOn());
   // WHY: notifications stay a choice after the first one, from the board's menu, on or off
   const notifyItem: MenuItem | null =
-    demo || !("Notification" in window)
+    !("Notification" in window)
       ? null
       : notifying
         ? { label: "Turn notifications off", run: () => void turnOff().then(() => setNotifying(false)) }
@@ -351,16 +350,16 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
                 else toast("Your browser blocks notifications here. Allow them in its settings for this site, then turn them on again.");
               })
           };
-  const [welcome, setWelcome] = useState(() => (demo ? null : once(`wb:welcome:${view.id}`).value));
+  const [welcome, setWelcome] = useState(() => once(`wb:welcome:${view.id}`).value);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const beat = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(beat);
   }, []);
   useEffect(() => {
-    if (demo || !notifyOn()) return;
+    if (!notifyOn()) return;
     void subscribePush(view.id, (subscription) => act("POST", "/push", { subscription })).catch(() => undefined);
-  }, [demo, view.id, act]);
+  }, [view.id, act]);
   const keepLink = () => {
     markSaved(view.id);
     setSaved(true);
@@ -429,7 +428,6 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
   const order = useMemo(() => [...groups.needs, ...groups.working, ...groups.next, ...(showClosed || mode === "columns" ? groups.closed : [])].map((task) => task.id), [groups, showClosed, mode]);
 
   useEffect(() => {
-    if (demo) return;
     const key = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       const typing = event.target instanceof HTMLElement && (event.target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName));
@@ -462,7 +460,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [demo, go, query, order, selected, canDo, chosen.size, callNew]);
+  }, [go, query, order, selected, canDo, chosen.size, callNew]);
 
   // WHY: an open task lies over the right of Columns, so while columns run on under it their edge fades out instead of being cut
   useEffect(() => {
@@ -518,6 +516,13 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
   const columns = mode === "columns" && !fresh && !setup;
   // WHY: wider than a phone, Canvas is a board of frames you pan and zoom, with every note at a place of its own; on a phone it stays lanes you swipe between, where a finger scrolls and nothing is dragged
   const canvasOn = columns && !phone;
+  // WHY: a phone opens the lanes on what needs this person when anything does, rather than on Up next two swipes away; only on opening, so nothing moves while someone reads
+  const landed = useRef(false);
+  useEffect(() => {
+    if (landed.current || !phone || !columns) return;
+    landed.current = true;
+    if (lanes === "state" && groups.needs.length) cols.current?.querySelector<HTMLElement>('[data-lane="needs"]')?.scrollIntoView({ inline: "start", block: "nearest" });
+  }, [phone, columns, lanes, groups.needs.length]);
   const holding = useRef({ from: null as { x: number; y: number } | null, ghost: null as HTMLElement | null, over: null as HTMLElement | null, moved: false });
   const frames = layout(laneList, lanes, { ...view.frames, ...dropped.frames }, dropped.notes);
   const canvas = useCanvas(cols, canvasOn, frames, lanes);
@@ -622,7 +627,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
     ...(view.lists.length > 1 ? [{ label: "By list", on: lanes === "list", run: () => groupBy("list") }] : [])
   ];
   const moreMenu: (MenuItem | "line")[] = [
-    ...(demo ? [] : [{ label: "Copy your link", hint: "Your way back in", run: () => void copyLink() }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") }]),
+    { label: "Copy your link", hint: "Your way back in", run: () => void copyLink() }, { label: "Open on your phone", phone: false, run: () => setSheet("phone") },
     ...(notifyItem ? [notifyItem] : []),
     ...(canDo && view.lists.length < 2 ? [{ label: "New list", run: () => setNaming("list") }] : []),
     // WHY: with one list there's no list to pick, so its sharing and fields are reached from here
@@ -630,21 +635,21 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
     ...(setup ? [] : [{ label: mode === "columns" ? "Show as a list" : "Show as a canvas", phone: true, run: () => go({ mode: mode === "columns" ? "list" : "columns" }) }]),
     // WHY: on a phone the header has no room for the lanes choice beside the board's name, so it sits here with the view
     ...(columns ? laneItems.map((item) => ({ ...item, phone: true })) : []),
-    ...(demo ? [] : [{
+    {
       label: "Copy board as Markdown",
       run: () =>
         void copyFetched(fetch(`/b/${view.id}.md`, { headers: { Authorization: `Bearer ${personToken(view.id, secret ?? "")}` } }).then((response) => (response.ok ? response.text() : Promise.reject(new Error("refused")))))
           .then((done) => toast(done ? "The board is on your clipboard as Markdown." : "Your browser didn't let Whiteboard copy the board."))
           .catch(() => toast("Couldn't get the board to copy. Try again."))
-    }]),
+    },
     ...(manage
       ? ([
-          ...(demo ? [] : ["line"]),
+          "line",
           { label: "Review agents' work", on: view.review, run: () => void act("PATCH", "/board", { review: !view.review }) },
           { label: view.paused ? "Let agents work again" : "Pause all agents", run: () => void act("PATCH", "/board", { paused: !view.paused }) },
-          ...(demo ? [] : ["line" as const]),
-          ...(demo ? [] : [{ label: "Keyboard shortcuts", hint: "?", phone: false, run: () => setSheet("keys") }, "line" as const]),
-          ...(demo ? [] : [{ label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it will be deleted for everyone. You can't undo this.`, yes: "Delete board", run: () => void act("DELETE", "/board").then((ok) => ok && go({ home: true })) }) }])
+          "line" as const,
+          { label: "Keyboard shortcuts", hint: "?", phone: false, run: () => setSheet("keys") }, "line" as const,
+          { label: "Delete board", danger: true, run: () => ask({ title: "Delete this board?", text: `"${view.title}" and everything on it will be deleted for everyone. You can't undo this.`, yes: "Delete board", run: () => void act("DELETE", "/board").then((ok) => ok && go({ home: true })) }) }
         ] as (MenuItem | "line")[])
       : [])
   ];
@@ -1144,7 +1149,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
   const needs = needing(view).length;
   const notices = [
     ...(canDo && !stage && view.members.some((member) => member.status === "pending") ? [<Joins key="joins" view={view} act={act} most={2} onMore={() => go({ sheet: "share" })} />] : []),
-    ...(!demo && welcome && welcome !== "done"
+    ...(welcome && welcome !== "done"
       ? [
           <div className="w-task w-strip" key="welcome">
             <span className="w-t is-wrap">
@@ -1182,7 +1187,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
           </div>
         ]
       : []),
-    ...(!demo && secret && !stage && !saved
+    ...(secret && !stage && !saved
       ? [
           <div className="w-task w-strip" key="save">
             <span className="w-t is-wrap">
@@ -1430,7 +1435,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
   );
 
   return (
-    <div ref={app} className={`wb w-app${selected ? " on-task" : ""}${demo ? " is-embed" : ""}${columns ? " is-columns" : ""}`}>
+    <div ref={app} className={`wb w-app${selected ? " on-task" : ""}${columns ? " is-columns" : ""}`}>
       <Glide watch={[view, tasks, unfold, showClosed]} root={app} />
       <header className="w-top">
         <a
@@ -1469,7 +1474,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, dem
             }
           />
         )}
-        {!fresh && !setup && <Segmented className="w-hide-phone" label="View" name={demo ? "view-demo" : "view"} value={mode} options={[["list", "List"], ["columns", "Canvas"]]} onChange={(next) => go({ mode: next })} />}
+        {!fresh && !setup && <Segmented className="w-hide-phone" label="View" name="view" value={mode} options={[["list", "List"], ["columns", "Canvas"]]} onChange={(next) => go({ mode: next })} />}
         {columns && (
           <Menu
             label="Group by"

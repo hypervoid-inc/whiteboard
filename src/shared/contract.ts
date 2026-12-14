@@ -319,13 +319,6 @@ export function boardOf(token: string): string | null {
 
 export const personToken = (board: string, secret: string): string => `${PERSON_PREFIX}${board}_${secret}`;
 
-export function initials(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  if (words.length > 1) return `${words[0]![0]}${words[1]![0]}`.toUpperCase();
-  const word = words[0] ?? "?";
-  return `${word[0]?.toUpperCase() ?? "?"}${word[1]?.toLowerCase() ?? ""}`;
-}
-
 const graphemes = new Intl.Segmenter("en", { granularity: "grapheme" });
 
 // WHY: a limit counts UTF-16 units, but a cut must fall between characters, so an emoji or an accented letter is kept whole or left out, never split

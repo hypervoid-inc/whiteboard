@@ -1,7 +1,7 @@
 import { env, waitUntil } from "cloudflare:workers";
 import { appOfUserAgent } from "../shared/agents.ts";
 import { ANALYTICS_APP, POSTHOG_INGEST_HOST, POSTHOG_KEY, PRODUCTION_HOST, redacted } from "../shared/analytics.ts";
-import { GUIDE_VERSION, KEY_PREFIX, boardOf, isRefusal } from "../shared/contract.ts";
+import { GUIDE_VERSION, KEY_PREFIX, boardOf, isRefusal, type Decision } from "../shared/contract.ts";
 import type { Args } from "./input.ts";
 
 // WHY: what the Worker tells PostHog itself, for what no page sees: what agents do over MCP and HTTP, and every change to a board, whoever made it. Sent after the answer, from the live site alone (a dev server, a preview and the tests never send), straight to PostHog's EU region. A call from one of Whiteboard's own pages carries PostHog's tracing headers, so its events sit with that person's visit and recording; an agent is known by a hash of its key, never the key. Events carry what was done, never what a task says: which fields were sent, not their words.
@@ -98,13 +98,15 @@ const CHANGES: Record<string, string> = {
   board_delete: "board_deleted",
   frame: "canvas_arranged"
 };
-const ANSWERS = new Set(["approve", "ok", "stop", "done", "take", "not_now", "changes", "reopen", "allow", "deny", "start"]);
+// WHY: every decision the board knows, so TypeScript says when one is added and not counted here
+const ANSWERS: Record<Decision, true> = { approve: true, changes: true, answer: true, ok: true, stop: true, reopen: true, done: true, release: true, take: true, notnow: true, change: true, keep: true };
+export type Via = "http" | "mcp" | "a2a" | "board";
 const count = (value: unknown) => (Array.isArray(value) ? value.length : undefined);
 
 const outcome = (result: unknown) => (isRefusal(result) ? { ok: false, refusal: result.error.code } : { ok: true });
 
 // One change to a board: what it was, how it went and how long it took, with only the shape of what was sent
-export function changed(op: string, args: Args | undefined, result: unknown, started: number, via: "http" | "mcp"): Said | null {
+export function changed(op: string, args: Args | undefined, result: unknown, started: number, via: Via): Said | null {
   const event = CHANGES[op];
   if (!event) return null;
   const sent = args ?? {};
@@ -118,9 +120,9 @@ export function changed(op: string, args: Args | undefined, result: unknown, sta
       duration_ms: Date.now() - started,
       fields: Object.keys(sent).filter((key) => key !== "id").sort(),
       ...(op === "settle" && typeof sent.state === "string" ? { state: sent.state } : {}),
-      ...(op === "decide" && answer ? { answer: ANSWERS.has(answer) ? answer : "written" } : {}),
+      ...(op === "decide" && answer ? { answer: answer in ANSWERS ? answer : "other" } : {}),
       ...(op === "take" ? { next: !sent.id } : {}),
-      ...(op === "add" ? { given: Boolean(sent.for), steps: count(sent.tasks) ?? 0, waits: Boolean(sent.after ?? sent.blocked_by) } : {}),
+      ...(op === "add" ? { given: Boolean(sent.for), steps: count(sent.plan) ?? 0, waits: Boolean(sent.after ?? sent.blocked_by) } : {}),
       ...(op === "ask" ? { choices: count(sent.choices) ?? 0, multi: Boolean(sent.multi) } : {}),
       ...(op === "list_share" && typeof sent.level === "string" ? { level: sent.level } : {})
     }

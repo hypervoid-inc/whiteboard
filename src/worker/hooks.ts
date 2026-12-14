@@ -37,15 +37,18 @@ export const isRoutine = (url: string) => ROUTINE_URL.test(url);
 export const isRoutineToken = (value: unknown): value is string => typeof value === "string" && /^\S{8,4096}$/.test(value);
 
 const PRIVATE_NAMES = /(^|\.)(localhost|local|internal|lan|home\.arpa|intranet|corp)$/;
+// WHY: a name with one trailing dot is the same host, so the dot goes before the name is checked
+export const hostOf = (url: URL) => url.hostname.toLowerCase().replace(/\.$/, "");
+export const privateHost = (host: string) => PRIVATE_NAMES.test(host);
 
 // WHY: a hook may only reach the public internet, so the board can't be pointed at something on a private network; any address written as numbers is refused outright
 export function hookUrl(value: unknown, local: boolean): string | null {
   if (typeof value !== "string" || !value || value.length > URL_MOST || !URL.canParse(value)) return null;
   const url = new URL(value);
   if (url.username || url.password) return null;
-  const host = url.hostname.toLowerCase();
+  const host = hostOf(url);
   if (local && url.protocol === "http:" && (host === "localhost" || host === "127.0.0.1")) return url.toString();
-  if (url.protocol !== "https:" || !host.includes(".") || PRIVATE_NAMES.test(host)) return null;
+  if (url.protocol !== "https:" || !host.includes(".") || privateHost(host)) return null;
   if (/^[\d.]+$/.test(host) || host.startsWith("[") || host.includes(":")) return null;
   return url.toString();
 }

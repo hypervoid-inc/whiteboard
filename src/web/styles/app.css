@@ -230,7 +230,6 @@
 
 /* App */
 .wb.w-app { display: flex; flex-direction: column; height: 100vh; min-height: 560px; overflow: hidden; }
-.wb.w-app.is-embed { height: 100%; }
 .wb .w-top { flex: none; display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 16px; border-bottom: 1px solid var(--line); }
 .wb .w-top .segmented { align-self: center; margin: 0; }
 .wb .w-name { display: flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
@@ -433,7 +432,6 @@ body { overflow-wrap: break-word; }
 .wb .w-list, .wb .w-scroll { overflow-y: auto; }
 .wb .w-list { padding-bottom: calc(48px + var(--wb-notes, 0px)); }
 .wb.w-app { height: 100dvh; }
-.wb.w-app.is-embed { height: 100%; min-height: 0; }
 .wb .w-body { position: relative; }
 /* WHY: lanes are at least the board's height, so a card can be dropped below the last one, and the end keeps room for the notices */
 .wb .w-cols { overflow: auto; overscroll-behavior: contain; grid-template-columns: repeat(4, minmax(248px, 1fr)); grid-template-rows: 1fr; --w-cols-top: 16px; padding-top: var(--w-cols-top); padding-bottom: calc(24px + var(--wb-notes, 0px)); }
@@ -711,13 +709,11 @@ body { overflow-wrap: break-word; }
 
 /* Motion: a toast leaves toward the edge it came from; on the landing page's sample board, rows the script moves fade in so a visitor sees what changed */
 .wb .w-toasts p.is-leaving { opacity: 0; transform: translateY(6px); pointer-events: none; transition: opacity 140ms var(--ease), transform 140ms var(--ease); }
-.wb.w-app.is-embed :is(.w-row-wrap, .w-ticket) { transition: opacity 240ms var(--ease-out); }
-@starting-style { .wb.w-app.is-embed :is(.w-row-wrap, .w-ticket) { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .wb .w-toasts p.is-leaving { transform: none; transition: opacity 140ms var(--ease) !important; } }
 
 /* The list keeps its left edge when a task opens beside it, where the screen has room for both */
 @media (min-width: 1360px) {
-  .wb.w-app.on-task:not(.is-columns):not(.is-embed) .w-list > * { width: auto; margin-left: calc((100vw - 760px) / 2 - 16px); margin-right: 0; }
+  .wb.w-app.on-task:not(.is-columns) .w-list > * { width: auto; margin-left: calc((100vw - 760px) / 2 - 16px); margin-right: 0; }
 }
 
 /* A field under 16px makes a phone zoom the page when it's tapped */
@@ -739,7 +735,7 @@ body { overflow-wrap: break-word; }
 /* Phones, 10 December 2026: what makes the board feel like an app in the hand. Checked on a Pixel 9 in Chrome */
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 /* WHY: the board scrolls its own lists, so pulling down scrolls a list and never reloads the page; the landing page stays a document */
-html:has(.wb.w-app:not(.is-embed)), html:has(.wb.w-app:not(.is-embed)) body { overscroll-behavior: none; }
+html:has(.wb.w-app), html:has(.wb.w-app) body { overscroll-behavior: none; }
 .wb :is(button, a, label, summary, [role="button"]) { touch-action: manipulation; }
 .wb .w-top { height: calc(56px + env(safe-area-inset-top, 0px)); padding: env(safe-area-inset-top, 0px) max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); }
 .wb button.w-back { height: 44px; max-width: 72%; margin-left: -12px; padding: 0 12px 0 6px; gap: 4px; color: var(--ink); font-size: 16px; font-weight: 500; }

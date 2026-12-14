@@ -1,4 +1,6 @@
 // WHY: Web Push reaches a person with no tab open; it is signed (VAPID, RFC 8292) and encrypted for that one browser (RFC 8291) here in the Worker, by hand, so no dependency is needed
+import { hostOf, privateHost } from "./hooks.ts";
+
 const encoder = new TextEncoder();
 const RECORD = 4096;
 type Bytes = Uint8Array<ArrayBuffer>;
@@ -31,7 +33,9 @@ export function subscriptionOf(given: unknown): Subscription | null {
   const { endpoint, keys } = given as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
   if (typeof endpoint !== "string" || endpoint.length > 2000 || !URL.canParse(endpoint)) return null;
   const url = new URL(endpoint);
-  if (url.protocol !== "https:" || !url.hostname.includes(".") || /^[\d.]+$/.test(url.hostname) || url.hostname.includes(":")) return null;
+  // WHY: a push goes only to a push service on the public internet, checked as a hook's address is
+  const host = hostOf(url);
+  if (url.protocol !== "https:" || !host.includes(".") || privateHost(host) || /^[\d.]+$/.test(host) || host.includes(":")) return null;
   if (typeof keys?.p256dh !== "string" || typeof keys.auth !== "string" || !/^[\w-]{80,100}$/.test(keys.p256dh) || !/^[\w-]{16,32}$/.test(keys.auth)) return null;
   return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
 }

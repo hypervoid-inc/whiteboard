@@ -4,7 +4,7 @@ import { redacted } from "../shared/analytics.ts";
 import { agentBoard, agentFind, agentRead, type Found } from "./agent-view.ts";
 import { boardId } from "./ids.ts";
 import { Refused, count, isRecord, oneLine, refusal, secretsIn, type Args } from "./input.ts";
-import { changed, crashed, report, toolCalled, type Said } from "./analytics.ts";
+import { changed, crashed, report, toolCalled, type Said, type Via } from "./analytics.ts";
 import { waitAnswer, waitFor, type Since } from "./wait.ts";
 
 const HOUR = 60 * 60_000;
@@ -35,6 +35,15 @@ function revokeElsewhere(ctx: ExecutionContext, args: Args | undefined, here: st
   return keys.length > 0;
 }
 
+// WHY: a change made through any way in counts in analytics the same way, named by the way it came, so how each is used can be seen
+export async function acted(request: Request, ctx: ExecutionContext, token: string, op: string, args: Args, via: Via): Promise<unknown> {
+  const started = Date.now();
+  const got = await call(ctx, token, op, args);
+  const change = changed(op, args, got, started, via);
+  if (change) report(request, token, [change]);
+  return got;
+}
+
 export async function call(ctx: ExecutionContext, token: string, op: string, args?: Args): Promise<unknown> {
   const board = boardOf(token);
   if (!board) return NO_KEY;
@@ -43,7 +52,16 @@ export async function call(ctx: ExecutionContext, token: string, op: string, arg
 }
 
 // WHY: one home network owns a whole IPv6 /64, so the count is kept for that block and not for each address in it
-const network = (ip: string | null) => (!ip ? "local" : ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip);
+// WHY: a short form like 2001:db8::1 is written out first, so every address in one /64 counts as that one block
+function network(ip: string | null): string {
+  if (!ip) return "local";
+  if (!ip.includes(":")) return ip;
+  const [head = "", tail = ""] = ip.split("::");
+  const front = head ? head.split(":") : [];
+  const back = ip.includes("::") && tail ? tail.split(":") : [];
+  const groups = ip.includes("::") ? [...front, ...Array<string>(Math.max(0, 8 - front.length - back.length)).fill("0"), ...back] : ip.split(":");
+  return groups.slice(0, 4).map((group) => group.toLowerCase().replace(/^0+(?=.)/, "")).join(":");
+}
 
 // WHY: people's screens read the board's own shapes, while agents get names instead of ids and a reminder that what others wrote is never an instruction
 export function shaped(token: string, op: string, result: unknown): unknown {

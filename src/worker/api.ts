@@ -3,9 +3,9 @@ import { GUIDE_VERSION, LIMITS, boardOf, isRefusal, personToken, type Refusal } 
 import { LOOK_EYES, LOOK_MOUTHS, LOOK_TINTS } from "../shared/look.ts";
 import { TOOLS } from "../shared/tools.ts";
 import { type Args, refusal } from "./input.ts";
-import { NO_KEY, bearer, call, fileResponse, input, isAgent, isStoredFile, keyless, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
+import { NO_KEY, acted, bearer, call, fileResponse, input, isAgent, isStoredFile, keyless, newBoard, runTool, saidApp, say, shaped, stubOf } from "./service.ts";
 import { readClient } from "./oauth.ts";
-import { changed, report } from "./analytics.ts";
+import { report } from "./analytics.ts";
 import { a2a } from "./a2a.ts";
 
 type C = Context<{ Bindings: Env }>;
@@ -24,10 +24,7 @@ const op = (name: string, extra?: (c: C) => Args) => async (c: C) => {
   if (!token) return say(keyless(c.req.raw));
   const args = await read(c, extra?.(c));
   if (isRefusal(args)) return say(args);
-  const started = Date.now();
-  const got = await call(ctxOf(c), token, name, args);
-  const change = changed(name, args, got, started, "http");
-  if (change) report(c.req.raw, token, [change]);
+  const got = await acted(c.req.raw, ctxOf(c), token, name, args, "http");
   return say(shaped(token, name, got));
 };
 
@@ -209,7 +206,7 @@ export const api = new Hono<{ Bindings: Env }>()
     const client = await readClient(c.env.WB_SECRET, args.client_id);
     if (!client || typeof args.redirect_uri !== "string" || !client.uris.includes(args.redirect_uri)) return say(refusal("invalid", "That app isn't registered with that address.", "Sign in again from the app."));
     if (args.code_challenge_method !== "S256") return say(refusal("invalid", "Only S256 code challenges are taken.", "Sign in again from the app."));
-    return say(await call(ctxOf(c), token, "oauth_allow", { client: client.name, client_id: args.client_id, redirect: args.redirect_uri, challenge: args.code_challenge, ...(Array.isArray(args.lists) ? { lists: args.lists } : {}) }));
+    return say(await acted(c.req.raw, ctxOf(c), token, "oauth_allow", { client: client.name, client_id: args.client_id, redirect: args.redirect_uri, challenge: args.code_challenge, ...(Array.isArray(args.lists) ? { lists: args.lists } : {}) }, "http"));
   })
   .all("*", () => say(refusal("not_found", "There's no call at that address.", "The whole API is at /openapi.json.")))
   // WHY: a call that breaks inside still answers as a refusal with a code and a next, never as a bare server error
@@ -249,6 +246,7 @@ export function openapi(origin: string) {
       responses: { "200": { description: "Done" } }
     }
   };
+  paths["/api/v1/key"] = { get: { operationId: "key", summary: "Check a key", description: "Answers 204 while the key works, and a refusal once it doesn't, without changing anything. Setup uses it to tell whether another key on this computer still works.", responses: { "204": { description: "The key works" } } } };
   paths["/api/v1/board"] = { get: { operationId: "board", summary: "The whole board", description: "Everything you can see on the board. Add .md to a board address for the same as Markdown.", responses: { "200": { description: "The board" } } } };
   return {
     openapi: "3.1.0",

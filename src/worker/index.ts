@@ -6,6 +6,7 @@ import { api, openapi } from "./api.ts";
 import { boardMarkdown, taskMarkdown } from "./markdown.ts";
 import { mcp } from "./mcp.ts";
 import { bearer, call, keyless, say, stubOf } from "./service.ts";
+import { refusal } from "./input.ts";
 import { metadata, readClient, registration, resource, signClient } from "./oauth.ts";
 import { vboard } from "./vboard.ts";
 import { boardOf } from "../shared/contract.ts";
@@ -39,6 +40,8 @@ const app = new Hono<{ Bindings: Env }>()
   .get("/.well-known/oauth-authorization-server", (c) => c.json(metadata(new URL(c.req.url).origin)))
   .get("/.well-known/oauth-protected-resource", (c) => c.json(resource(new URL(c.req.url).origin)))
   .get("/.well-known/oauth-protected-resource/mcp/connect", (c) => c.json(resource(new URL(c.req.url).origin)))
+  // WHY: a client probing for something Whiteboard doesn't publish gets a plain 404, not the app's page
+  .all("/.well-known/*", (c) => c.json({ error: "not_found" }, 404))
   .post("/oauth/register", async (c) => {
     const client = registration(await c.req.json().catch(() => null));
     if (typeof client === "string") return c.json({ error: "invalid_redirect_uri", error_description: client }, 400);
@@ -47,7 +50,7 @@ const app = new Hono<{ Bindings: Env }>()
   })
   .post("/oauth/token", async (c) => {
     const type = c.req.header("content-type") ?? "";
-    const body = type.includes("json") ? ((await c.req.json().catch(() => ({}))) as Record<string, unknown>) : Object.fromEntries(new URLSearchParams(await c.req.text()));
+    const body = type.includes("json") ? ((await c.req.json().catch(() => ({}))) as Record<string, unknown>) : ((await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>);
     const fail = (error: string, description: string, status: 400 | 401 = 400) => c.json({ error, error_description: description }, status, { "Cache-Control": "no-store" });
     if (body.grant_type !== "authorization_code") return fail("unsupported_grant_type", "Only authorization_code is supported.");
     const [code = "", verifier = "", redirect = "", clientId = ""] = [body.code, body.code_verifier, body.redirect_uri, body.client_id].map((one) => (typeof one === "string" ? one : ""));
@@ -80,6 +83,11 @@ const app = new Hono<{ Bindings: Env }>()
     return markdown(task ? taskMarkdown(got as TaskDetail & { lists: Record<string, string> }) : boardMarkdown(got as BoardView, url.origin));
   })
   .get("/claim/*", async (c) => unlisted(await c.env.ASSETS.fetch(c.req.raw)))
-  .all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+  .all("*", (c) => c.env.ASSETS.fetch(c.req.raw))
+  // WHY: a root route that breaks inside answers as a refusal, as the API does, never as a bare server error
+  .onError((error) => {
+    console.error(JSON.stringify({ event: "route_failed", error: String(error) }));
+    return say(refusal("unavailable", "Whiteboard had a problem just now.", "Call again in a minute.", 60));
+  });
 
 export default { fetch: app.fetch } satisfies ExportedHandler<Env>;

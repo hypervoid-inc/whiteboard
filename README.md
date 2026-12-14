@@ -120,6 +120,17 @@ pnpm test test/http.test.ts       # one test file while you work
 
 Every push to `main` deploys to [whiteboard.construct.computer](https://whiteboard.construct.computer) through Cloudflare Workers Builds. The build runs `pnpm check` first, so a failing typecheck, lint or test stops the deploy, then `pnpm run deploy`.
 
+## Your own copy
+
+To run Whiteboard on your own Cloudflare account, change `accountId` and `domains` in `cloudflare.config.ts`, then set three Worker secrets once, for example with `pnpm exec cf workers secrets update WB_SECRET`:
+
+| Secret | What it is | Changing it later |
+| --- | --- | --- |
+| `WB_SECRET` | A long random string that seals what a board keeps of others: webhook secrets, routine tokens, cloud agents' keys and devices' push subscriptions | Breaks every one of them |
+| `VAPID_PUBLIC`, `VAPID_PRIVATE` | A P-256 key pair in base64url, the public key uncompressed, that signs pushes | Breaks every device's notifications |
+
+A local run needs none of them: `pnpm dev` uses stand-ins. Your copy sends no analytics; only whiteboard.construct.computer reports to PostHog.
+
 ## How it's built
 
 One Cloudflare Worker serves the React app, the HTTP API and the MCP server. Each board is one Durable Object with its own SQLite database.

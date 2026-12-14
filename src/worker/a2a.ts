@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { LIMITS, isRefusal, type BoardView, type State, type TaskDetail } from "../shared/contract.ts";
 import { isRecord } from "./input.ts";
-import { NO_KEY, bearer, call } from "./service.ts";
+import { NO_KEY, acted, bearer, call } from "./service.ts";
 
 // WHY: an A2A client works a board with a key, the way an agent does: the card lists the board's agents and "your person" as skills, SendMessage adds a task for one of them (or replies when it names a task), and GetTask reads one
 const PROTOCOL = "1.0";
@@ -106,7 +106,7 @@ export const a2a = new Hono<{ Bindings: Env }>()
       if (!sent || !words) return fault(id, -32602, "Send message with at least one text part.");
       const meta = isRecord(params.metadata) ? params.metadata : isRecord(sent.metadata) ? sent.metadata : {};
       if (typeof sent.taskId === "string") {
-        const posted = await call(ctx, token, "reply", { id: sent.taskId, text: words });
+        const posted = await acted(c.req.raw, ctx, token, "reply", { id: sent.taskId, text: words }, "a2a");
         if (isRefusal(posted)) return fault(id, posted.error.code === "not_found" ? TASK_NOT_FOUND : -32602, posted.error.message, posted.error);
         const got = await read(ctx, token, sent.taskId);
         return "task" in got ? rpc(id, { result: { task: got.task } }) : rpc(id, got);
@@ -114,7 +114,7 @@ export const a2a = new Hono<{ Bindings: Env }>()
       const [first = "", ...rest] = words.split("\n");
       const title = first.trim().slice(0, LIMITS.title);
       const body = [first.trim().slice(LIMITS.title), ...rest].join("\n").trim();
-      const made = await call(ctx, token, "add", { title, ...(body ? { text: body } : {}), ...(typeof meta.skill === "string" ? { for: meta.skill } : {}) });
+      const made = await acted(c.req.raw, ctx, token, "add", { title, ...(body ? { text: body } : {}), ...(typeof meta.skill === "string" ? { for: meta.skill } : {}) }, "a2a");
       if (isRefusal(made)) return fault(id, -32602, made.error.message, made.error);
       const got = await read(ctx, token, String((made as { id: string }).id));
       return "task" in got ? rpc(id, { result: { task: got.task } }) : rpc(id, got);

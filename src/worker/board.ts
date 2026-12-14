@@ -534,7 +534,12 @@ export class Board extends DurableObject<Env> {
         const message = { title: notice.title, body: notice.body, url: `${device.o}/b/${meta.board}/t/${notice.task}`, tag: notice.task, actions: tokens.map((one) => ({ action: one.action.action, title: one.action.title })), act: Object.fromEntries(tokens.map((one) => [one.action.action, one.token])) };
         if ((await push(sub, message, { publicKey: this.env.VAPID_PUBLIC, privateKey: this.env.VAPID_PRIVATE })) === "gone") gone.push(device.e);
       }
-      if (gone.length) this.ctx.storage.transactionSync(() => this.exec("UPDATE members SET push = ? WHERE id = ?", JSON.stringify(devices.filter((device) => !gone.includes(device.e))), notice.member));
+      // WHY: devices are read again as they're written, so one added while these pushes went out is kept
+      if (gone.length)
+        this.ctx.storage.transactionSync(() => {
+          const now = JSON.parse(this.one<{ push: string | null }>("SELECT push FROM members WHERE id = ?", notice.member)?.push ?? "[]") as PushDb;
+          this.exec("UPDATE members SET push = ? WHERE id = ?", JSON.stringify(now.filter((device) => !gone.includes(device.e))), notice.member);
+        });
     }
   }
 
@@ -1710,7 +1715,8 @@ export class Board extends DurableObject<Env> {
     const seq = this.line(task.id, [question, ...(choices.length ? [`${multi ? "Pick any of" : "Choices"}:\n${choices.map((choice) => `- ${choice}`).join("\n")}`] : []), ...(fields.length ? [`To fill in:\n${fields.map((field) => `- ${field.name} (${field.type}${field.required ? ", required" : ""})`).join("\n")}`] : []), ...(recommend ? [`Recommends: ${recommend}`] : [])].join("\n"), me.id, "ask");
     this.touch(me, task, seq);
     this.parent(task.parent);
-    this.notice(this.answerable(task), task, `${me.name} asks about ${task.title}`, question, choices.length && !multi && !fields.length ? choices.slice(0, 2).map((choice, index) => ({ action: `c${index}`, title: choice, answer: "answer", extra: { text: choice } })) : []);
+    // WHY: a push holds about 4 KB once encrypted, so a long question goes as its first 300 characters
+    this.notice(this.answerable(task), task, `${me.name} asks about ${task.title}`, headline(question, 300), choices.length && !multi && !fields.length ? choices.slice(0, 2).map((choice, index) => ({ action: `c${index}`, title: choice, answer: "answer", extra: { text: choice } })) : []);
     return { ok: true, now: "Waiting for a person to answer. Wait with wb_task_wait and do nothing else on this task." };
   }
 

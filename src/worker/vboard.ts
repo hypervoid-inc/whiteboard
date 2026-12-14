@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { LIMITS, headline, isRefusal, type Post, type Refusal, type State, type TaskDetail, type TaskRow, type Who } from "../shared/contract.ts";
 import { isRecord } from "./input.ts";
-import { bearer, call, wait } from "./service.ts";
+import { acted, bearer, wait } from "./service.ts";
 
 // WHY: Vercel Board's tools (vb and its skill) work against this prefix with BOARD_URL and an agent key in BOARD_TOKEN: lists are channels, tasks are threads, and posts are replies. The shapes follow the release Construct checked with `vb conformance`
 export const BOARD_VERSION = "0.56.1";
@@ -10,6 +10,8 @@ export const BOARD_PATH = "/api/board";
 type C = Context<{ Bindings: Env }>;
 type Json = Record<string, unknown>;
 type At = { c: C; ctx: ExecutionContext; token: string };
+// WHY: what the adapter changes counts in analytics as the board protocol, so its use can be seen apart from the rest
+const doing = (at: At, op: string, args: Json) => acted(at.c.req.raw, at.ctx, at.token, op, args, "board");
 type Found = { tasks: TaskRow[]; lists: Record<string, string>; cursor: number };
 
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -117,8 +119,8 @@ async function ask<T>(work: () => Promise<unknown>): Promise<T | Response> {
   }
 }
 
-const find = (at: At, args: Json = {}) => ask<Found>(() => call(at.ctx, at.token, "find", { state: ["open", "blocked", "working", "needs-person", "done", "failed", "stopped"], ...args }));
-const read = (at: At, id: string) => ask<TaskDetail & { lists: Record<string, string> }>(() => call(at.ctx, at.token, "read", { id }));
+const find = (at: At, args: Json = {}) => ask<Found>(() => doing(at, "find", { state: ["open", "blocked", "working", "needs-person", "done", "failed", "stopped"], ...args }));
+const read = (at: At, id: string) => ask<TaskDetail & { lists: Record<string, string> }>(() => doing(at, "read", { id }));
 const channelOf = (lists: Record<string, string>, list: string) => pathOf(lists[list] ?? list);
 const inChannel = (lists: Record<string, string>, row: TaskRow, channel: string | undefined) => {
   if (!channel) return true;
@@ -146,10 +148,10 @@ async function settled(at: At, id: string, body: Json, args: Json | null): Promi
   const epoch = count(body.epoch);
   if (!epoch || body.token !== tokenOf(id, epoch)) return invalid("Send the claim's epoch and token, as the claim answered them.", "Claim the task first if you haven't.");
   if (args) {
-    const done = await ask<object>(() => call(at.ctx, at.token, args.ask ? "ask" : "settle", { id, lease: epoch, ...args }));
+    const done = await ask<object>(() => doing(at, args.ask ? "ask" : "settle", { id, lease: epoch, ...args }));
     if (done instanceof Response) return done;
   } else {
-    const renewed = await ask<object>(() => call(at.ctx, at.token, "take", { id }));
+    const renewed = await ask<object>(() => doing(at, "take", { id }));
     if (renewed instanceof Response) return renewed;
   }
   const now = await read(at, id);
@@ -158,7 +160,7 @@ async function settled(at: At, id: string, body: Json, args: Json | null): Promi
 }
 
 async function claimed(at: At, id: string): Promise<Response> {
-  const got = await ask<{ lease: { epoch: number; until?: string } }>(() => call(at.ctx, at.token, "take", { id }));
+  const got = await ask<{ lease: { epoch: number; until?: string } }>(() => doing(at, "take", { id }));
   if (got instanceof Response) {
     if (got.status !== 409 && got.status !== 403) return got;
     const now = await read(at, id);
@@ -189,7 +191,7 @@ export const vboard = new Hono<{ Bindings: Env }>()
   .get(
     "/me",
     keyed(async (at) => {
-      const view = await ask<{ me: { id: string; kind: string; name: string; lists: string[] | null }; lists: { id: string; name: string }[] }>(() => call(at.ctx, at.token, "view", {}));
+      const view = await ask<{ me: { id: string; kind: string; name: string; lists: string[] | null }; lists: { id: string; name: string }[] }>(() => doing(at, "view", {}));
       if (view instanceof Response) return view;
       const id = `${view.me.kind}:${view.me.id}`;
       const can = Object.fromEntries(view.lists.filter((list) => !view.me.lists || view.me.lists.includes(list.id)).map((list) => [pathOf(list.name), ["read", "post", "label"]]));
@@ -241,7 +243,7 @@ export const vboard = new Hono<{ Bindings: Env }>()
       const text = typeof body.text === "string" ? body.text.trim() : "";
       if (!text) return invalid("message text is empty");
       if (text.length > LIMITS.post) return boardError(400, "text_too_long", `A message's text is at most ${LIMITS.post} characters.`, "Put the long part in a file.");
-      const posted = await ask<{ id: string }>(() => call(at.ctx, at.token, "reply", { id: ref.task, text, ...(words(body.id, 100) ? { ref: words(body.id, 100) } : {}) }));
+      const posted = await ask<{ id: string }>(() => doing(at, "reply", { id: ref.task, text, ...(words(body.id, 100) ? { ref: words(body.id, 100) } : {}) }));
       if (posted instanceof Response) return posted;
       const now = await read(at, ref.task);
       if (now instanceof Response) return now;
@@ -284,7 +286,7 @@ export const vboard = new Hono<{ Bindings: Env }>()
       const title = headline(text, LIMITS.title);
       const needs = Array.isArray(body.needs) ? body.needs.map((one) => (typeof one === "string" ? refOf(one) : null)) : [];
       if (needs.some((one) => !one || one.post) || needs.length > LIMITS.blockedBy) return boardError(400, "invalid_needs", `needs takes up to ${LIMITS.blockedBy} task ids.`);
-      const made = await ask<{ id: string }>(() => call(at.ctx, at.token, "add", { title, list: list ?? channel, ...(text !== title ? { text } : {}), ...(needs.length ? { blocked_by: needs.map((one) => one!.task) } : {}), ...(words(body.for, 200) ? { for: words(body.for, 200)!.replace(/^(agent|person):/, "") } : {}), ...(words(body.id, 100) ? { ref: words(body.id, 100) } : {}) }));
+      const made = await ask<{ id: string }>(() => doing(at, "add", { title, list: list ?? channel, ...(text !== title ? { text } : {}), ...(needs.length ? { blocked_by: needs.map((one) => one!.task) } : {}), ...(words(body.for, 200) ? { for: words(body.for, 200)!.replace(/^(agent|person):/, "") } : {}), ...(words(body.id, 100) ? { ref: words(body.id, 100) } : {}) }));
       if (made instanceof Response) return made;
       if (body.claim === true) return claimed(at, made.id);
       const now = await read(at, made.id);
@@ -351,4 +353,9 @@ export const vboard = new Hono<{ Bindings: Env }>()
     const path = c.req.path.startsWith(BOARD_PATH) ? c.req.path.slice(BOARD_PATH.length) || "/" : c.req.path;
     const kept = NOT_KEPT.find(([pattern]) => pattern.test(path));
     return kept ? boardError(501, kept[1], kept[2], NEXT_NOTHING) : boardError(404, "not_found", "There's no such route on Whiteboard's Board protocol.", "See /skill.md.");
+  })
+  // WHY: a call that breaks inside answers in the protocol's own shape, never as a bare server error
+  .onError((error) => {
+    console.error(JSON.stringify({ event: "board_call_failed", error: String(error) }));
+    return boardError(503, "unavailable", "Whiteboard had a problem just now.", "Call again in a minute.");
   });
