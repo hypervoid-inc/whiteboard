@@ -1,8 +1,9 @@
-import { BODY_BYTES, BODY_MB, KEY_PREFIX, KEY_SHAPE, LIMITS, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type ListField, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { BODY_BYTES, BODY_MB, KEY_PREFIX, KEY_SHAPE, LIMITS, PERSON_SHAPE, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type ListField, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { appOfUserAgent } from "../shared/agents.ts";
+import { redacted } from "../shared/analytics.ts";
 import { agentBoard, agentFind, agentRead } from "./agent-view.ts";
 import { boardId } from "./ids.ts";
-import { Refused, count, isRecord, oneLine, refusal, type Args } from "./input.ts";
+import { Refused, count, isRecord, oneLine, refusal, secretsIn, type Args } from "./input.ts";
 import { changed, crashed, report, toolCalled, type Said } from "./analytics.ts";
 import { waitAnswer, waitFor, type Since } from "./wait.ts";
 
@@ -26,7 +27,7 @@ export function bearer(request: Request): string | null {
 
 // WHY: a key pasted where it shouldn't be stops working on its own board too, wherever it was pasted
 function revokeElsewhere(ctx: ExecutionContext, args: Args | undefined, here: string | null): boolean {
-  const keys = JSON.stringify(args ?? null).match(KEY_SHAPE) ?? [];
+  const keys = secretsIn(args, KEY_SHAPE);
   for (const key of keys) {
     const board = boardOf(key);
     if (board && board !== here) ctx.waitUntil(stubOf(ctx, board).revokeLeaked(key));
@@ -82,7 +83,9 @@ export async function input(request: Request): Promise<Args | Refusal> {
   if ((request.headers.get("content-type") ?? "").includes("json") || raw.trimStart().startsWith("{")) {
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (isRecord(parsed)) Object.assign(out, parsed);
+      // WHY: a list or a bare string would read as no arguments, and for take no arguments means the next ready task
+      if (!isRecord(parsed)) return refusal("invalid", `That body is JSON, but ${Array.isArray(parsed) ? "a list" : parsed === null ? "null" : `a ${typeof parsed}`}, not an object.`, 'Send a JSON object, like { "id": "tsk_4fk9m" }.');
+      Object.assign(out, parsed);
       return out;
     } catch {
       return refusal("invalid", "That body isn't JSON.", "Send a JSON object, or form fields.");
@@ -136,12 +139,15 @@ export async function wait(ctx: ExecutionContext, token: string, args: Args, mos
   return waitAnswer(said);
 }
 
-export function feedback(request: Request, token: string | null, args: Args): unknown {
+export function feedback(request: Request, ctx: ExecutionContext, token: string | null, args: Args): unknown {
   const note = oneLine(args.note, LIMITS.feedback);
   if (!note) return refusal("invalid", "note is missing.", "Send note with what's missing or broken.");
+  // WHY: feedback goes to a log the board's makers read, so a key in it is refused and revoked like anywhere else, and a person's own token is refused
+  if (revokeElsewhere(ctx, args, null)) return refusal("invalid", "That contains a key, so nothing was sent. If it was a real key, it no longer works.", "Never put a key in feedback.");
+  if (secretsIn(args, PERSON_SHAPE).length) return refusal("invalid", "That contains someone's own link or token, so nothing was sent.", "Leave it out.");
   const kind = oneLine(args.kind, 20);
   // WHY: feedback stays a log line: what kind, which tool it's about, and a way back only if the sender gave one
-  console.log(JSON.stringify({ event: "feedback", kind: ["missing", "broken", "idea", "better", "other"].includes(kind) ? kind : "other", note, tool: oneLine(args.tool, 60) || null, contact: oneLine(args.contact, 200) || null, board: token ? boardOf(token) : null, client: (request.headers.get("user-agent") ?? "").slice(0, 200) }));
+  console.log(JSON.stringify(redacted({ event: "feedback", kind: ["missing", "broken", "idea", "better", "other"].includes(kind) ? kind : "other", note, tool: oneLine(args.tool, 60) || null, contact: oneLine(args.contact, 200) || null, board: token ? boardOf(token) : null, client: (request.headers.get("user-agent") ?? "").slice(0, 200) })));
   return { ok: true, now: "Sent to the people who make Whiteboard." };
 }
 
@@ -163,7 +169,7 @@ export async function runTool(request: Request, ctx: ExecutionContext, token: st
 async function runToolNow(request: Request, ctx: ExecutionContext, token: string | null, name: string, args: Args, waitMost: number, stop?: AbortSignal): Promise<unknown> {
   try {
     if (name === "wb_board_new") return await newBoard(request, ctx, args, false);
-    if (name === "wb_feedback") return feedback(request, token, args);
+    if (name === "wb_feedback") return feedback(request, ctx, token, args);
     if (!token) return keyless(request);
     if (name === "wb_task_wait") return await wait(ctx, token, args, waitMost, stop);
     if (name === "wb_task_read" && typeof args.file === "string") return await call(ctx, token, "file", args);

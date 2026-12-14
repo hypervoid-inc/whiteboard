@@ -31,8 +31,10 @@ const app = new Hono<{ Bindings: Env }>()
   // WHY: the sign-in address answers 401 until the app has a key, pointing it at how to get one; with a key it's the same MCP server
   .all("/mcp/connect", (c) => {
     const origin = new URL(c.req.url).origin;
-    if (!bearer(c.req.raw)) return new Response(JSON.stringify({ error: "invalid_token", error_description: "Sign in to connect this app to a board." }), { status: 401, headers: { "Content-Type": "application/json", "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp/connect"` } });
-    return mcp(c.req.raw, c.executionCtx as unknown as ExecutionContext);
+    const signIn = () => new Response(JSON.stringify({ error: "invalid_token", error_description: "Sign in to connect this app to a board." }), { status: 401, headers: { "Content-Type": "application/json", "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp/connect"` } });
+    if (!bearer(c.req.raw)) return signIn();
+    // WHY: a key taken back, or a board deleted, answers as no key would, so the app signs in again instead of failing every call
+    return mcp(c.req.raw, c.executionCtx as unknown as ExecutionContext, undefined, signIn);
   })
   .get("/.well-known/oauth-authorization-server", (c) => c.json(metadata(new URL(c.req.url).origin)))
   .get("/.well-known/oauth-protected-resource", (c) => c.json(resource(new URL(c.req.url).origin)))

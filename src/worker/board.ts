@@ -1,9 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, LANE_KEY, LIMITS, POINTER_SAID, STATE_LANES, isRefusal, PEOPLE, PEOPLE_WORDS, TINTS, UNNAMED, cut, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Data, type Decision, FIELD_TYPES, LEVELS, atLevel, decidesTask, type Level, type ListField, type AskField, type FieldType, type Kind, type ListRow, type Show, type MemberRow, type Need, type Place, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
+import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, PERSON_SHAPE, LANE_KEY, LIMITS, POINTER_SAID, STATE_LANES, isRefusal, PEOPLE, PEOPLE_WORDS, TINTS, UNNAMED, cut, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Data, type Decision, FIELD_TYPES, LEVELS, atLevel, decidesTask, type Level, type ListField, type AskField, type FieldType, type Kind, type ListRow, type Show, type MemberRow, type Need, type Place, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
 import { appOf, isMark } from "../shared/agents.ts";
 import { LOOK_TINTS, lookFor, randomLook, validLook, type Look } from "../shared/look.ts";
 import { hash, joinCode, memberId, secret, shortId, taskId } from "./ids.ts";
-import { Refused, bool, count, flag, isRecord, oneLine, plain, refusal, refuse, strings, text, type Args } from "./input.ts";
+import { Refused, bool, count, flag, isRecord, oneLine, plain, refusal, refuse, secretsIn, strings, text, type Args } from "./input.ts";
 import { routineBrief } from "../shared/guide.ts";
 import { HOOK_EVENT, Hooks, SUB_LEAST_MS, SUB_MOST_MS, SUB_USUAL_MS, hookSecret, hookUrl, isHookSecret, isRoutine, isRoutineToken, verifyHook, type HookRow } from "./hooks.ts";
 import { migrate, type MigrationStep } from "./migrate.ts";
@@ -442,7 +442,7 @@ export class Board extends DurableObject<Env> {
 
   async call(token: string, op: string, input?: unknown): Promise<unknown> {
     const handler = OPS[op];
-    const [tokenHash, leaked, spare] = await Promise.all([hash(token), Promise.all((JSON.stringify(input ?? null).match(KEY_SHAPE) ?? []).map((key) => hash(key))), handler?.mints ? this.spare() : { ...NO_SPARE }]);
+    const [tokenHash, leaked, spare] = await Promise.all([hash(token), Promise.all(secretsIn(input, KEY_SHAPE).map((key) => hash(key))), handler?.mints ? this.spare() : { ...NO_SPARE }]);
     const hook = op === "member_edit" ? await this.hookFor(input).catch(() => null) : undefined;
     if (hook === null) return refusal("unavailable", "Whiteboard can't keep a webhook's secret just now.", "Try again later.");
     if (hook) spare.hook = hook;
@@ -476,6 +476,8 @@ export class Board extends DurableObject<Env> {
           }
         });
       }
+      // WHY: a person's own token or link opens the board as them, so it's refused before it's stored; it isn't revoked, since that would lock them out
+      if (handler.write && secretsIn(input, PERSON_SHAPE).length) refuse("invalid", "That contains someone's own link or token, so nothing was posted.", "Leave it out. A task's address works without the part after #, and people join with an invite from Share.");
       if (handler.person && me.kind !== "person") refuse("not_allowed", "Only a person can do that.", "Ask your person in the task's thread, or with wb_task_ask.");
       if (handler.role && !atLeast(me.role, handler.role)) refuse("not_allowed", handler.role === "manage" ? "Only someone who can manage this board can do that." : "You can view this board, not change it.", "Ask the board's owner.");
       if (handler.starts && me.kind === "agent" && meta.paused) refuse("not_allowed", "A person paused all agents on this board.", "Start nothing new. Finish or hand back what you hold, then end your loop, or wait: wb_task_wait answers as soon as a person lets agents work again.");
@@ -847,7 +849,13 @@ export class Board extends DurableObject<Env> {
     if (write) calls.writes.push(now);
   }
 
+  // WHY: an Allow on the sign-in page makes its agent before the app trades the code for a key, so one whose code ran out unused is taken away and doesn't count toward the board's agents
+  private unclaimed(now: number) {
+    for (const row of this.all<{ id: string }>("SELECT id FROM members m WHERE kind = 'agent' AND place = 'chat' AND cloud IS NULL AND token_hash IS NULL AND status = 'active' AND NOT EXISTS (SELECT 1 FROM oauth o WHERE o.member = m.id AND o.until > ?)", now)) this.drop(row.id);
+  }
+
   private sweep(now: number) {
+    this.unclaimed(now);
     for (const offer of this.all<{ id: string; added_by: string }>("SELECT id, added_by FROM tasks WHERE offer_at IS NOT NULL AND offer_at < ? AND ok_by IS NULL AND closed_at IS NULL", now - LIMITS.offerDays * DAY)) this.remove(this.memberOf(offer.added_by), { id: offer.id });
     for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'working' AND lease_until IS NOT NULL AND lease_until < ?", now)) {
       const holder = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", task.holder);
@@ -2066,8 +2074,9 @@ export class Board extends DurableObject<Env> {
     const challenge = text(args, "challenge", 200, true)!;
     const clientId = text(args, "client_id", 4000, true)!;
     if (!/^[A-Za-z0-9_-]{43}$/.test(challenge)) refuse("invalid", "code_challenge isn't an S256 challenge.", "Sign in again from the app.");
-    this.room("agent");
     const now = Date.now();
+    this.unclaimed(now);
+    this.room("agent");
     const id = memberId("agent");
     this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at, sponsor) VALUES (?, 'agent', ?, 'do', 'active', NULL, ?, 'chat', ?, ?)", id, this.unique(plain(client, LIMITS.name) || "Agent"), this.scope(args), now, me.id);
     this.inherit(id, me);

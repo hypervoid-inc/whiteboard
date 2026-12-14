@@ -135,10 +135,12 @@ export function Consent() {
   if (!boards.length) return <Notice title="Open a board here first" text="An app can only connect to a board you've opened in this browser. Open your board's link here, then sign in from the app again." />;
   if (!app) return <Stage>{null}</Stage>;
   const picked = boards.find((one) => one.id === board);
+  // WHY: anyone can register an app under any name, so the page names the site the key will be sent to
+  const host = URL.canParse(redirect) ? new URL(redirect).host : "";
   return (
     <Stage>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <h1>{app} wants to work on a board</h1>
+        <h1>{host ? `${app}, at ${host}, wants to work on a board` : `${app} wants to work on a board`}</h1>
         <p className="w-dim">Once you allow it, it joins as an agent. You can remove it in Share at any time.</p>
       </div>
       <div role="radiogroup" aria-label="Board" style={{ display: "flex", flexDirection: "column" }}>

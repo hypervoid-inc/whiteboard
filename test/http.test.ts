@@ -499,3 +499,41 @@ describe("over MCP", () => {
     expect(tools.tools).toHaveLength(10);
   });
 });
+
+describe("secrets where they don't belong", () => {
+  it("refuses a key sent inside a file, and the key stops working", async () => {
+    const { key, person } = await agentBoard();
+    const task = await http("/api/v1/tasks", { token: person, json: { title: "Collect the logs" } });
+    const posted = await http(`/api/v1/tasks/${task.body.id}/reply`, { token: key, json: { text: "Logs attached", files: [{ name: "log.txt", type: "text/plain", base64: btoa(`token ${key}`) }] } });
+    expect(posted.body).toMatchObject({ error: { code: "invalid" } });
+    expect((await http("/api/v1/key", { token: key })).status).toBe(401);
+  });
+
+  it("refuses a person's own token in a post, stores none of it, and keeps the token working", async () => {
+    const { person } = await agentBoard();
+    const task = await http("/api/v1/tasks", { token: person, json: { title: "Collect the logs" } });
+    expect((await http(`/api/v1/tasks/${task.body.id}/reply`, { token: person, json: { text: `Use ${person} to get in` } })).body).toMatchObject({ error: { code: "invalid" } });
+    const read = await http(`/api/v1/tasks/${task.body.id}`, { token: person });
+    expect(read.status).toBe(200);
+    expect(read.text).not.toContain("to get in");
+  });
+
+  it("refuses a body that is JSON but not an object, so take never takes a task it wasn't asked for", async () => {
+    const { key, person } = await agentBoard();
+    const first = await http("/api/v1/tasks", { token: person, json: { title: "First" } });
+    const second = await http("/api/v1/tasks", { token: person, json: { title: "Second" } });
+    expect((await http("/api/v1/tasks/take", { token: key, json: [second.body.id] })).body).toMatchObject({ error: { code: "invalid" } });
+    expect((await http(`/api/v1/tasks/${first.body.id}`, { token: person })).body).toMatchObject({ task: { state: "open" } });
+  });
+
+  it("asks a chat app to sign in again once its key no longer works", async () => {
+    const { key, person } = await agentBoard();
+    const find = () => exports.default.fetch(`${ORIGIN}/mcp/connect`, { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "wb_tasks_find", arguments: {} } }) });
+    expect((await find()).status).toBe(200);
+    const builder = (await http("/api/v1/board", { token: person })).body.members.find((member: Said) => member.name === "Builder");
+    expect((await http(`/api/v1/members/${builder.id}/key`, { token: person, json: {} })).status).toBe(200);
+    const refused = await find();
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("WWW-Authenticate")).toContain("resource_metadata");
+  });
+});

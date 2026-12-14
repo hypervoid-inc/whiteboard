@@ -308,6 +308,8 @@ export const PERSON_PREFIX = "wbp_";
 export const KEY_PREFIX = "wb_live_";
 export const BOARD_ID = /^[A-Za-z0-9]{10}$/;
 export const KEY_SHAPE = /wb_live_[A-Za-z0-9]{10}_[1-9A-HJ-NP-Za-km-z]{32}/g;
+// WHY: a person's token, or their board link with its secret after #, opens the board as them, so it never belongs in a post
+export const PERSON_SHAPE = /(?:wbp_[A-Za-z0-9]{10}_|\/b\/[A-Za-z0-9]{10}(?:\/t\/tsk_[a-z0-9]+)?#)[1-9A-HJ-NP-Za-km-z]{32}/g;
 
 export function boardOf(token: string): string | null {
   const rest = token.startsWith(KEY_PREFIX) ? token.slice(KEY_PREFIX.length) : token.startsWith(PERSON_PREFIX) ? token.slice(PERSON_PREFIX.length) : null;

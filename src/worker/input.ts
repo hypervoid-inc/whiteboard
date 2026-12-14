@@ -22,6 +22,20 @@ export type Args = Record<string, unknown>;
 
 export const isRecord = (value: unknown): value is Args => typeof value === "object" && value !== null && !Array.isArray(value);
 
+// WHY: a secret can ride in what a call says or inside a file it sends as base64, so both are read for one
+export function secretsIn(input: unknown, shape: RegExp): string[] {
+  const texts = [JSON.stringify(input ?? null)];
+  for (const file of isRecord(input) && Array.isArray(input.files) ? input.files : []) {
+    if (!isRecord(file) || typeof file.base64 !== "string") continue;
+    try {
+      texts.push(atob(file.base64.replace(/^data:[^,]*,/, "").replace(/\s+/g, "")));
+    } catch {
+      continue;
+    }
+  }
+  return [...new Set(texts.flatMap((said) => said.match(shape) ?? []))];
+}
+
 export function text(args: Args, key: string, most: number, required = false): string | undefined {
   const value = args[key];
   if (value === undefined || value === null || value === "") {

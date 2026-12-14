@@ -30,7 +30,7 @@ const fail = (id: Id, code: number, message: string, status = 200) => rpc(id, { 
 const toolResult = (body: unknown) => ({ content: [{ type: "text", text: JSON.stringify(body) }], isError: isRefusal(body) });
 
 // WHY: a stateless server, one JSON answer per POST, so it runs anywhere a Worker does and any client that speaks streamable HTTP can use it
-export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: string): Promise<Response> {
+export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: string, signIn?: () => Response): Promise<Response> {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
   if (Number(request.headers.get("content-length") ?? 0) > BODY_BYTES) return fail(null, -32600, `Send at most ${BODY_MB} MB.`, 413);
   const raw = await request.text();
@@ -48,6 +48,7 @@ export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: str
   const params = isRecord(message.params) ? message.params : {};
   const token = pathKey && boardOf(pathKey) ? pathKey : bearer(request);
   const origin = new URL(request.url).origin;
+  const answer = (got: unknown) => (signIn && isRefusal(got) && (got.error.code === "key_revoked" || got.error.code === "board_gone") ? signIn() : rpc(id, { result: toolResult(got) }));
 
   if (message.method === "initialize") {
     const asked = typeof params.protocolVersion === "string" && VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS[0];
@@ -71,12 +72,12 @@ export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: str
   const args = isRecord(params.arguments) ? params.arguments : {};
   if (name === "wb_task_read" && typeof args.file === "string") {
     const got = await runTool(request, ctx, token, name, args, LIMITS.waitMost);
-    if (!isStoredFile(got)) return rpc(id, { result: toolResult(got) });
+    if (!isStoredFile(got)) return answer(got);
     if (got.type.startsWith("image/")) return rpc(id, { result: { content: [{ type: "image", data: base64(got.data), mimeType: got.type }], isError: false } });
     if (got.type === "application/pdf") return rpc(id, { result: toolResult({ name: got.name, type: got.type, size: got.size, now: `Fetch it over HTTP with your key: GET ${new URL(request.url).origin}/api/v1/tasks/${String(args.id)}/files/${args.file}` }) });
     return rpc(id, { result: { content: [{ type: "text", text: new TextDecoder().decode(got.data) }], isError: false } });
   }
-  if (name !== "wb_task_wait") return rpc(id, { result: toolResult(await runTool(request, ctx, token, name, args, LIMITS.waitMost)) });
+  if (name !== "wb_task_wait") return answer(await runTool(request, ctx, token, name, args, LIMITS.waitMost));
   return wait(request, ctx, id, token, args, params);
 }
 
