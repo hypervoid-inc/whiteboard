@@ -192,7 +192,8 @@ interface Op {
   run: (board: Board, me: Member, args: Args, spare: Spare) => unknown;
 }
 
-const NO_SPARE: Spare = { code: "", codeHash: "", join: "", joinHash: "", key: "", keyHash: "" };
+// WHY: frozen, and copied for each call, so a webhook, push device or cloud key set during one call can never ride into the next
+const NO_SPARE: Spare = Object.freeze({ code: "", codeHash: "", join: "", joinHash: "", key: "", keyHash: "" });
 // WHY: a mark a person picked for an agent is kept as "set:<app>" so the agent's own word, said again on every connect, never replaces it
 const markOf = (stored: string | null) => {
   const mark = stored?.startsWith("set:") ? stored.slice(4) : stored;
@@ -427,7 +428,7 @@ export class Board extends DurableObject<Env> {
 
   async call(token: string, op: string, input?: unknown): Promise<unknown> {
     const handler = OPS[op];
-    const [tokenHash, leaked, spare] = await Promise.all([hash(token), Promise.all((JSON.stringify(input ?? null).match(KEY_SHAPE) ?? []).map((key) => hash(key))), handler?.mints ? this.spare() : NO_SPARE]);
+    const [tokenHash, leaked, spare] = await Promise.all([hash(token), Promise.all((JSON.stringify(input ?? null).match(KEY_SHAPE) ?? []).map((key) => hash(key))), handler?.mints ? this.spare() : { ...NO_SPARE }]);
     const hook = op === "member_edit" ? await this.hookFor(input).catch(() => null) : undefined;
     if (hook === null) return refusal("unavailable", "Whiteboard can't keep a webhook's secret just now.", "Try again later.");
     if (hook) spare.hook = hook;
@@ -630,15 +631,22 @@ export class Board extends DurableObject<Env> {
         if (!task || task.holder !== member.id || task.state !== "working") return void this.exec("UPDATE runs SET ended_at = ? WHERE task = ?", at, run.task);
         if (ran.state === "done") {
           const result = ran.result ?? (ran.link ? `Finished: ${ran.link}` : `${member.name} finished its session.`);
-          this.exec("UPDATE tasks SET state = 'done', result = ?, version = version + 1, result_by = ?, result_at = ?, show = COALESCE(?, show), lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", result, member.id, at, ran.link ? JSON.stringify({ url: ran.link }) : null, at, at, task.id);
+          // WHY: a session's result is an agent's result like any other, so it waits for review where the board or its list asks, or while a required field is empty
+          const review = Boolean(this.meta()!.review) || Boolean(this.list(task.list).review) || this.missing(task).length > 0;
+          this.exec("UPDATE tasks SET state = ?, need = ?, result = ?, version = version + 1, result_by = ?, result_at = ?, show = COALESCE(?, show), why = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", review ? "needs-person" : "done", review ? "review" : null, result, member.id, at, ran.link ? JSON.stringify({ url: ran.link }) : null, at, review ? null : at, task.id);
           this.line(task.id, result, member.id, "result");
           this.exec("UPDATE runs SET ended_at = ? WHERE task = ?", at, task.id);
-          this.closed({ ...task, state: "done" });
+          if (review) this.notice(this.answerable(task), task, `${member.name} finished ${task.title}`, headline(result), [{ action: "approve", title: "Approve", answer: "approve", extra: { version: task.version + 1 } }]);
+          else this.closed({ ...task, state: "done" });
         } else if (ran.state === "failed") {
-          this.exec("UPDATE tasks SET state = 'failed', why = ?, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", ran.result ?? "The session failed.", at, at, task.id);
-          this.line(task.id, ran.result ?? "The session failed.", member.id, "result");
+          const why = ran.result ?? "The session failed.";
           this.exec("UPDATE runs SET ended_at = ? WHERE task = ?", at, task.id);
-          this.closed({ ...task, state: "failed" });
+          // WHY: a failed check sends the work back to be fixed, as it does when an agent settles it as failed
+          if (!(task.check_ && this.fix(task, this.memberOf(member.id), why))) {
+            this.exec("UPDATE tasks SET state = 'failed', why = ?, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", why, at, at, task.id);
+            this.line(task.id, why, member.id, "result");
+            this.closed({ ...task, state: "failed" });
+          }
         } else if (run.checks + 1 >= CHECKS_MOST) this.handBack(task.id, member, "ran out of time");
         else this.exec("UPDATE runs SET checks = checks + 1, next_at = ? WHERE task = ?", at + CHECK_MS, task.id);
       });
@@ -1180,6 +1188,13 @@ export class Board extends DurableObject<Env> {
     if (task.for_ && task.for_ !== PEOPLE && task.for_ !== me.id) refuse("not_allowed", `That task is for ${this.who(task.for_).name}.`, "Take another.");
     if (me.kind === "agent" && me.lists && !me.lists.includes(task.list) && task.for_ !== me.id) refuse("not_allowed", "That task is on a list you don't work on.", "Take one from your own lists.");
     if (!this.takeable(me, task, false)) refuse("not_allowed", `${this.who(task.added_by).name} added this and no person has OK'd it yet.`, "Take another. A person OKs it on the board.");
+    // WHY: starting on an offer takes it on, which only its own person or someone who manages its list decides, and an offer taken on is no longer cleared after its days
+    if (task.offer_at && !task.ok_by) {
+      if (!this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, takes on an offer.`, "Ask them on the board.");
+      this.exec("UPDATE tasks SET ok_by = ?, offer_at = NULL WHERE id = ?", me.id, task.id);
+      this.line(task.id, `${me.name} accepted ${this.who(task.added_by).name}'s offer`);
+      this.event("decided", task, task.added_by, `${me.name} took on your offer ${task.id} ${quote(task.title)}.`);
+    }
     const lease = me.kind === "agent" ? now + LEASE : null;
     this.exec("UPDATE tasks SET state = 'working', holder = ?, epoch = epoch + 1, lease_until = ?, updated_at = ? WHERE id = ?", me.id, lease, now, task.id);
     if (me.kind === "agent") this.#mind = true;
@@ -1551,12 +1566,13 @@ export class Board extends DurableObject<Env> {
     if (!id) return;
     const kids = this.all<{ state: Stored }>("SELECT state FROM tasks WHERE parent = ?", id).map((row) => row.state);
     const now = Date.now();
-    const all = kids.every(isClosed);
+    // WHY: a plan with no steps left has nothing finished, so it's open again rather than done, and what waits on it keeps waiting
+    const all = kids.length > 0 && kids.every(isClosed);
     // WHY: a plan with a failed step doesn't fail with it; it waits for a person to reopen the step or stop the plan
     const stuck = all && kids.includes("failed");
     const state: Stored = stuck ? "needs-person" : all ? (kids.every((one) => one === "done") ? "done" : "stopped") : kids.some((one) => one !== "open") ? "working" : "open";
     const before = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id);
-    if (!before || before.state === state) return;
+    if (!before || before.state === state || (!kids.length && isClosed(before.state))) return;
     this.exec("UPDATE tasks SET state = ?, need = ?, updated_at = ?, closed_at = ? WHERE id = ?", state, stuck ? "stuck" : null, now, all && !stuck ? now : null, id);
     this.#changed = true;
     if (state === "done") this.closed({ ...before, state });
@@ -1680,6 +1696,8 @@ export class Board extends DurableObject<Env> {
       else this.parent(task.parent);
     } else if (answer === "done") {
       if (isClosed(task.state) || kids) refuse("invalid", kids ? "A plan is done when its steps are." : `It's already ${task.state}.`, "Open the task again.");
+      // WHY: work waiting for review is finished only by approving it, so every approval names the person and the version they saw
+      if (task.need === "review") refuse("invalid", "It's waiting for review, so it's done once it's approved.", "Approve the version you looked at, or ask for changes.");
       this.complete(task, undefined);
       this.exec("UPDATE tasks SET state = 'done', need = NULL, ask = NULL, lease_until = NULL, result = COALESCE(?, result), version = version + ?, result_by = ?, result_at = ?, updated_at = ?, closed_at = ? WHERE id = ?", words ?? null, words ? 1 : 0, me.id, now, now, now, task.id);
       this.line(task.id, words ?? `${me.name} marked this done`, words ? me.id : null, words ? "result" : "line");
@@ -1731,10 +1749,14 @@ export class Board extends DurableObject<Env> {
   }
 
   // WHY: done is refused while a field the list requires is still empty, so a finished task always carries what its list needs
-  private complete(task: TaskDb, fieldsGiven: unknown) {
+  private missing(task: TaskDb, fieldsGiven?: unknown): ListField[] {
     const fields = JSON.parse(this.list(task.list).fields ?? "[]") as ListField[];
     const values = { ...(task.fields ? (JSON.parse(task.fields) as Args) : {}), ...(isRecord(fieldsGiven) ? fieldsGiven : {}) };
-    const missing = fields.filter((field) => field.required && (values[field.name] === undefined || values[field.name] === null || values[field.name] === ""));
+    return fields.filter((field) => field.required && (values[field.name] === undefined || values[field.name] === null || values[field.name] === ""));
+  }
+
+  private complete(task: TaskDb, fieldsGiven: unknown) {
+    const missing = this.missing(task, fieldsGiven);
     if (missing.length) refuse("invalid", `${missing.map((field) => field.name).join(" and ")} ${missing.length === 1 ? "is" : "are"} required before it's done.`, `Send fields with ${missing.map((field) => field.name).join(", ")}.`);
   }
 

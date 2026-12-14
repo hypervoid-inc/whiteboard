@@ -1,7 +1,8 @@
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { KEY_PREFIX, personToken, type BoardView, type TaskDetail } from "../src/shared/contract.ts";
+import { KEY_PREFIX, LIMITS, personToken, type BoardView, type TaskDetail } from "../src/shared/contract.ts";
+import { SERVICES } from "../src/worker/cloud.ts";
 import { boardId } from "../src/worker/ids.ts";
 
 type Said = Record<string, any>;
@@ -230,6 +231,16 @@ describe("what stays shut", () => {
   });
 });
 
+describe("outside secrets", () => {
+  it("needs a routine's own token, even right after a webhook was set for the same agent", async () => {
+    const { call, ines } = await board();
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    const builder = view.members.find((member) => member.name === "Builder")!.id;
+    expect(await call(ines, "member_edit", { id: builder, hook: "https://hook.test/in" })).toMatchObject({ ok: true, secret: expect.stringMatching(/^whsec_/) });
+    expect(await call(ines, "member_edit", { id: builder, hook: "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire" })).toMatchObject({ error: { code: "invalid" } });
+  });
+});
+
 describe("who sees and decides what", () => {
   it("hides a private list's tasks and their news from anyone it isn't shared with", async () => {
     const { call, builder, ines, agent } = await board();
@@ -254,6 +265,19 @@ describe("who sees and decides what", () => {
     await call(builder, "settle", { id: task.id, lease: taken.lease.epoch, state: "done", result: "Written", checked: "Read it" });
     expect(await call(kofi, "decide", { id: task.id, answer: "approve", version: 1 })).toMatchObject({ error: { code: "not_allowed" } });
     expect(await call(ines, "decide", { id: task.id, answer: "approve", version: 1 })).toMatchObject({ ok: true });
+  });
+
+  it("finishes work waiting for review only by approving it, so the approval names who and which version", async () => {
+    const { stub, call, builder, ines, id } = await board();
+    const { code } = await call(ines, "invite", { role: "do", days: 7 });
+    const kofi = personToken(id, ((await stub.invited(code, "Kofi")) as { secret: string }).secret);
+    const task = await call(ines, "add", { title: "Write the FAQ" });
+    const taken = await call(builder, "take", { id: task.id });
+    await call(builder, "settle", { id: task.id, lease: taken.lease.epoch, state: "done", result: "Written", checked: "Read it" });
+    expect(await call(kofi, "decide", { id: task.id, answer: "done" })).toHaveProperty("error");
+    expect(await call(ines, "decide", { id: task.id, answer: "done" })).toHaveProperty("error");
+    await call(ines, "decide", { id: task.id, answer: "approve", version: 1 });
+    expect(await call(ines, "read", { id: task.id })).toMatchObject({ task: { state: "done" }, approval: { by: { name: "Ines" }, version: 1 } });
   });
 
   it("frees what someone held on a list when they can no longer work on it", async () => {
@@ -316,6 +340,46 @@ describe("how work moves", () => {
     const view = (await call(ines, "view")) as unknown as BoardView;
     expect(view.tasks.find((task) => task.id === plan.id)!.state).toBe("stopped");
     expect(view.tasks.find((task) => task.id === after.id)!.state).toBe("blocked");
+  });
+
+  it("keeps a plan open, and what waits on it blocked, when its last step is removed", async () => {
+    const { call, ines } = await board();
+    const plan = await call(ines, "add", { title: "Launch", plan: [{ title: "Ship" }] });
+    const after = await call(ines, "add", { title: "Tell support", blocked_by: [plan.id] });
+    await call(ines, "remove", { id: plan.steps[0] });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    expect(view.tasks.find((task) => task.id === plan.id)!.state).toBe("open");
+    expect(view.tasks.find((task) => task.id === after.id)!.state).toBe("blocked");
+  });
+
+  it("sends a cloud agent's finished session to review, like any agent's result", async () => {
+    const cursor = SERVICES.cursor;
+    const real = { start: cursor.start, check: cursor.check };
+    cursor.start = async () => ({ run: { agent: "bc_1", run: "run_1" } });
+    cursor.check = async () => ({ state: "done", result: "Opened the pull request" });
+    try {
+      const { stub, call, ines } = await board();
+      const added = await call(ines, "cloud_add", { service: "cursor", name: "Cursor", key: "key_for_tests", origin: "https://whiteboard.test" });
+      const task = await call(ines, "add", { title: "Fix the login bug", for: added.id });
+      const started = () => runInDurableObject(stub, (_board, state) => state.storage.sql.exec("SELECT task FROM runs WHERE run IS NOT NULL").toArray().length > 0);
+      for (let tries = 0; tries < 50 && !(await started()); tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+      await runInDurableObject(stub, (_board, state) => void state.storage.sql.exec("UPDATE runs SET next_at = 0"));
+      await runDurableObjectAlarm(stub);
+      expect(await call(ines, "read", { id: task.id })).toMatchObject({ task: { state: "needs-person", need: "review" } });
+    } finally {
+      Object.assign(cursor, real);
+    }
+  });
+
+  it("keeps an offer a person starts on past the days an untouched offer lasts", async () => {
+    const { call, ines, agent } = await board();
+    const offerer = await agent("Offerer");
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    await call(ines, "member_edit", { id: view.members.find((member) => member.name === "Offerer")!.id, role: "view" });
+    const offer = await call(offerer, "add", { title: "Translate the FAQ" });
+    expect(await call(ines, "take", { id: offer.id })).toHaveProperty("lease");
+    vi.setSystemTime(Date.now() + (LIMITS.offerDays + 1) * 86_400_000);
+    expect(await call(ines, "read", { id: offer.id })).toMatchObject({ task: { state: "working" } });
   });
 
   it("keeps a re-sent plan's order, so a step still waits on the step it names once a person OKs it", async () => {
