@@ -82,6 +82,31 @@ export async function subscribePush(board: string, send: (subscription: PushSubs
     if (other.id === board || !was || was === endpoint) continue;
     if (await api("POST", "/push", { subscription: json }, personToken(other.id, other.secret)).then(() => true, () => false)) pushedAt(other.id, endpoint);
   }
+  await forWorker(known().filter((one) => pushedTo(one.id)).map((one) => ({ id: one.id, token: personToken(one.id, one.secret) })));
+}
+
+// WHY: the push service can change this device's address while no board is open, and the service worker can't read localStorage, so the boards that had notifications on, with this person's token for each, are kept where it can tell them the new address itself. They are kept no wider than the links already on this device
+function forWorker(boards: { id: string; token: string }[]): Promise<void> {
+  return new Promise((done) => {
+    try {
+      const open = indexedDB.open("whiteboard", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("push", { keyPath: "id" });
+      open.onerror = () => done();
+      open.onsuccess = () => {
+        const db = open.result;
+        const write = db.transaction("push", "readwrite");
+        const store = write.objectStore("push");
+        store.clear();
+        for (const board of boards) store.put(board);
+        write.oncomplete = write.onerror = write.onabort = () => {
+          db.close();
+          done();
+        };
+      };
+    } catch {
+      done();
+    }
+  });
 }
 
 // WHY: turning notifications off ends this device's subscription, so the push service refuses the board's pushes and nothing more arrives here
@@ -92,6 +117,7 @@ export async function turnOff(): Promise<void> {
   } catch {
     // a device that keeps nothing has nothing to clear
   }
+  await forWorker([]);
   const registration = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : undefined;
   await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }
