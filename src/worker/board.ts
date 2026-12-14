@@ -62,7 +62,9 @@ const steps: MigrationStep[] = [
     ),
   (sql) => void sql.exec("ALTER TABLE members ADD COLUMN push TEXT; CREATE TABLE notices (token_hash TEXT PRIMARY KEY, member TEXT NOT NULL, task TEXT NOT NULL, answer TEXT NOT NULL, extra TEXT, until INTEGER NOT NULL);"),
   (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN place TEXT;"),
-  (sql) => void sql.exec("CREATE TABLE frames (lane TEXT PRIMARY KEY, x INTEGER NOT NULL, y INTEGER NOT NULL);")
+  (sql) => void sql.exec("CREATE TABLE frames (lane TEXT PRIMARY KEY, x INTEGER NOT NULL, y INTEGER NOT NULL);"),
+  // WHY: when a routine's wake is skipped because its agent was still calling, when that was, so the alarm can wake it once it's quiet
+  (sql) => void sql.exec("ALTER TABLE members ADD COLUMN wake_at INTEGER;")
 ];
 
 // WHY: a socket can close between being listed and being written to; a failed notice must never fail the call that caused it
@@ -119,7 +121,7 @@ function fileName(given: unknown): string {
 type Stored = Exclude<State, "blocked">;
 
 type Meta = { board: string; title: string; created_at: number; opened_at: number | null; active_at: number; paused: number; review: number; claim_hash: string | null; task_seq: number };
-type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null; look: string | null; client: string | null; mark: string | null } & HookRow & { hook_ok_at: number | null; sponsor: string | null; cloud: string | null; push: string | null };
+type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null; look: string | null; client: string | null; mark: string | null } & HookRow & { hook_ok_at: number | null; sponsor: string | null; cloud: string | null; push: string | null; wake_at: number | null };
 type Member = Omit<MemberDb, "lists"> & { lists: string[] | null; levels?: Map<string, Level>; only?: string };
 type CloudDb = { service: CloudService; sealed: string | null; origin: string } & Omit<Kept, "key">;
 type RunDb = { task: string; member: string; token_hash: string; until: number; run: string | null; link: string | null; checks: number; next_at: number | null; ended_at: number | null; started_at: number };
@@ -228,6 +230,10 @@ export class Board extends DurableObject<Env> {
   #renewed = new Map<string, number>();
   #mind = false;
   #notices: Notice[] = [];
+  // WHY: pointers that mean work for an agent, so a routine, which starts a paid session, isn't fired for an approval, a stop or a pause
+  #wakes = new Set<string>();
+  // WHY: whoever is calling, so their own act never wakes their own webhook or routine
+  #caller: string | null = null;
   #hooks = new Hooks({
     board: () => this.meta()?.board ?? "",
     local: this.local,
@@ -242,6 +248,10 @@ export class Board extends DurableObject<Env> {
     awake: (member) => {
       const seen = this.one<{ seen_at: number | null }>("SELECT seen_at FROM members WHERE id = ?", member)?.seen_at;
       return this.ctx.getWebSockets(member).length > 0 || (seen != null && Date.now() - seen < LIVE_MS);
+    },
+    skipped: (member) => {
+      this.exec("UPDATE members SET wake_at = ? WHERE id = ?", Date.now(), member);
+      this.ctx.waitUntil(this.schedule());
     },
     brief: () => routineBrief(this.meta()?.board ?? "")
   });
@@ -276,6 +286,8 @@ export class Board extends DurableObject<Env> {
   private run<T>(work: () => T): T | Refusal {
     this.#changed = false;
     this.#pointers.clear();
+    this.#wakes.clear();
+    this.#caller = null;
     this.#whos.clear();
     this.#notices = [];
     try {
@@ -287,6 +299,7 @@ export class Board extends DurableObject<Env> {
       if (!(error instanceof Refused)) throw error;
       this.#changed = false;
       this.#pointers.clear();
+      this.#wakes.clear();
       this.#notices = [];
       if (error.after) {
         this.ctx.storage.transactionSync(error.after);
@@ -299,18 +312,19 @@ export class Board extends DurableObject<Env> {
   private flush() {
     if (this.#changed) for (const socket of this.ctx.getWebSockets("person")) send(socket, '{"type":"changed"}');
     if (!this.#pointers.size) return;
-    const targets = [...this.#pointers];
-    const reaches = (member: string, lists: string[] | null) => targets.some((target) => target === "*" || target === member || (target.startsWith("list:") && (!lists || lists.includes(target.slice(5)))));
+    // WHY: a list's pointer reaches only an agent that may work there, as its wait would read it, so a list it can't see never wakes it
+    const reaches = (targets: Set<string>, member: string) => [...targets].some((target) => target === "*" || target === member || (target.startsWith("list:") && this.hears(member, target.slice(5))));
     for (const socket of this.ctx.getWebSockets("agent")) {
       const held = socket.deserializeAttachment() as Socket;
-      if (reaches(held.member, held.lists)) send(socket, '{"type":"pointer"}');
+      if (reaches(this.#pointers, held.member)) send(socket, '{"type":"pointer"}');
     }
     if (this.#made) {
       const cursor = this.cursor();
-      for (const row of this.all<{ id: string; lists: string | null }>("SELECT id, lists FROM members WHERE kind = 'agent' AND status != 'removed' AND hook_url IS NOT NULL")) if (reaches(row.id, parse(row.lists))) this.#hooks.send(row.id, cursor);
+      for (const row of this.all<{ id: string; hook_url: string }>("SELECT id, hook_url FROM members WHERE kind = 'agent' AND status = 'active' AND hook_url IS NOT NULL")) if (row.id !== this.#caller && reaches(isRoutine(row.hook_url) ? this.#wakes : this.#pointers, row.id)) this.#hooks.send(row.id, cursor);
     }
     this.#changed = false;
     this.#pointers.clear();
+    this.#wakes.clear();
   }
 
   async create(input: { board: string; title: string; by: Kind; name?: string; look?: unknown; agent?: unknown }): Promise<{ secret: string; claim?: string } | Refusal> {
@@ -448,6 +462,7 @@ export class Board extends DurableObject<Env> {
     }
     const result = this.run(() => {
       const me = this.actor(tokenHash, op === "since" || op === "ping");
+      this.#caller = me.id;
       if (!handler) refuse("invalid", `There's no call named ${op}.`, "Read the guide at /skill.md.");
       if (me.only && !RUN_OPS.has(op)) refuse("not_allowed", "This key works only on the task it came with.", `Read, post in and settle ${me.only}.`);
       this.throttle(me, Boolean(handler.write));
@@ -457,6 +472,7 @@ export class Board extends DurableObject<Env> {
           for (const one of leaked) {
             const member = this.one<{ id: string }>("SELECT id FROM members WHERE token_hash = ? AND kind = 'agent'", one);
             if (member) this.drop(member.id);
+            this.exec("UPDATE runs SET until = 0 WHERE token_hash = ?", one);
           }
         });
       }
@@ -523,8 +539,9 @@ export class Board extends DurableObject<Env> {
   }
 
   async noticeAct(token: string): Promise<{ ok: true } | Refusal> {
+    if (!this.meta()) return refusal("board_gone", "This board was deleted.", "Stop.");
     const tokenHash = await hash(token);
-    return this.run(() => {
+    const done = this.run(() => {
       const row = this.one<{ member: string; task: string; answer: string; extra: string | null; until: number }>("SELECT * FROM notices WHERE token_hash = ?", tokenHash);
       if (!row) return refusal("not_allowed", "That button was already used.", "Open the task on the board.");
       this.exec("DELETE FROM notices WHERE member = ? AND task = ?", row.member, row.task);
@@ -534,6 +551,21 @@ export class Board extends DurableObject<Env> {
       this.decide(member, { id: row.task, answer: row.answer, ...(row.extra ? (JSON.parse(row.extra) as Args) : {}) });
       return { ok: true as const };
     });
+    this.runs();
+    return done;
+  }
+
+  // WHY: a routine's wake skipped while its agent was still calling is worth a session only if work still waits for it once it's quiet: a task given to it or ready for it, a mention it hasn't read, or a task handed back to it since it last called
+  private wakeQuiet(now: number) {
+    if (this.meta()?.paused) return;
+    for (const row of this.all<MemberDb>("SELECT * FROM members WHERE wake_at IS NOT NULL AND wake_at <= ?", now - LIVE_MS)) {
+      this.exec("UPDATE members SET wake_at = NULL WHERE id = ?", row.id);
+      const member: Member = { ...row, lists: parse(row.lists) };
+      if (row.status !== "active") continue;
+      const handed = this.one("SELECT 1 AS x FROM tasks WHERE holder = ? AND state = 'working' AND updated_at > ?", row.id, row.seen_at ?? 0);
+      const ready = () => this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'open'").some((task) => !this.kids(task.id) && this.takeable(member, task, this.blockers(task.id).length > 0));
+      if (this.pending(member) > 0 || handed || ready()) this.#hooks.send(row.id, this.cursor());
+    }
   }
 
   // WHY: a person adds a cloud agent once, with the vendor's key; it's sealed to that agent and never comes back to a browser
@@ -579,9 +611,15 @@ export class Board extends DurableObject<Env> {
       const resumed = task.state === "working";
       this.exec("UPDATE tasks SET state = 'working', holder = ?, epoch = epoch + ?, lease_until = ?, updated_at = ? WHERE id = ?", runMember, resumed ? 0 : 1, now + RUN_MS, now, task.id);
       this.exec("INSERT INTO runs (task, member, token_hash, until, started_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(task) DO UPDATE SET member = excluded.member, token_hash = excluded.token_hash, until = excluded.until, run = NULL, link = NULL, checks = 0, next_at = NULL, ended_at = NULL, started_at = excluded.started_at", task.id, runMember, tokenHash, now + RUN_MS, now);
-      const first = this.one<{ text: string; by: string }>("SELECT text, by FROM posts WHERE task = ? AND kind = 'post' AND by IS NOT NULL ORDER BY seq LIMIT 1", task.id);
+      // WHY: a fresh session gets the task's first words, and one resumed after a person asked for changes or answered gets what they said, so it starts on the right thing
+      const first = resumed
+        ? this.one<{ text: string; by: string; seq: number }>("SELECT text, by, seq FROM posts WHERE task = ? AND kind IN ('changes', 'answer') AND by IS NOT NULL ORDER BY seq DESC LIMIT 1", task.id)
+        : this.one<{ text: string; by: string; seq: number }>("SELECT text, by, seq FROM posts WHERE task = ? AND kind = 'post' AND by IS NOT NULL ORDER BY seq LIMIT 1", task.id);
+      const words = first && this.who(first.by).kind === "person" ? first.text : undefined;
+      // WHY: a fresh session has read the words in its brief, so its first post isn't refused for them; a resumed one reads the thread first, since more may have been said
+      if (!resumed && first && words) this.touch(this.memberOf(runMember), task, first.seq);
       const asker = this.who(task.owner ?? task.added_by);
-      return { task: { ...task, epoch: task.epoch + (resumed ? 0 : 1) }, asker: asker.name, words: first && this.who(first.by).kind === "person" ? first.text : undefined };
+      return { task: { ...task, epoch: task.epoch + (resumed ? 0 : 1) }, asker: asker.name, words };
     });
     if (isRefusal(started)) return;
     const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", runMember)!;
@@ -675,7 +713,10 @@ export class Board extends DurableObject<Env> {
     const deletion = meta.opened_at ? meta.active_at + LIMITS.idleDays * DAY : meta.created_at + LIMITS.unopenedDays * DAY;
     const quiet = this.one<{ at: number | null }>("SELECT MIN(updated_at) AS at FROM tasks t WHERE state = 'working' AND (nudged_at IS NULL OR nudged_at < updated_at) AND EXISTS (SELECT 1 FROM members m WHERE m.id = t.holder AND m.kind = 'agent')")?.at;
     const check = this.one<{ at: number | null }>("SELECT MIN(next_at) AS at FROM runs WHERE ended_at IS NULL")?.at;
-    return Math.max(now + 1000, Math.min(deletion, quiet ? quiet + QUIET_MS : deletion, check ?? deletion));
+    // WHY: a lapsed hold goes back to Up next on time even on a board nobody is calling, and a routine skipped while its agent was busy is looked at once the agent is quiet
+    const lapse = this.one<{ at: number | null }>("SELECT MIN(lease_until) AS at FROM tasks WHERE state = 'working' AND lease_until IS NOT NULL")?.at;
+    const wake = this.one<{ at: number | null }>("SELECT MIN(wake_at) AS at FROM members WHERE wake_at IS NOT NULL")?.at;
+    return Math.max(now + 1000, Math.min(deletion, quiet ? quiet + QUIET_MS : deletion, check ?? deletion, lapse ?? deletion, wake ? wake + LIVE_MS : deletion));
   }
 
   // WHY: an agent that holds a task and goes quiet for 2 hours is asked how it's going, once, in the task and on its wait, so a stuck task shows before anyone has to look
@@ -756,8 +797,11 @@ export class Board extends DurableObject<Env> {
     const now = Date.now();
     const unopened = !meta.opened_at && now - meta.created_at >= LIMITS.unopenedDays * DAY;
     if (unopened || now - meta.active_at >= LIMITS.idleDays * DAY) return this.erase();
+    if (!meta.paused) this.run(() => this.sweep(now));
     this.mind(now);
+    this.wakeQuiet(now);
     await this.checkRuns(now);
+    this.runs();
     await this.ctx.storage.setAlarm(this.nextAlarm(this.meta()!, Date.now()));
   }
 
@@ -806,6 +850,12 @@ export class Board extends DurableObject<Env> {
   private sweep(now: number) {
     for (const offer of this.all<{ id: string; added_by: string }>("SELECT id, added_by FROM tasks WHERE offer_at IS NOT NULL AND offer_at < ? AND ok_by IS NULL AND closed_at IS NULL", now - LIMITS.offerDays * DAY)) this.remove(this.memberOf(offer.added_by), { id: offer.id });
     for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'working' AND lease_until IS NOT NULL AND lease_until < ?", now)) {
+      const holder = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", task.holder);
+      // WHY: a cloud session that outlived its key is over, and its task goes back for anyone, or the board would start another paid session on it
+      if (holder?.cloud) {
+        this.handBack(task.id, holder, "ran out of time");
+        continue;
+      }
       this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
       this.line(task.id, `${this.who(task.holder).name} stopped responding, so this is back in Up next`);
       this.ready({ ...task, state: "open", holder: null });
@@ -882,7 +932,17 @@ export class Board extends DurableObject<Env> {
     this.exec("INSERT INTO events (at, task, kind, to_, list, text) VALUES (?, ?, ?, ?, ?, ?)", Date.now(), task?.id ?? null, kind, to, list, words);
     const seq = this.cursor();
     if (seq % 500 === 0) this.exec("DELETE FROM events WHERE seq <= ?", seq - KEPT_EVENTS);
-    this.#pointers.add(to ?? (list ? `list:${list}` : "*"));
+    const target = to ?? (list ? `list:${list}` : "*");
+    this.#pointers.add(target);
+    if (kind !== "approved" && kind !== "stopped" && !(kind === "board" && this.meta()?.paused)) this.#wakes.add(target);
+  }
+
+  // WHY: the test a wait makes for a list's news, so a pointer never wakes an agent for a list it can't work
+  private hears(id: string, list: string): boolean {
+    const row = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'active'", id);
+    if (!row) return false;
+    const member: Member = { ...row, lists: parse(row.lists) };
+    return atLevel(this.level(member, list), "do") && (!member.lists || member.lists.includes(list));
   }
 
   private ready(task: TaskDb) {
@@ -1486,9 +1546,11 @@ export class Board extends DurableObject<Env> {
     this.exec("UPDATE tasks SET next_step = NULL WHERE id = ?", task.id);
     if (how === "back") {
       const why = text(args, "why", LIMITS.post);
-      this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
+      // WHY: a cloud agent that hands a task back is done with it, or the board would start a new paid session on it at once
+      const given = me.cloud ? null : task.for_;
+      this.exec("UPDATE tasks SET state = 'open', holder = NULL, for_ = ?, lease_until = NULL, updated_at = ? WHERE id = ?", given, now, task.id);
       this.line(task.id, `${me.name} moved this back to Up next${why ? `: ${why}` : ""}`);
-      this.ready({ ...task, state: "open", holder: null });
+      this.ready({ ...task, state: "open", holder: null, for_: given });
       this.parent(task.parent);
       return { ok: true, now: "Open again for anyone allowed" };
     }
@@ -1624,6 +1686,7 @@ export class Board extends DurableObject<Env> {
       this.exec("UPDATE tasks SET state = ?, holder = ?, need = NULL, ask = NULL, lease_until = ?, updated_at = ? WHERE id = ?", holder ? "working" : "open", holder?.id ?? null, lease, now, task.id);
       if (holder) this.event(kind, task, holder.id, said);
       else this.ready({ ...task, state: "open", holder: null });
+      if (holder?.kind === "agent") this.#mind = true;
     };
     if (answer === "approve") {
       if (task.state !== "needs-person" || task.need !== "review") refuse("invalid", "Nothing here is waiting for approval.", "Open the task again.");
@@ -1667,7 +1730,8 @@ export class Board extends DurableObject<Env> {
       this.ready({ ...task, ok_by: me.id, offer_at: null });
     } else if (answer === "notnow") {
       if (!task.offer_at || task.ok_by) refuse("invalid", "Nothing here is an offer.", "Open the task again.");
-      this.event("decided", task, task.added_by, `${me.name} said not now to your offer ${quote(task.title)}.`);
+      // WHY: the offer is gone, so its news names it without a task to open
+      this.event("decided", null, task.added_by, `${me.name} said not now to your offer ${quote(task.title)}.`);
       this.remove(me, { id: task.id });
       return { ok: true };
     } else if (answer === "change") {
@@ -1713,10 +1777,12 @@ export class Board extends DurableObject<Env> {
       this.closed({ ...task, state: "done" });
     } else if (answer === "release") {
       if (task.state !== "working") refuse("invalid", "No one holds it.", "Open the task again.");
-      this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
+      // WHY: taking a task back from a cloud agent ends its session, and a task still given to it would start a new one at once
+      const given = holder?.cloud ? null : task.for_;
+      this.exec("UPDATE tasks SET state = 'open', holder = NULL, for_ = ?, lease_until = NULL, updated_at = ? WHERE id = ?", given, now, task.id);
       this.line(task.id, task.holder === me.id ? `${me.name} moved this back to Up next` : `${me.name} took this from ${this.who(task.holder).name} and moved it back to Up next`);
       if (task.holder && task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} took ${task.id} ${quote(task.title)} back. Stop work on it.`);
-      this.ready({ ...task, state: "open", holder: null });
+      this.ready({ ...task, state: "open", holder: null, for_: given });
       this.parent(task.parent);
     } else refuse("invalid", "answer takes approve, changes, answer, ok, stop, reopen, done, release, take, notnow, change or keep.", "Send one of those.");
     this.#changed = true;
@@ -1789,14 +1855,17 @@ export class Board extends DurableObject<Env> {
   private letGo(member: MemberDb, list: ListDb) {
     const now = { ...member, lists: parse(member.lists) } as Member;
     if (!atLevel(this.level(now, list.id), "do")) {
-      for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND list = ? AND state = 'working'", member.id, list.id)) {
-        this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", Date.now(), task.id);
-        this.line(task.id, `${member.name} can no longer work on ${list.name}, so this is back in Up next`);
-        if (member.kind === "agent") this.event("stopped", task, member.id, `You can no longer work on ${list.name}, so ${task.id} ${quote(task.title)} is open again. Stop work on it.`);
-        this.ready({ ...task, state: "open", holder: null });
-      }
+      for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND list = ? AND state = 'working'", member.id, list.id)) this.free(member, task, list.name);
     }
     if (!atLevel(this.level(now, list.id), "view")) this.exec("UPDATE tasks SET for_ = NULL WHERE for_ = ? AND list = ? AND closed_at IS NULL", member.id, list.id);
+  }
+
+  private free(member: MemberDb, task: TaskDb, where: string) {
+    this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", Date.now(), task.id);
+    this.line(task.id, `${member.name} can no longer work on ${where}, so this is back in Up next`);
+    if (member.kind === "agent") this.event("stopped", task, member.id, `You can no longer work on ${where}, so ${task.id} ${quote(task.title)} is open again. Stop work on it.`);
+    this.ready({ ...task, state: "open", holder: null });
+    this.parent(task.parent);
   }
 
   // WHY: a re-sent plan keeps its id and the steps someone has taken or finished, and replaces the rest
@@ -2087,6 +2156,13 @@ export class Board extends DurableObject<Env> {
     }
     // WHY: someone who can only view the board can view a list at most, whatever was set for them before
     if (args.role === "view" && me.role === "manage" && member.id !== me.id) this.exec("UPDATE grants SET level = 'view' WHERE member = ? AND level IN ('comment', 'do', 'manage')", member.id);
+    // WHY: an agent that may no longer work a task lets go of it, or it would hold it as long as it keeps calling
+    if (member.kind === "agent" && me.role === "manage" && ("role" in args || "lists" in args)) {
+      const now = this.memberOf(member.id);
+      for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND state = 'working'", member.id)) {
+        if (now.role === "view" || (now.lists && !now.lists.includes(task.list) && task.for_ !== member.id)) this.free(member, task, this.list(task.list).name);
+      }
+    }
     let made: string | undefined;
     if ("hook" in args && member.kind === "agent") {
       if (me.role !== "manage") refuse("not_allowed", "Only someone who manages this board can set an agent's webhook.", "Ask the board's owner.");
@@ -2109,7 +2185,14 @@ export class Board extends DurableObject<Env> {
   // WHY: MCP Events lets an agent set its own webhook from its client; the address must echo a challenge first, and the subscription runs out unless the client refreshes it
   async subscribe(token: string, input: { url: string; secret: unknown; ttlMs?: number | null; cursor?: string | null }): Promise<{ id: string; refreshBefore: string; cursor: string; truncated: boolean } | Refusal> {
     const tokenHash = await hash(token);
-    const me = this.run(() => this.actor(tokenHash, true));
+    // WHY: a subscription calls out to an address of the agent's choosing, so it takes the agent's own key, counts as a write, and never replaces a wake-up a person who manages the board set
+    const me = this.run(() => {
+      const who = this.actor(tokenHash, true);
+      if (who.only) refuse("not_allowed", "This key works only on the task it came with.", "Subscribe with your own key, not a session's.");
+      if (who.hook_url && !who.hook_sub) refuse("not_allowed", "A person who manages this board set how you're woken.", "Ask them to clear it in Share first, or keep it.");
+      this.throttle(who, true);
+      return who;
+    });
     if (isRefusal(me)) return me;
     const url = hookUrl(input.url, this.local);
     if (!url) return refusal("invalid", "A callback needs an https address on the public internet.", "Check the address and subscribe again.");
@@ -2226,6 +2309,7 @@ export class Board extends DurableObject<Env> {
     this.run(() => {
       const member = this.one<{ id: string }>("SELECT id FROM members WHERE token_hash = ? AND kind = 'agent'", keyHash);
       if (member) this.drop(member.id);
+      this.exec("UPDATE runs SET until = 0 WHERE token_hash = ?", keyHash);
     });
   }
 
@@ -2235,7 +2319,8 @@ export class Board extends DurableObject<Env> {
     if (given === null && args.since !== undefined && args.since !== null && args.since !== "") refuse("invalid", `since takes the since from your last answer, like evt_${this.cursor()}; ${quote(String(args.since))} isn't one.`, "Send since exactly as your last answer gave it.");
     // WHY: a since this board never gave (from another board, or made up) would hide every event until the board caught up with it
     if (given !== null && given > this.cursor()) refuse("invalid", `since evt_${given} is past this board's latest event, evt_${this.cursor()}, so it isn't one this board gave you.`, "Use the since this board gave you, or wait without since.");
-    const mine = (event: EventDb) => event.to_ === me.id || (event.to_ === null && (event.kind === "board" || (event.kind === "ready" && event.list !== null && atLevel(this.level(me, event.list), "do") && (!me.lists || me.lists.includes(event.list)))));
+    // WHY: a session's key is for its one task, so its waits carry that task's news and the board's pause, and nothing of other tasks
+    const mine = (event: EventDb) => (!me.only || event.task === me.only || event.kind === "board") && (event.to_ === me.id || (event.to_ === null && (event.kind === "board" || (event.kind === "ready" && event.list !== null && atLevel(this.level(me, event.list), "do") && (!me.lists || me.lists.includes(event.list))))));
     if (me.status === "pending") return { events: [], since: `evt_${given ?? this.cursor()}`, stop: false, waiting_for_allow: true };
     // WHY: an agent ends its loop on idle, so idle comes only when nothing it holds or is given can come back to it; tasks that wait on a person, or tasks for it that wait on others, are named instead
     const quiet = () => {

@@ -20,18 +20,36 @@ export interface WaitDeps {
   open: () => Promise<WebSocket | null>;
 }
 
-function heard(socket: WebSocket, ms: number, stop?: AbortSignal): Promise<"pointer" | "closed" | "timeout"> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve("timeout"), ms);
-    const done = (why: "pointer" | "closed" | "timeout") => {
-      clearTimeout(timer);
-      resolve(why);
-    };
-    socket.addEventListener("message", () => done("pointer"));
-    socket.addEventListener("close", () => done("closed"));
-    socket.addEventListener("error", () => done("closed"));
-    stop?.addEventListener("abort", () => done("timeout"));
-  });
+// WHY: a pointer can land while the wait is reading, so the socket's news is counted from the start and never missed between reads
+function listen(socket: WebSocket, stop?: AbortSignal) {
+  let rung = false;
+  let shut = false;
+  let wake: (() => void) | null = null;
+  const ring = () => wake?.();
+  socket.addEventListener("message", () => ((rung = true), ring()));
+  socket.addEventListener("close", () => ((shut = true), ring()));
+  socket.addEventListener("error", () => ((shut = true), ring()));
+  stop?.addEventListener("abort", ring);
+  return {
+    get shut() {
+      return shut;
+    },
+    // Resolves true on a pointer, false when the socket shut, the wait was stopped or time ran out
+    next(ms: number): Promise<boolean> {
+      if (rung || shut) return Promise.resolve(((rung = false), !shut));
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => done(), ms);
+        const done = () => {
+          clearTimeout(timer);
+          wake = null;
+          const got = rung && !shut;
+          rung = false;
+          resolve(got);
+        };
+        wake = done;
+      });
+    }
+  };
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -46,10 +64,17 @@ export async function waitFor(deps: WaitDeps, after: string | undefined, seconds
   const until = Date.now() + seconds * 1000;
   const socket = await deps.open().catch(() => null);
   if (socket) {
+    const heard = listen(socket, stop);
     try {
       const meanwhile = await deps.since(from);
       if (settled(meanwhile)) return meanwhile;
-      if ((await heard(socket, Math.max(0, until - Date.now()), stop)) !== "closed") return await deps.since(from);
+      // WHY: a pointer can be for news this wait doesn't carry (a list it can't work, a task it isn't on), so it keeps listening until there is news for it or time runs out
+      while (Date.now() < until) {
+        if (stop?.aborted || !(await heard.next(Math.max(0, until - Date.now())))) break;
+        const now = await deps.since(from);
+        if (settled(now)) return now;
+      }
+      if (!heard.shut) return await deps.since(from);
     } finally {
       try {
         socket.close(1000, "done");

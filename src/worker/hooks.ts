@@ -107,6 +107,7 @@ export interface HookHost {
   expired(member: string, url: string): void;
   later(work: Promise<unknown>): void;
   awake(member: string): boolean;
+  skipped(member: string): void;
   brief(): string;
 }
 
@@ -162,9 +163,9 @@ export class Hooks {
     this.host.result(member, row.hook_url, ok);
   }
 
-  // WHY: a routine starts a whole session, so it fires only for an agent that isn't already calling the board, and its brief names no task
+  // WHY: a routine starts a whole session, so it fires only for an agent that isn't already calling the board, and its brief names no task; a wake skipped for that is kept, so the board can fire it once the agent is quiet
   private async fire(member: string, url: string, sealed: string) {
-    if (this.host.awake(member)) return;
+    if (this.host.awake(member)) return this.host.skipped(member);
     const ok = await this.host
       .open(member, sealed)
       .then((token) =>

@@ -417,6 +417,29 @@ describe("cloud agents", () => {
     expect(settled.body).toMatchObject({ ok: true });
     expect((await http(`/api/v1/tasks/${given.body.id}`, { token: key })).status).toBe(401);
   });
+
+  it("starts no new session when a person takes the task back", async () => {
+    const { person } = await agentBoard();
+    const inbox = `cloud${Math.floor(Math.random() * 1e9)}`;
+    const added = await http("/api/v1/agents/cloud", { token: person, json: { service: "url", name: "Runner", url: `https://hook.test/${inbox}/brief` } });
+    const given = await http("/api/v1/tasks", { token: person, json: { title: "Draft the release notes", for: added.body.id } });
+    expect(await heardAt(inbox, 1)).toHaveLength(1);
+    expect((await http(`/api/v1/tasks/${given.body.id}/decide`, { token: person, json: { answer: "release" } })).body).toMatchObject({ ok: true });
+    expect(await heardAt(inbox, 1, 800)).toHaveLength(0);
+  });
+
+  it("shows a session's key nothing of other tasks while it waits", async () => {
+    const { person } = await agentBoard();
+    const inbox = `cloud${Math.floor(Math.random() * 1e9)}`;
+    const added = await http("/api/v1/agents/cloud", { token: person, json: { service: "url", name: "Runner", url: `https://hook.test/${inbox}/brief` } });
+    await http("/api/v1/tasks", { token: person, json: { title: "Draft the release notes", for: added.body.id } });
+    const [sent] = await heardAt(inbox, 1);
+    const key = /Bearer (wb_live_\S+)/.exec((JSON.parse(sent!.body) as { text: string }).text)![1]!;
+    await http("/api/v1/tasks", { token: person, json: { title: "Plan the acquisition" } });
+    const waited = await http("/api/v1/wait?since=evt_0&seconds=0", { token: key });
+    expect(waited.status).toBe(200);
+    expect(JSON.stringify(waited.body)).not.toContain("acquisition");
+  });
 });
 
 describe("signing in a chat app", () => {

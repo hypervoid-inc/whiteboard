@@ -231,6 +231,32 @@ describe("what stays shut", () => {
   });
 });
 
+describe("waking a routine", () => {
+  it("fires for new work, not for an approval, and once its agent is quiet after a wake that came while it was busy", async () => {
+    const { stub, call, ines, builder } = await board();
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    const id = view.members.find((member) => member.name === "Builder")!.id;
+    await call(ines, "member_edit", { id, hook: "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire", token: "routine-token-1" });
+    const fired = async () => (await runInDurableObject(stub, (_board, state) => state.storage.sql.exec<{ n: number }>("SELECT hook_fails AS n FROM members WHERE id = ?", id).toArray()[0]!.n)) as number;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+    const faq = await call(ines, "add", { title: "Write the FAQ", for: "Builder" });
+    const taken = await call(builder, "take", { id: faq.id });
+    await call(builder, "settle", { id: faq.id, lease: taken.lease.epoch, state: "done", result: "Written", checked: "Read it" });
+    vi.setSystemTime(Date.now() + 200_000);
+    await call(ines, "decide", { id: faq.id, answer: "approve", version: 1 });
+    await settle();
+    expect(await fired()).toBe(0);
+    await call(builder, "find", {});
+    await call(ines, "add", { title: "Write the changelog", for: "Builder" });
+    await settle();
+    expect(await fired()).toBe(0);
+    vi.setSystemTime(Date.now() + 200_000);
+    await runDurableObjectAlarm(stub);
+    await settle();
+    expect(await fired()).toBe(1);
+  });
+});
+
 describe("outside secrets", () => {
   it("needs a routine's own token, even right after a webhook was set for the same agent", async () => {
     const { call, ines } = await board();
