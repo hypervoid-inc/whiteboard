@@ -58,7 +58,12 @@ export function sentEvent(event: CaptureResult | null): CaptureResult | null {
   if (!event) return null;
   if (event.event === "$exception" && onlyNoise(event.properties.$exception_list)) return null;
   const { token, ...rest } = event.properties;
-  return { ...event, properties: { ...redacted(rest), ...(token === undefined ? {} : { token }), app: ANALYTICS_APP } };
+  // An event that can't be cleared isn't sent at all
+  try {
+    return { ...event, properties: { ...redacted(rest), ...(token === undefined ? {} : { token }), app: ANALYTICS_APP } };
+  } catch {
+    return null;
+  }
 }
 
 const early: unknown[] = [];
@@ -91,8 +96,7 @@ async function load() {
     import("posthog-js/dist/exception-autocapture"),
     import("posthog-js/dist/web-vitals-with-attribution"),
     import("posthog-js/dist/dead-clicks-autocapture"),
-    import("posthog-js/dist/tracing-headers"),
-    import("posthog-js/dist/logs")
+    import("posthog-js/dist/tracing-headers")
   ])
     .then(([module]) => module.posthog)
     .catch(() => null);

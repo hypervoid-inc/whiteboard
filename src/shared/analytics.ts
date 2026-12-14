@@ -27,13 +27,21 @@ export function redact(text: string): string {
   return out;
 }
 
+const SECRET_NAME = /^(code|secret|token|key|password)$/i;
+
 // Any value, with every secret in it replaced, keeping its shape
+// WHY: it walks the value rather than its JSON, since a pattern that ate a JSON escape beside a secret left the whole event unparsed and sent as it was; a property named like a secret is cleared whatever it holds
 export function redacted<T>(value: T): T {
-  try {
-    return JSON.parse(redact(JSON.stringify(value))) as T;
-  } catch {
-    return value;
-  }
+  return clear(value) as T;
+}
+
+function clear(value: unknown): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map(clear);
+  if (value === null || typeof value !== "object") return value;
+  const json: unknown = Reflect.get(value, "toJSON");
+  if (typeof json === "function") return clear(json.call(value));
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [redact(name), SECRET_NAME.test(name) && typeof item === "string" ? "[secret]" : clear(item)]));
 }
 
 // What the app tells PostHog on its own, beside pageviews, clicks, errors and recordings, which PostHog collects by itself

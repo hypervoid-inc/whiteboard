@@ -1,6 +1,6 @@
 import { env, waitUntil } from "cloudflare:workers";
 import { appOfUserAgent } from "../shared/agents.ts";
-import { ANALYTICS_APP, POSTHOG_INGEST_HOST, POSTHOG_KEY, redact } from "../shared/analytics.ts";
+import { ANALYTICS_APP, POSTHOG_INGEST_HOST, POSTHOG_KEY, PRODUCTION_HOST, redacted } from "../shared/analytics.ts";
 import { GUIDE_VERSION, KEY_PREFIX, boardOf, isRefusal } from "../shared/contract.ts";
 import type { Args } from "./input.ts";
 
@@ -15,7 +15,8 @@ const TRACE_PERSON = "x-posthog-distinct-id";
 const TRACE_SESSION = "x-posthog-session-id";
 const TRACE_ID = /^[\w-]{1,100}$/;
 
-const live = () => (env.ENVIRONMENT === "production" ? "production" : null);
+// WHY: only Construct's own site reports, as the app does; a copy someone else deploys from this repo sends nothing
+const live = (request: Request) => (env.ENVIRONMENT === "production" && new URL(request.url).hostname === PRODUCTION_HOST ? "production" : null);
 
 async function hashed(token: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
@@ -23,7 +24,7 @@ async function hashed(token: string): Promise<string> {
 }
 
 export function report(request: Request, token: string | null, events: readonly Said[], board?: string | null) {
-  const environment = live();
+  const environment = live(request);
   if (!environment || events.length === 0) return;
   waitUntil(send(request, token, events, environment, board ?? (token ? boardOf(token) : null)));
 }
@@ -63,7 +64,7 @@ async function send(request: Request, token: string | null, events: readonly Sai
     method: "POST",
     headers: { "Content-Type": "application/json" },
     // The project key is itself shaped like a token, so only the events are cleared of secrets
-    body: `{"api_key":${JSON.stringify(POSTHOG_KEY)},"batch":${redact(JSON.stringify(batch))}}`
+    body: JSON.stringify({ api_key: POSTHOG_KEY, batch: redacted(batch) })
   }).catch(() => null);
   if (!response?.ok) console.error(JSON.stringify({ event: "posthog_refused", status: response?.status ?? 0 }));
 }
@@ -136,7 +137,8 @@ export function toolCalled(request: Request, name: string, args: Args, result: u
       $mcp_server_version: String(GUIDE_VERSION),
       $mcp_duration_ms: Date.now() - started,
       $mcp_is_error: isRefusal(result),
-      ...(isRefusal(result) ? { $mcp_error_type: result.error.code, $mcp_error_message: result.error.message } : {}),
+      // A refusal's message can name lists, people and what the agent sent, so only its code goes
+      ...(isRefusal(result) ? { $mcp_error_type: result.error.code } : {}),
       $mcp_input_keys: Object.keys(args).sort(),
       ...(request.headers.get("mcp-protocol-version") ? { $mcp_protocol_version: request.headers.get("mcp-protocol-version") } : {}),
       ...(request.headers.get("user-agent") ? { $mcp_client_user_agent: request.headers.get("user-agent") } : {})

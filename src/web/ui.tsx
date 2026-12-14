@@ -421,6 +421,8 @@ export async function copyText(text: string): Promise<boolean> {
   const was = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const host = was?.closest("dialog[open]") ?? document.body;
   const area = document.createElement("textarea");
+  // What is copied is often a link or a key, so recordings leave it out
+  area.className = "ph-no-capture";
   area.value = text;
   area.readOnly = true;
   area.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none";

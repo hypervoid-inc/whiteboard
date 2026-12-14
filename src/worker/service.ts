@@ -155,7 +155,7 @@ export async function runTool(request: Request, ctx: ExecutionContext, token: st
   if (via === "mcp") said.push(toolCalled(request, name, args, got, started));
   const change = OPS[name] ? changed(OPS[name], args, got, started, via) : null;
   if (change) said.push(change);
-  if (name === "wb_feedback" && !isRefusal(got)) said.push({ event: "agent_feedback", properties: { kind: args.kind, tool: args.tool, note: args.note } });
+  if (name === "wb_feedback" && !isRefusal(got)) said.push({ event: "agent_feedback", properties: { kind: oneLine(args.kind, 20), tool: oneLine(args.tool, 60) || null, note: oneLine(args.note, LIMITS.feedback) } });
   report(request, token, said);
   return got;
 }

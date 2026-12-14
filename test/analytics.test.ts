@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { redact } from "../src/shared/analytics.ts";
+import { redact, redacted } from "../src/shared/analytics.ts";
 
 // What leaves for PostHog must never carry something that opens a board or lets someone in
 describe("analytics", () => {
@@ -21,5 +21,16 @@ describe("analytics", () => {
     }
     expect(redact("https://whiteboard.construct.computer/b/9fK2xQ7mAb#R4tPq8Lm2Zs5")).toBe("https://whiteboard.construct.computer/b/9fK2xQ7mAb#[secret]");
     expect(redact("Weeblet moved Write the FAQ section to Done")).toBe("Weeblet moved Write the FAQ section to Done");
+  });
+
+  it("clears every secret in a whole event, even one beside a quote or inside copied JSON", () => {
+    const event = redacted({
+      message: 'open "https://whiteboard.construct.computer/b/9fK2xQ7mAb#R4tPq8Lm2Zs5Vw9Xy3Bc6Df1Gh7Jk"',
+      nested: { list: ["wbp_9fK2xQ7mAb_8kPc15Ea52NEmmJPNTxEAtBJ6HwTfTyx"], copied: '{"secret":"c0de5ecret"}' },
+      secret: "anything"
+    });
+    const sent = JSON.stringify(event);
+    for (const secret of ["R4tPq8Lm2Zs5", "8kPc15Ea52NEmm", "c0de5ecret", "anything"]) expect(sent).not.toContain(secret);
+    expect(event.message).toBe('open "https://whiteboard.construct.computer/b/9fK2xQ7mAb#[secret]"');
   });
 });

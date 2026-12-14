@@ -342,7 +342,8 @@ function HookForm({ member, path, act, onDone }: { member: MemberRow; path: stri
     );
   return (
     <form
-      className="w-hook"
+      // A webhook's address can carry its own secret, as Slack's and Discord's do
+      className="w-hook ph-no-capture"
       onSubmit={(event) => {
         event.preventDefault();
         void act<{ secret?: string }>("PATCH", path, { hook: url.trim(), ...(routine ? { token: token.trim() } : {}) }).then((got) => {
