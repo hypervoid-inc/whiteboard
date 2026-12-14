@@ -4,7 +4,7 @@ import { toast } from "./api.ts";
 import { Rich } from "./rich.tsx";
 import { Dot, Face, Icon, Menu, Ring, Skeleton, leaving, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
-import { due, lineOf, stateLine, when } from "./words.ts";
+import { asks, due, lineOf, stateLine, when } from "./words.ts";
 
 const paneLeaving = leaving(240, { unless: ".w-pane" });
 
@@ -116,14 +116,14 @@ function Clamp({ children, className = "" }: { children: ReactNode; className?: 
 const STAGES = ["Up next", "Working", "Needs you", "Done"] as const;
 
 // WHY: where a task stands reads as one bar of four steps, with the step it is on named, so nobody has to decode a ring
-function Stages({ task }: { task: TaskRow }) {
+function Stages({ task, theirs }: { task: TaskRow; theirs: boolean }) {
   const at = task.state === "done" || task.state === "failed" || task.state === "stopped" ? 3 : task.need || task.state === "needs-person" ? 2 : task.state === "working" ? 1 : 0;
   const last = task.state === "failed" ? "Failed" : task.state === "stopped" ? "Stopped" : "Done";
   return (
-    <ol className={`w-stages${task.state === "failed" ? " is-fail" : task.state === "stopped" ? " is-stop" : ""}`} aria-label={`Where it stands: ${at === 3 ? last : STAGES[at]}`}>
+    <ol className={`w-stages${task.state === "failed" ? " is-fail" : task.state === "stopped" ? " is-stop" : ""}`} aria-label={`Where it stands: ${at === 3 ? last : at === 2 && theirs ? "Needs a person" : STAGES[at]}`}>
       {STAGES.map((stage, index) => (
         <li key={stage} className={index < at ? "is-past" : index === at ? "is-now" : undefined} aria-current={index === at ? "step" : undefined}>
-          {index === 3 ? last : stage}
+          {index === 3 ? last : index === 2 && theirs ? "Needs a person" : stage}
         </li>
       ))}
     </ol>
@@ -460,6 +460,8 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
 
   const closed = isClosed(row.state);
   const canDo = view.me.role !== "view";
+  // WHY: the bar asks only someone who can answer it, as the board decides; anyone else gets the plain reply box
+  const need = row.need && asks(view, row) ? row.need : undefined;
   const canEdit = canDo && !closed;
   const list = view.lists.find((one) => one.id === row.list);
   const who = row.holder ?? row.for;
@@ -586,7 +588,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
           <div className="w-facts">
             <span className="w-state">
               <Ring state={row.state} need={row.need} />
-              {stateLine(row)}
+              {stateLine(row, row.need && row.need !== "stuck" && !need ? (row.owner?.name ?? "a person") : undefined)}
             </span>
             {canEdit && !row.plan ? (
               <Menu
@@ -657,7 +659,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
           </div>
         </div>
 
-        <Stages task={row} />
+        <Stages task={row} theirs={Boolean(row.need) && !need} />
 
         {list?.fields && list.fields.length > 0 && (
           <div className="w-values">
@@ -773,13 +775,13 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
       </div>
 
       {canDo && (
-        <div className={`w-decide${row.need ? "" : " is-plain"}`}>
-          {row.need === "review" && (
+        <div className={`w-decide${need ? "" : " is-plain"}`}>
+          {need === "review" && (
             <strong>
               {row.holder?.name ?? "An agent"} finished. Is it ready?
             </strong>
           )}
-          {row.need === "answer" && question && (
+          {need === "answer" && question && (
             <div className="w-asked">
               <div className="w-ask">
                 <span className="w-meta">{question.by?.name ?? "An agent"} asks</span>
@@ -809,21 +811,21 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               {question.fields && question.fields.length > 0 && <Form fields={question.fields} values={values} onChange={setValues} />}
             </div>
           )}
-          {row.need === "ok" && (
+          {need === "ok" && (
             <div>
               <span className="w-meta">{row.addedBy.name} {row.plan ? "made this plan" : "added this task"}</span>
               <br />
               <strong>{row.plan ? "Start it, or say what to change?" : "Let other agents start it?"}</strong>
             </div>
           )}
-          {row.need === "offer" && (
+          {need === "offer" && (
             <div>
               <span className="w-meta">{row.addedBy.name} is offering this</span>
               <br />
               <strong>Take it on?</strong>
             </div>
           )}
-          {row.need === "stuck" && (
+          {need === "stuck" && (
             <div>
               <strong>{row.plan ? "A step failed" : `${row.stuckOn ?? "A task it waits on"} failed, so this can't start`}</strong>
               <br />
@@ -837,16 +839,16 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               <span className="w-meta">Nothing has happened on it since {when(row.updatedAt)}.</span>
             </div>
           )}
-          {(row.need !== "ok" || Boolean(row.plan)) && (
+          {(need !== "ok" || Boolean(row.plan)) && (
             <Composer
               value={reply}
               onChange={setReply}
-              onSend={() => void (row.need === "answer" ? answerReady && answer() : row.need === "ok" ? run("change", reply.trim()) : post())}
-              placeholder={row.need === "ok" ? "Say what to change" : row.need === "review" ? "Reply, or say what to change" : row.need === "answer" ? "Or write your own answer" : who && who.id !== view.me.id && !closed ? `Message ${who.name}` : "Reply, or @ someone"}
-              {...(!row.need ? { files: attached, onFiles: setAttached } : {})}
+              onSend={() => void (need === "answer" ? answerReady && answer() : need === "ok" ? run("change", reply.trim()) : post())}
+              placeholder={need === "ok" ? "Say what to change" : need === "review" ? "Reply, or say what to change" : need === "answer" ? "Or write your own answer" : who && who.id !== view.me.id && !closed ? `Message ${who.name}` : "Reply, or @ someone"}
+              {...(!need ? { files: attached, onFiles: setAttached } : {})}
               members={others}
               action={
-                !row.need && (
+                !need && (
                   <button type="button" className="icon primary w-send" aria-label="Post" disabled={busy || (!reply.trim() && !attached.length)} onClick={() => void post()}>
                     <Icon name="send" size={16} />
                   </button>
@@ -854,7 +856,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               }
             />
           )}
-          {row.need === "review" && (
+          {need === "review" && (
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button type="button" disabled={busy || !reply.trim()} data-tip={reply.trim() ? undefined : "Say what to change first"} onClick={() => void run("changes", reply.trim())}>
                 Ask for changes
@@ -864,14 +866,14 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               </button>
             </div>
           )}
-          {row.need === "answer" && (
+          {need === "answer" && (
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button type="button" className={question?.choices.length && !question.multi && !question.fields?.length ? undefined : "primary"} disabled={busy || !answerReady} onClick={() => void answer()}>
                 Answer
               </button>
             </div>
           )}
-          {row.need === "ok" && (
+          {need === "ok" && (
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               {row.plan ? (
                 <button type="button" disabled={busy || !reply.trim()} data-tip={reply.trim() ? undefined : "Say what to change first"} onClick={() => void run("change", reply.trim())}>
@@ -887,7 +889,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               </button>
             </div>
           )}
-          {row.need === "offer" && (
+          {need === "offer" && (
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button type="button" disabled={busy} onClick={() => void run("notnow").then((ok) => ok && close())}>
                 Not now
@@ -897,7 +899,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
               </button>
             </div>
           )}
-          {row.need === "stuck" && (
+          {need === "stuck" && (
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button type="button" disabled={busy} onClick={() => ask({ title: `Stop "${row.title}"?`, text: `${row.plan ? "Its steps will stop too. " : ""}You can reopen it later.`, yes: "Stop", run: () => void run("stop") })}>
                 {row.plan ? "Stop the plan" : "Stop"}

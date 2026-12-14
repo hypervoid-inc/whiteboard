@@ -1,6 +1,6 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
-import { LANE_KEY, LIMITS, PEOPLE, TINTS, needsPerson, personToken, type BoardView, type MemberRow, type Place, type Spot, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { LANE_KEY, LIMITS, PEOPLE, TINTS, personToken, type BoardView, type MemberRow, type Place, type Spot, type TaskDetail, type TaskRow } from "../shared/contract.ts";
 import { isSaved, known, markSaved, once, toast } from "./api.ts";
 import { Arrows, Cursors, NOTE, Pin, Tools, layout, nearest, useCanvas, useCarry, useMedia, type Frame, type Tool } from "./canvas.tsx";
 import { askToNotify, needing, notNow, notifyAsked, notifyOn, subscribePush } from "./notify.ts";
@@ -10,7 +10,7 @@ import { Setup, keepStage, setupStage, type Stage } from "./first-run.tsx";
 import { TaskPane, type Fetcher } from "./task.tsx";
 import { Dot, Face, Icon, Mark, Menu, Ring, Segmented, Sheet, SheetHead, copyFetched, copyText, leaving, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act, Live } from "./use-board.ts";
-import { actionOf, clock, due, groupOf, lineOf, listName, many, onList, when, type Group } from "./words.ts";
+import { actionOf, asks, clock, due, groupOf, lineOf, listName, many, onList, when, type Group } from "./words.ts";
 
 export interface BoardProps {
   view: BoardView;
@@ -364,9 +364,9 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const me = view.me.id;
   const shown = useMemo(() => {
     const words = query.trim().toLowerCase();
-    const theirs = (task: TaskRow, id: string) => task.holder?.id === id || task.for?.id === id || (id === me && needsPerson(task)) || Boolean(task.plan && tasks.some((kid) => kid.parent === task.id && kid.holder?.id === id));
+    const theirs = (task: TaskRow, id: string) => task.holder?.id === id || task.for?.id === id || (id === me && asks(view, task)) || Boolean(task.plan && tasks.some((kid) => kid.parent === task.id && kid.holder?.id === id));
     return tasks.filter((task) => onList(task) && (!tag || task.list === tag) && (!who || theirs(task, who)) && (!words || task.title.toLowerCase().includes(words)));
-  }, [tasks, tag, query, who, me]);
+  }, [tasks, tag, query, who, me, view]);
 
   // WHY: the board holds open work and what closed today, so a search also asks the server for older closed tasks
   const [searched, setSearched] = useState<{ words: string; tasks: TaskRow[] }>({ words: "", tasks: [] });
@@ -384,10 +384,10 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
 
   const groups = useMemo(() => {
     const out: Record<Group, TaskRow[]> = { needs: [], working: [], next: [], closed: [] };
-    for (const task of shown) out[groupOf(task)].push(task);
+    for (const task of shown) out[groupOf(task, view)].push(task);
     out.closed.sort((a, b) => (b.closedAt ?? 0) - (a.closedAt ?? 0));
     return out;
-  }, [shown]);
+  }, [shown, view]);
 
   const order = useMemo(() => [...groups.needs, ...groups.working, ...groups.next, ...(showClosed || mode === "columns" ? groups.closed : [])].map((task) => task.id), [groups, showClosed, mode]);
 
@@ -446,7 +446,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const lineFor = (member: MemberRow): string => {
     const held = tasks.filter((task) => !task.plan && task.holder?.id === member.id && task.state === "working");
     const todo = tasks.filter((task) => task.for?.id === member.id && task.state === "open").length;
-    const needs = member.id === view.me.id ? tasks.filter((task) => onList(task) && needsPerson(task)).length : 0;
+    const needs = member.id === view.me.id ? tasks.filter((task) => onList(task) && asks(view, task)).length : 0;
     const parts = [needs ? `${needs} need${needs === 1 ? "s" : ""} you` : "", held.length ? (held.length === 1 ? `Working on ${held[0]!.title}` : `Working on ${held[0]!.title}, and ${held.length - 1} more`) : "", todo ? `${todo} to do` : ""].filter(Boolean);
     return parts.join(", ") || (member.kind === "agent" && member.live ? "Ready for tasks" : "Nothing assigned");
   };
@@ -455,7 +455,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
     .map((member) => ({ member, line: lineFor(member) }));
   const picked = who ? crew.find((one) => one.member.id === who) : undefined;
   // WHY: lanes run in the order work moves, Up next to Done; by who or by list, they hold only open work, so dragging between them gives or moves it
-  const openShown = shown.filter((task) => groupOf(task) !== "closed");
+  const openShown = shown.filter((task) => groupOf(task, view) !== "closed");
   const laneList: { id: string; title: string; lead?: ReactNode; tasks: TaskRow[]; empty: string }[] =
     lanes === "who"
       ? [
@@ -783,7 +783,7 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
         ) : task.priority === "high" ? (
           <span className="w-when w-hide-phone">High</span>
         ) : null}
-        {action && canDo && rowAction(task, action)}
+        {action && asks(view, task) && rowAction(task, action)}
         {canDo && (
           <span className={`w-hovers${action ? " is-quiet" : ""}`}>
             {open && !task.plan && <Menu label={`Give "${task.title}" to`} className="icon ghost" align="right" tip="Give" items={giveItems(task)} button={<Icon name="give" size={16} />} />}
@@ -847,8 +847,8 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
   const dropOf = (task: TaskRow, lane: string): (() => unknown) | string | null => {
     if (lanes === "who") return task.plan ? "Give a plan's steps one at a time." : lane === ((task.holder ?? task.for)?.id ?? "anyone") ? null : () => act("PATCH", `/tasks/${task.id}`, { for: lane === "anyone" ? "" : lane });
     if (lanes === "list") return task.parent ? "A step stays on its plan's list." : lane === task.list ? null : () => act("PATCH", `/tasks/${task.id}`, { list: lane });
-    if (lane === groupOf(task)) return null;
-    if (groupOf(task) === "closed") return "Open it and choose Reopen first.";
+    if (lane === groupOf(task, view)) return null;
+    if (groupOf(task, view) === "closed") return "Open it and choose Reopen first.";
     if (task.need) return "This is waiting for you. Open it to see what it needs.";
     if (task.plan) return "A plan moves along as its steps do.";
     if (task.state === "blocked" && lane !== "next") return "This waits on another task, so it can't start yet.";
@@ -1255,8 +1255,10 @@ export function BoardScreen({ view, detail, selected, mode, secret, demo, act, r
               className="w-tag is-icon"
               items={[
                 { label: "Rename", run: () => setNaming("rename") },
-                ...(view.lists.find((list) => list.id === tag)?.level === "manage" ? [{ label: "Sharing and fields", run: () => setListSheet(tag) }] : []),
-                { label: "Review finished tasks", on: Boolean(view.lists.find((list) => list.id === tag)?.review), run: () => void act("PATCH", `/lists/${tag}`, { review: !view.lists.find((list) => list.id === tag)?.review }) },
+                // WHY: who sees a list, its fields and its review are for whoever manages it, as the board holds it
+                ...(view.lists.find((list) => list.id === tag)?.level === "manage"
+                  ? [{ label: "Sharing and fields", run: () => setListSheet(tag) }, { label: "Review finished tasks", on: Boolean(view.lists.find((list) => list.id === tag)?.review), run: () => void act("PATCH", `/lists/${tag}`, { review: !view.lists.find((list) => list.id === tag)?.review }) }]
+                  : []),
                 "line",
                 ...TINTS.map((tint) => ({ label: TINT_NAMES[tint], lead: <Dot tint={tint} />, on: view.lists.find((list) => list.id === tag)?.tint === tint, run: () => void act("PATCH", `/lists/${tag}`, { tint }) })),
                 ...(tag !== "general" && manage

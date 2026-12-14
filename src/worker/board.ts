@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, LANE_KEY, LIMITS, POINTER_SAID, STATE_LANES, isRefusal, PEOPLE, PEOPLE_WORDS, TINTS, UNNAMED, cut, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Data, type Decision, FIELD_TYPES, LEVELS, atLevel, type Level, type ListField, type AskField, type FieldType, type Kind, type ListRow, type Show, type MemberRow, type Need, type Place, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
+import { FILE_TYPES, KEY_PREFIX, KEY_SHAPE, LANE_KEY, LIMITS, POINTER_SAID, STATE_LANES, isRefusal, PEOPLE, PEOPLE_WORDS, TINTS, UNNAMED, cut, headline, typeOfName, type FileRef, isClosed, personToken, type BoardView, type Data, type Decision, FIELD_TYPES, LEVELS, atLevel, decidesTask, type Level, type ListField, type AskField, type FieldType, type Kind, type ListRow, type Show, type MemberRow, type Need, type Place, type Post, type PostKind, type Priority, type Refusal, type Role, type State, type TaskDetail, type TaskRow, type Tint, type Where, type Who } from "../shared/contract.ts";
 import { appOf, isMark } from "../shared/agents.ts";
 import { LOOK_TINTS, lookFor, randomLook, validLook, type Look } from "../shared/look.ts";
 import { hash, joinCode, memberId, secret, shortId, taskId } from "./ids.ts";
@@ -890,6 +890,8 @@ export class Board extends DurableObject<Env> {
     if (!this.okd(task) && task.for_ !== task.added_by) return;
     if (task.for_ === PEOPLE) return;
     if (task.for_) return this.event("given", task, task.for_, `${task.id} ${quote(task.title)} is yours to take.`);
+    // WHY: a private task shows only to those tied to it, so its title never goes out to the list
+    if (task.private_) return;
     this.event("ready", task, null, `${task.id} ${quote(task.title)} is ready to take.`, task.list);
   }
 
@@ -910,14 +912,15 @@ export class Board extends DurableObject<Env> {
     return this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE parent = ?", id)!.n;
   }
 
-  // WHY: a list without a grant follows the board role; a private list shows only to the people given it and the board's managers; a grant always wins
+  // WHY: a list without a grant follows the board role; a private list shows only to the people given it and the board's managers; a grant wins, except over a person who manages the board, who manages every list so no list can be closed to them
   private level(me: Member, list: string): Level {
     me.levels ??= new Map();
     const known = me.levels.get(list);
     if (known) return known;
-    const grant = this.one<{ level: Level }>("SELECT level FROM grants WHERE list = ? AND member = ?", list, me.id)?.level;
+    const boss = me.kind === "person" && me.role === "manage";
+    const grant = boss ? undefined : this.one<{ level: Level }>("SELECT level FROM grants WHERE list = ? AND member = ?", list, me.id)?.level;
     const row = this.one<{ private_: number }>("SELECT private_ FROM lists WHERE id = ?", list);
-    const level: Level = grant ?? (row?.private_ ? (me.kind === "person" && me.role === "manage" ? "manage" : "none") : me.role === "manage" ? "manage" : me.role === "do" ? "do" : "view");
+    const level: Level = boss ? "manage" : (grant ?? (row?.private_ ? "none" : me.role === "manage" ? "manage" : me.role === "do" ? "do" : "view"));
     me.levels.set(list, level);
     return level;
   }
@@ -933,21 +936,20 @@ export class Board extends DurableObject<Env> {
 
   private can(me: Member, task: TaskDb, least: Level, doing: string) {
     const tied = task.holder === me.id || task.for_ === me.id;
-    if (tied && atLevel(least, "do") && atLevel(this.level(me, task.list), "view")) return;
+    // WHY: whoever holds or is given a task may post on it and work it with view on its list; managing still takes the list's own level
+    if (tied && atLevel("do", least) && atLevel(this.level(me, task.list), "view")) return;
     if (!atLevel(this.level(me, task.list), least)) refuse("not_allowed", `You can't ${doing} on ${this.list(task.list).name}.`, "Ask someone who manages that list to share it with you.");
   }
 
   // WHY: only the task's own person, or someone who manages its list, approves, answers or OKs it
   private decides(me: Member, task: TaskDb): boolean {
-    if (me.kind !== "person") return false;
-    if (this.level(me, task.list) === "manage") return true;
-    if (task.owner) return task.owner === me.id;
-    return task.added_by === me.id || task.for_ === me.id;
+    return decidesTask(me, me.kind === "person" ? this.level(me, task.list) : undefined, { owner: task.owner, addedBy: task.added_by, for: task.for_ });
   }
 
+  // WHY: the same test take makes, so take with no id, ready flags and idle never count a task the caller would be refused
   private takeable(me: Member, task: TaskDb, blocked: boolean): boolean {
-    if (task.state !== "open" || blocked) return false;
-    if (task.for_ !== me.id && !atLevel(this.level(me, task.list), "do")) return false;
+    if (task.state !== "open" || blocked || !this.sees(me, task)) return false;
+    if (!atLevel(this.level(me, task.list), task.for_ === me.id ? "view" : "do")) return false;
     if (task.for_ === PEOPLE) return me.kind === "person";
     if (task.for_ && task.for_ !== me.id) return false;
     if (me.kind === "agent" && me.lists && !me.lists.includes(task.list) && task.for_ !== me.id) return false;
@@ -1026,7 +1028,8 @@ export class Board extends DurableObject<Env> {
   private list(name: string | undefined): ListDb {
     const lists = this.all<ListDb>("SELECT * FROM lists ORDER BY pos");
     const found = name ? (lists.find((row) => row.id === name) ?? lists.find((row) => row.name.toLowerCase() === name.toLowerCase())) : lists.find((row) => row.id === GENERAL);
-    if (!found) refuse("invalid", `This board has no list called ${quote(name ?? "")}.`, `Use one of: ${lists.map((row) => row.name).join(", ")}.`);
+    // WHY: a private list's name is shown only to those it's shared with, so a wrong name never lists it
+    if (!found) refuse("invalid", `This board has no list called ${quote(name ?? "")}.`, `Use one of: ${lists.filter((row) => !row.private_).map((row) => row.name).join(", ")}.`);
     return found;
   }
 
@@ -1060,7 +1063,9 @@ export class Board extends DurableObject<Env> {
     const tasks = this.all<TaskDb>("SELECT * FROM tasks WHERE closed_at IS NULL OR closed_at > ? ORDER BY n", since).filter((task) => this.sees(me, task));
     const live = new Set(this.ctx.getWebSockets().map((socket) => (socket.deserializeAttachment() as Socket).member));
     const members = this.all<MemberDb>("SELECT * FROM members WHERE status != 'removed' ORDER BY kind DESC, created_at").map((row) => this.memberRow(me, row, live));
-    const counts = new Map(this.all<{ list: string; n: number }>("SELECT list, COUNT(*) AS n FROM tasks WHERE closed_at IS NULL AND parent IS NULL GROUP BY list").map((row) => [row.list, row.n]));
+    // WHY: counted from what this caller sees, so a private task never shows up as a number
+    const counts = new Map<string, number>();
+    for (const task of tasks) if (!task.closed_at && !task.parent) counts.set(task.list, (counts.get(task.list) ?? 0) + 1);
     const lists: ListRow[] = this.all<ListDb>("SELECT * FROM lists ORDER BY pos")
       .map((row) => ({ row, level: this.level(me, row.id) }))
       .filter(({ row, level }) => atLevel(level, "view") || tasks.some((task) => task.list === row.id))
@@ -1082,8 +1087,9 @@ export class Board extends DurableObject<Env> {
     return { id: meta.board, title: meta.title, paused: Boolean(meta.paused), review: Boolean(meta.review), claimed: !meta.claim_hash, me: members.find((row) => row.id === me.id)!, members, lists, tasks: this.rows(me, tasks), closed, invites: me.role === "manage" ? this.one<{ n: number }>("SELECT COUNT(*) AS n FROM invites WHERE kind = 'person' AND used_by IS NULL AND expires_at > ?", Date.now())!.n : 0, cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}), ...(frames.length ? { frames: Object.fromEntries(frames.map((row) => [row.lane, { x: row.x, y: row.y }])) } : {}) };
   }
 
-  private names(): Record<string, string> {
-    return Object.fromEntries(this.all<ListDb>("SELECT * FROM lists").map((row) => [row.id, row.name]));
+  // WHY: the lists this caller sees, and those of the tasks it's being shown, so a private list's name reaches no one it isn't shared with
+  private names(me: Member, shown: { list: string }[]): Record<string, string> {
+    return Object.fromEntries(this.all<ListDb>("SELECT * FROM lists").filter((row) => atLevel(this.level(me, row.id), "view") || shown.some((task) => task.list === row.id)).map((row) => [row.id, row.name]));
   }
 
   private cursor(): number {
@@ -1119,7 +1125,7 @@ export class Board extends DurableObject<Env> {
       return states.length ? states.includes(row.state) : !isClosed(row.state);
     });
     const page = rows.slice(0, LIMITS.find);
-    return { tasks: page, ...(rows.length > page.length ? { next_page: String(page.at(-1)!.n) } : {}), lists: this.names(), cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}) };
+    return { tasks: page, ...(rows.length > page.length ? { next_page: String(page.at(-1)!.n) } : {}), lists: this.names(me, page), cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}) };
   }
 
   read(me: Member, args: Args): TaskDetail & { lists: Record<string, string>; waiting?: number; fields?: ListField[] } {
@@ -1149,7 +1155,7 @@ export class Board extends DurableObject<Env> {
       ...(task.approved_by ? { approval: { by: this.who(task.approved_by), version: task.approved_version ?? task.version, at: task.approved_at ?? task.updated_at } } : {}),
       posts: posts.map((post): Post => ({ id: `pst_${post.seq}`, ...(post.by ? { by: this.who(post.by) } : {}), kind: post.kind, text: post.text, at: post.at, ...(post.mentions ? { mentions: (JSON.parse(post.mentions) as string[]).map((id) => this.who(id)) } : {}), ...(files.get(post.seq) ? { files: files.get(post.seq)! } : {}), ...(post.data ? { data: JSON.parse(post.data) as Data } : {}) })),
       cursor: `pst_${last}`,
-      lists: this.names(),
+      lists: this.names(me, [task, ...children]),
       ...(this.list(task.list).fields ? { fields: JSON.parse(this.list(task.list).fields!) as ListField[] } : {}),
       ...(me.kind === "agent" ? { waiting: this.pending(me) } : {})
     };
@@ -1276,6 +1282,7 @@ export class Board extends DurableObject<Env> {
       if (!isRecord(step)) refuse("invalid", `Step ${index + 1} of the plan isn't an object.`, "Send each step as { title, for, done_when, blocked_by, text, due, priority, list }.");
       const own = typeof step.list === "string" && step.list.trim() ? this.listOrNew(me, text(step, "list", LIMITS.listName)) : list;
       if (me.kind === "agent" && me.lists && !me.lists.includes(own.id)) refuse("not_allowed", `Step ${index + 1} is on ${own.name}, which you don't work on.`, "Leave its list out, or use one of yours.");
+      if (!atLevel(this.level(me, own.id), "do")) refuse("not_allowed", `Step ${index + 1} is on ${own.name}, where you can't add tasks.`, "Leave its list out, or ask someone who manages that list to share it with you.");
       const kid = this.insert(me, step, own.id, parent);
       const said = text(step, "text", LIMITS.post);
       if (said) this.line(kid, said, me.id, "post");
@@ -1298,7 +1305,7 @@ export class Board extends DurableObject<Env> {
     const lists = this.all<ListDb>("SELECT * FROM lists ORDER BY pos");
     const found = lists.find((row) => row.id === name) ?? lists.find((row) => row.name.toLowerCase() === name.toLowerCase());
     if (found) return found;
-    if (lists.length >= LIMITS.lists) refuse("full", `This board has ${LIMITS.lists} lists, the most it holds.`, `Use one of: ${lists.map((row) => row.name).join(", ")}.`);
+    if (lists.length >= LIMITS.lists) refuse("full", `This board has ${LIMITS.lists} lists, the most it holds.`, `Use one of: ${lists.filter((row) => !row.private_).map((row) => row.name).join(", ")}.`);
     const made: ListDb = { id: shortId(), name: oneLine(name, LIMITS.listName), tint: TINTS[lists.length % TINTS.length]!, pos: (lists.at(-1)?.pos ?? 0) + 1, review: 0, private_: 0, fields: null };
     this.exec("INSERT INTO lists (id, name, tint, pos) VALUES (?, ?, ?, ?)", made.id, made.name, made.tint, made.pos);
     if (me.kind === "agent" && me.lists) {
@@ -1410,8 +1417,8 @@ export class Board extends DurableObject<Env> {
     for (const who of mentions) {
       if (who.id === PEOPLE) continue;
       const row = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'active'", who.id);
-      const lists = parse(row?.lists ?? null);
-      if (row?.kind === "agent" && lists && !lists.includes(task.list) && task.for_ !== row.id && task.holder !== row.id) refuse("not_allowed", `${who.name} can't see ${this.list(task.list).name}.`, "Mention someone who works on this list, or ask a person to give it the list.");
+      // WHY: a mention carries the task's title to whoever it names, so it reaches only someone who can read the task
+      if (row && !this.sees(this.memberOf(row.id), task)) refuse("not_allowed", `${who.name} can't see ${task.private_ ? "this task" : this.list(task.list).name}.`, "Mention someone who can see it, or ask someone who manages the list to share it.");
       if (me.kind !== "agent" || row?.kind !== "agent" || row.id === me.id) continue;
       if (chain.slice(0, -1).includes(row.id)) refuse("cycle", `${who.name} handed this to you, so answer it here rather than asking back.`, "Post your answer without the mention.");
       if (chain.length > LIMITS.handOffs) refuse("not_allowed", "This is already a hand-off of a hand-off.", "Answer it yourself in the task and say what you couldn't.");
@@ -1768,10 +1775,19 @@ export class Board extends DurableObject<Env> {
     const level = text(args, "level", 10, true)!;
     if (level !== "default" && !(LEVELS as readonly string[]).includes(level)) refuse("invalid", `level takes ${LEVELS.join(", ")} or default.`, "Send one of those.");
     if (member.id === me.id && level !== "manage" && level !== "default") refuse("invalid", "You can't lower your own access.", "Ask another manager.");
+    // WHY: a list's level works only up to what the board role allows, and a person who manages the board manages every list, so the sheet never shows a level that does nothing
+    if (member.kind === "person" && member.role === "manage" && level !== "manage" && level !== "default") refuse("invalid", `${member.name} manages this board, so they manage every list.`, "Change their role in Share first.");
+    if (member.role === "view" && level !== "default" && atLevel(level as Level, "comment")) refuse("invalid", `${member.name} can only view this board, so a list can let them view at most.`, "Change their role in Share first.");
     if (level === "default") this.exec("DELETE FROM grants WHERE list = ? AND member = ?", list.id, member.id);
     else this.exec("INSERT INTO grants (list, member, level) VALUES (?, ?, ?) ON CONFLICT(list, member) DO UPDATE SET level = excluded.level", list.id, member.id, level);
+    this.letGo(member, list);
+    this.#changed = true;
+    return { ok: true };
+  }
+
+  // WHY: someone who can no longer work a list lets go of what they held there, so it goes back to Up next, and what was given to someone who can no longer see it is given to no one
+  private letGo(member: MemberDb, list: ListDb) {
     const now = { ...member, lists: parse(member.lists) } as Member;
-    // WHY: someone who can no longer work a list lets go of what they held there, so it goes back to Up next
     if (!atLevel(this.level(now, list.id), "do")) {
       for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND list = ? AND state = 'working'", member.id, list.id)) {
         this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", Date.now(), task.id);
@@ -1781,8 +1797,6 @@ export class Board extends DurableObject<Env> {
       }
     }
     if (!atLevel(this.level(now, list.id), "view")) this.exec("UPDATE tasks SET for_ = NULL WHERE for_ = ? AND list = ? AND closed_at IS NULL", member.id, list.id);
-    this.#changed = true;
-    return { ok: true };
   }
 
   // WHY: a re-sent plan keeps its id and the steps someone has taken or finished, and replaces the rest
@@ -1812,7 +1826,11 @@ export class Board extends DurableObject<Env> {
     }
     const now = Date.now();
     if ("title" in args) this.exec("UPDATE tasks SET title = ? WHERE id = ?", oneLine(text(args, "title", LIMITS.title, true), LIMITS.title), task.id);
-    if ("list" in args) this.exec("UPDATE tasks SET list = ? WHERE id = ? OR parent = ?", this.list(text(args, "list", LIMITS.listName, true)).id, task.id, task.id);
+    if ("list" in args) {
+      const to = this.list(text(args, "list", LIMITS.listName, true));
+      if (!atLevel(this.level(me, to.id), "do")) refuse("not_allowed", `You can't move tasks to ${to.name}.`, "Ask someone who manages that list to share it with you.");
+      this.exec("UPDATE tasks SET list = ? WHERE id = ? OR parent = ?", to.id, task.id, task.id);
+    }
     if ("done_when" in args) this.exec("UPDATE tasks SET done_when = ? WHERE id = ?", text(args, "done_when", LIMITS.doneWhen) ?? null, task.id);
     if ("due" in args) {
       const due = text(args, "due", 10);
@@ -1873,7 +1891,9 @@ export class Board extends DurableObject<Env> {
 
   remove(me: Member, args: Args) {
     const task = this.task(me, args.id);
-    if (!task.offer_at && me.kind === "person") this.can(me, task, "do", "remove tasks");
+    // WHY: turning down an offer is the decision of whoever takes offers on; anything else needs do on its list
+    if (me.kind === "person" && task.offer_at && !this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, turns down an offer.`, "Ask them on the board.");
+    if (me.kind === "person" && !task.offer_at) this.can(me, task, "do", "remove tasks");
     const ids = [task.id, ...this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ?", task.id).map((row) => row.id)];
     for (const id of ids) {
       const one = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
@@ -1903,7 +1923,11 @@ export class Board extends DurableObject<Env> {
     const list = this.list(text(args, "id", LIMITS.listName, true));
     if (!atLevel(this.level(me, list.id), "do")) refuse("not_allowed", `You can't change ${list.name}.`, "Ask someone who manages it.");
     if (this.level(me, list.id) !== "manage" && ("private" in args || "fields" in args || "review" in args)) refuse("not_allowed", `Only someone who manages ${list.name} changes who sees it, its fields or its review.`, "Ask them.");
-    if ("private" in args) this.exec("UPDATE lists SET private_ = ? WHERE id = ?", flag(args, "private") ? 1 : 0, list.id);
+    if ("private" in args) {
+      this.exec("UPDATE lists SET private_ = ? WHERE id = ?", flag(args, "private") ? 1 : 0, list.id);
+      // WHY: closing a list closes it to everyone it isn't shared with, as lowering each of them one by one would
+      for (const member of this.all<MemberDb>("SELECT * FROM members WHERE status = 'active'")) this.letGo(member, list);
+    }
     if ("fields" in args) {
       const fields = fieldsOf(args.fields);
       this.exec("UPDATE lists SET fields = ? WHERE id = ?", fields.length ? JSON.stringify(fields) : null, list.id);
@@ -1959,7 +1983,8 @@ export class Board extends DurableObject<Env> {
       return { code: spare.join, minutes: LIMITS.joinMinutes };
     }
     const id = memberId("agent");
-    this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at) VALUES (?, 'agent', ?, 'do', 'active', ?, ?, 'chat', ?)", id, this.unique(plain(args.name, LIMITS.name) || "Agent"), spare.keyHash, lists, now);
+    this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at, sponsor) VALUES (?, 'agent', ?, 'do', 'active', ?, ?, 'chat', ?, ?)", id, this.unique(plain(args.name, LIMITS.name) || "Agent"), spare.keyHash, lists, now, me.id);
+    this.inherit(id, me);
     this.dress();
     this.#changed = true;
     return { key: spare.key, id };
@@ -1976,6 +2001,7 @@ export class Board extends DurableObject<Env> {
     const now = Date.now();
     const id = memberId("agent");
     this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at, sponsor) VALUES (?, 'agent', ?, 'do', 'active', NULL, ?, 'chat', ?, ?)", id, this.unique(plain(client, LIMITS.name) || "Agent"), this.scope(args), now, me.id);
+    this.inherit(id, me);
     this.dress();
     this.identify(id, client);
     this.exec("DELETE FROM oauth WHERE until < ?", now);
@@ -2012,6 +2038,11 @@ export class Board extends DurableObject<Env> {
     return { key: spare.key, id: member.id };
   }
 
+  // WHY: an agent works only where the person who let it in may, so a list closed to them stays closed to their agent; a manager can open more for it later
+  private inherit(agent: string, from: Member) {
+    this.exec("INSERT INTO grants (list, member, level) SELECT list, ?, level FROM grants WHERE member = ? AND level IN ('none', 'view', 'comment') ON CONFLICT(list, member) DO UPDATE SET level = excluded.level", agent, from.id);
+  }
+
   joinAnswer(me: Member, args: Args) {
     const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'pending'", args.id);
     if (!member) refuse("not_found", "That request is gone.", "Open Connect an agent again.");
@@ -2022,6 +2053,7 @@ export class Board extends DurableObject<Env> {
     }
     const name = plain(args.name, LIMITS.name);
     this.exec("UPDATE members SET status = 'active', name = ?, sponsor = ? WHERE id = ?", name && name !== member.name ? this.unique(name) : member.name, me.id, member.id);
+    this.inherit(member.id, me);
     this.event("allowed", null, member.id, `${me.name} allowed you on ${quote(this.meta()!.title)}. Find your work with wb_tasks_find { "mine": true } and { "ready": true }.`);
     this.#changed = true;
     return { ok: true };
@@ -2053,6 +2085,8 @@ export class Board extends DurableObject<Env> {
       this.exec("UPDATE members SET role = ? WHERE id = ?", args.role, member.id);
       if (args.role !== "manage") this.exec("DELETE FROM invites WHERE created_by = ? AND used_by IS NULL AND kind = 'person'", member.id);
     }
+    // WHY: someone who can only view the board can view a list at most, whatever was set for them before
+    if (args.role === "view" && me.role === "manage" && member.id !== me.id) this.exec("UPDATE grants SET level = 'view' WHERE member = ? AND level IN ('comment', 'do', 'manage')", member.id);
     let made: string | undefined;
     if ("hook" in args && member.kind === "agent") {
       if (me.role !== "manage") refuse("not_allowed", "Only someone who manages this board can set an agent's webhook.", "Ask the board's owner.");

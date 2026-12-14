@@ -280,6 +280,61 @@ describe("who sees and decides what", () => {
     expect(await call(ines, "read", { id: task.id })).toMatchObject({ task: { state: "done" }, approval: { by: { name: "Ines" }, version: 1 } });
   });
 
+  it("never stalls take on a task given to an agent on a list closed to it", async () => {
+    const { call, ines, agent } = await board();
+    const scout = await agent("Scout");
+    const payroll = await call(ines, "list_add", { name: "Payroll" });
+    const given = await call(ines, "add", { title: "Run payroll", list: "Payroll", for: "Scout" });
+    await call(ines, "list_edit", { id: payroll.id, private: true });
+    await call(ines, "add", { title: "Pay the contractors", list: "Payroll", for: "Scout" });
+    const open = await call(ines, "add", { title: "Write the FAQ" });
+    expect(await call(scout, "take", {})).toMatchObject({ id: open.id });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    expect(view.tasks.find((task) => task.id === given.id)!.for).toBeUndefined();
+  });
+
+  it("keeps an agent a person lets in to the lists that person may work on", async () => {
+    const { stub, call, ines, id } = await board();
+    const site = await call(ines, "list_add", { name: "Site" });
+    const { code } = await call(ines, "invite", { role: "do", days: 7 });
+    const teammate = personToken(id, ((await stub.invited(code, "Teammate")) as { secret: string }).secret);
+    const members = ((await call(ines, "view")) as unknown as BoardView).members;
+    await call(ines, "list_share", { id: site.id, member: members.find((member) => member.name === "Teammate")!.id, level: "none" });
+    const task = await call(ines, "add", { title: "Redesign the header", list: "Site" });
+    const chat = await call(teammate, "connect", { where: "chat", name: "Helper" });
+    const joining = await call(teammate, "connect", { where: "terminal" });
+    const joined = (await stub.join(joining.code, "Runner")) as { key: string };
+    const pending = ((await call(teammate, "view")) as unknown as BoardView).members.find((member) => member.name === "Runner")!;
+    await call(teammate, "join_answer", { id: pending.id, allow: true });
+    for (const key of [chat.key, joined.key]) {
+      expect(await call(key, "read", { id: task.id })).toMatchObject({ error: { code: "not_found" } });
+      expect(await call(key, "add", { title: "Sneak in", list: "Site" })).toHaveProperty("error");
+    }
+  });
+
+  it("lets the board's managers manage every list, whatever a list's own manager sets", async () => {
+    const { stub, call, ines, id } = await board();
+    const site = await call(ines, "list_add", { name: "Site" });
+    const { code } = await call(ines, "invite", { role: "do", days: 7 });
+    const teammate = personToken(id, ((await stub.invited(code, "Teammate")) as { secret: string }).secret);
+    const members = ((await call(ines, "view")) as unknown as BoardView).members;
+    const teammateId = members.find((member) => member.name === "Teammate")!.id;
+    await call(ines, "list_share", { id: site.id, member: teammateId, level: "manage" });
+    await call(teammate, "list_edit", { id: site.id, private: true });
+    await call(teammate, "list_share", { id: site.id, member: members.find((member) => member.name === "Ines")!.id, level: "none" });
+    expect(await call(ines, "list_share", { id: site.id, member: teammateId, level: "default" })).toMatchObject({ ok: true });
+  });
+
+  it("never tells other agents a private task is ready", async () => {
+    const { call, ines, agent } = await board();
+    const scout = await agent("Scout");
+    const task = await call(ines, "add", { title: "Book the venue" });
+    await call(ines, "edit", { id: task.id, private: true });
+    const cursor = (await call(scout, "since", {})).since;
+    await call(ines, "edit", { id: task.id, title: "Plan the surprise party" });
+    expect(JSON.stringify(await call(scout, "since", { since: cursor }))).not.toContain("surprise");
+  });
+
   it("frees what someone held on a list when they can no longer work on it", async () => {
     const { call, builder, ines } = await board();
     const made = await call(ines, "list_add", { name: "Site" });

@@ -100,6 +100,14 @@ export interface ListField {
   required?: true;
 }
 export type Kind = "person" | "agent";
+
+// WHY: one rule, read by the board and the app, so the buttons people see match what the board allows: only the task's own person, or someone who manages its list, approves, answers, OKs or takes on an offer
+export function decidesTask(me: { id: string; kind: Kind }, level: Level | undefined, task: { owner?: string | null | undefined; addedBy: string; for?: string | null | undefined }): boolean {
+  if (me.kind !== "person") return false;
+  if (level === "manage") return true;
+  if (task.owner) return task.owner === me.id;
+  return task.addedBy === me.id || task.for === me.id;
+}
 export type Where = "terminal" | "chat" | "server" | "cloud";
 export type Priority = "high" | "low";
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { MarkId } from "../shared/agents.ts";
-import { FIELD_TYPES, LEVELS, LIMITS, ROUTINE_URL, type BoardView, type FieldType, type Level, type ListField, type ListRow, type MemberRow, type Role, type Where } from "../shared/contract.ts";
+import { FIELD_TYPES, LEVELS, LIMITS, atLevel, ROUTINE_URL, type BoardView, type FieldType, type Level, type ListField, type ListRow, type MemberRow, type Role, type Where } from "../shared/contract.ts";
 import { constructLink, joinMessage } from "../shared/guide.ts";
 import { Face, Icon, LookPicker, Menu, Popover, Segmented, Sheet, SheetHead, Swap, composing, useCopied, type Asking, type MenuItem } from "./ui.tsx";
 import type { Act } from "./use-board.ts";
@@ -469,15 +469,17 @@ export function ListSheet({ view, list, act, onClose }: { view: BoardView; list:
         {view.members
           .filter((member) => member.status === "active")
           .map((member) => {
-            const level = grants.get(member.id) ?? base(member);
+            // WHY: someone who manages the board manages every list, and someone who can only view the board views a list at most, as the board holds it
+            const boss = member.kind === "person" && member.role === "manage";
+            const level = boss ? "manage" : (grants.get(member.id) ?? base(member));
             return (
               <div className="w-row" key={member.id}>
                 <Face who={member} size="lg" tip={false} />
                 <span className="w-t">
                   <strong>{member.you ? `${member.name}, you` : member.name}</strong>
-                  <span>{grants.has(member.id) ? "Set for this list" : "Same as on the board"}</span>
+                  <span>{grants.has(member.id) && !boss ? "Set for this list" : "Same as on the board"}</span>
                 </span>
-                {!member.you && (
+                {!member.you && !boss && (
                   <Menu
                     label={`What ${member.name} can do on ${list.name}`}
                     className="small"
@@ -485,7 +487,7 @@ export function ListSheet({ view, list, act, onClose }: { view: BoardView; list:
                     items={[
                       { label: `Same as on the board (${LEVEL_NAMES[base(member)].toLowerCase()})`, on: !grants.has(member.id), run: () => void act("POST", `/lists/${list.id}/share`, { member: member.id, level: "default" }) },
                       "line",
-                      ...LEVELS.map((one) => ({ label: LEVEL_NAMES[one], on: grants.get(member.id) === one, run: () => void act("POST", `/lists/${list.id}/share`, { member: member.id, level: one }) }))
+                      ...LEVELS.filter((one) => member.role !== "view" || !atLevel(one, "comment")).map((one) => ({ label: LEVEL_NAMES[one], on: grants.get(member.id) === one, run: () => void act("POST", `/lists/${list.id}/share`, { member: member.id, level: one }) }))
                     ]}
                     button={
                       <>

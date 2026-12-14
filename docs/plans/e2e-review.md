@@ -38,7 +38,7 @@ Severity in this file: **P0** breaks work or safety for everyone now. **P1** wil
 
 ## Decisions for the founder
 
-Each has a recommendation. Batches 1 to 3 don't wait on any of them, except where marked. **Decided 14 December 2026: the founder took every recommendation below, D1 to D7.** Batches 1 to 3 are built (see STATE.md).
+Each has a recommendation. Batches 1 to 3 don't wait on any of them, except where marked. **Decided 14 December 2026: the founder took every recommendation below, D1 to D7.** Batches 1 to 4 are built (see STATE.md).
 
 ### D1. The Vercel Board adapter (`/api/board`)
 

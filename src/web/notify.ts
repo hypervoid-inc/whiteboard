@@ -1,14 +1,13 @@
 import { useEffect, useRef } from "react";
 import type { BoardView, TaskRow } from "../shared/contract.ts";
-import { groupOf, onList } from "./words.ts";
+import { asks, onList } from "./words.ts";
 
 const PREF = "wb:notify";
 const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="14" fill="#8fb6e3"/><circle cx="15.3" cy="16.5" r="7.2" fill="#1c1917"/><rect x="25.5" y="9.75" width="13.5" height="13.5" rx="1" fill="#1c1917"/><path d="M12.6 30L18.6 38.4L24 31.8L29.4 38.4L35.4 30" fill="none" stroke="#1c1917" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>DOT</svg>`;
 const DOT = '<circle cx="39" cy="9" r="9" fill="#fffefa"/><circle cx="39" cy="9" r="7" fill="#d4570f"/>';
 
 export function needing(view: BoardView): TaskRow[] {
-  if (view.me.role === "view") return [];
-  return view.tasks.filter((task) => groupOf(task) === "needs" && onList(task));
+  return view.tasks.filter((task) => asks(view, task) && onList(task));
 }
 
 export const notifyOn = () => {

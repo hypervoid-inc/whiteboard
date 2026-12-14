@@ -1,4 +1,4 @@
-import { LIMITS, PEOPLE, isClosed, needsPerson, type BoardView, type MemberRow, type TaskRow } from "../shared/contract.ts";
+import { LIMITS, PEOPLE, atLevel, decidesTask, isClosed, needsPerson, type BoardView, type MemberRow, type TaskRow } from "../shared/contract.ts";
 
 const DAY = 86_400_000;
 
@@ -25,10 +25,19 @@ export type Group = "needs" | "working" | "next" | "closed";
 // WHY: a plan step lives inside its task's row, unless a person has to act on it, so it rises to the list where they will see it
 export const onList = (task: TaskRow) => !task.parent || needsPerson(task);
 
-export function groupOf(task: TaskRow): Group {
+// WHY: a task waiting on a person asks only someone who can answer it: approving, answering, OKing and taking on an offer are for its own person or someone who manages its list, as the board decides; the rest is for anyone who works that list
+export function asks(view: BoardView, task: TaskRow): boolean {
+  if (!needsPerson(task) || view.me.role === "view") return false;
+  const level = view.lists.find((list) => list.id === task.list)?.level;
+  if (task.need === "review" || task.need === "answer" || task.need === "ok" || task.need === "offer") return decidesTask(view.me, level, { owner: task.owner?.id, addedBy: task.addedBy.id, for: task.for?.id });
+  return atLevel(level ?? "none", "do");
+}
+
+// WHY: with the board in hand, what waits on someone else sits with the work in progress instead of under Needs you
+export function groupOf(task: TaskRow, view?: BoardView): Group {
   if (isClosed(task.state)) return "closed";
-  if (needsPerson(task)) return "needs";
-  return task.state === "working" ? "working" : "next";
+  if (needsPerson(task) && (!view || asks(view, task))) return "needs";
+  return task.state === "working" || task.state === "needs-person" ? "working" : "next";
 }
 
 export const listName = (view: BoardView, id: string) => view.lists.find((list) => list.id === id)?.name ?? "General";
@@ -69,11 +78,12 @@ function phrase(task: TaskRow, view: BoardView): string {
   return view.lists.length > 1 ? `Anyone who works on ${listName(view, task.list)} can pick this up` : "Anyone can pick this up";
 }
 
-export function stateLine(task: TaskRow): string {
-  if (task.need === "review") return "Needs your review";
-  if (task.need === "answer") return "Needs your answer";
-  if (task.need === "ok") return task.plan ? "Waiting for you to start it" : "Needs your OK";
-  if (task.need === "offer") return "Offered to you";
+// WHY: when someone else decides, the line names them instead of saying "you"
+export function stateLine(task: TaskRow, decider?: string): string {
+  if (task.need === "review") return decider ? `Waiting for ${decider}'s review` : "Needs your review";
+  if (task.need === "answer") return decider ? `Waiting for ${decider}'s answer` : "Needs your answer";
+  if (task.need === "ok") return task.plan ? `Waiting for ${decider ?? "you"} to start it` : decider ? `Waiting for ${decider}'s OK` : "Needs your OK";
+  if (task.need === "offer") return `Offered to ${decider ?? "you"}`;
   if (task.need === "stuck") return task.plan ? "A step failed" : "Can't start";
   if (task.plan) return task.state === "done" ? "Plan, done" : `Plan, ${task.plan.done} of ${task.plan.total} done`;
   if (task.state === "working") return "Working";
