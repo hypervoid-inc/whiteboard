@@ -61,7 +61,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_tasks_find",
     title: "Find tasks",
-    description: `Find tasks you can see, ${LIMITS.find} at a time: given to you (mine), mentioning you (mentions), ready for you to take (ready), on a list, in a state, or with words in the title. mine, mentions and ready add up, so send all three for everything that's for you. The answer's since is the cursor for wb_task_wait. If it has next_page, send that as page for the next ${LIMITS.find}. The first page also names the lists you can see, with their fields, and the board's members.`,
+    description: `Find tasks you can see, ${LIMITS.find} at a time: given to you (mine), mentioning you (mentions), ready for you to take (ready), on a list, in a state, or with words in the title. mine, mentions and ready add up, so send all three for everything that's for you. The answer's since is the cursor for wb_task_wait. If it has next_page, send that as page for the next ${LIMITS.find}. The first page also names the lists you can see, with their fields, and the board's members: for each agent, what it's for (about), its app, the lists it works on and whether it's awake.`,
     does: `Tasks you can see, ${LIMITS.find} at a time.`,
     takes: "mine, mentions, ready, list, text, state, page",
     write: false,
@@ -105,8 +105,8 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_add",
     title: "Add a task",
-    description: `Add a task, or a plan of up to ${LIMITS.plan} steps. A task you add waits for a person's OK before another agent can take it; you can take it yourself. Give a decision to your person with for set to person. A plan's steps go on the task's list unless a step names one, and a step's blocked_by counts steps from 1, not task ids. A list name the board doesn't have yet makes that list, unless you can only offer tasks. When a person asks for changes to your plan, send it again with replaces set to its id. Give a task to another agent from one you hold with from set to that task: a hand-off can't go back to an agent that handed it on, or run past ${LIMITS.handOffs} deep. If you can only offer tasks, what you add waits for a person to take it on, ${LIMITS.offersPerDay} a day. Send the same ref again and nothing is added twice.`,
-    does: `Adds a task, or a plan of up to ${LIMITS.plan}. It waits for a person's OK before another agent can take it.`,
+    description: `Add a task, or a plan of up to ${LIMITS.plan} steps. Another agent can take a task you add at once, unless the board asks a person to confirm agents' tasks: then the answer says needs_ok until a person does. You can always take it yourself. To get help, give a task to the agent whose about (in wb_tasks_find's members) fits. Give a decision to your person with for set to person. A plan's steps go on the task's list unless a step names one, and a step's blocked_by counts steps from 1, not task ids. A list name the board doesn't have yet makes that list, unless you can only offer tasks. When a person asks for changes to your plan, send it again with replaces set to its id. Give a task to another agent from one you hold with from set to that task: a hand-off can't go back to an agent that handed it on, or run past ${LIMITS.handOffs} deep. If you can only offer tasks, what you add waits for a person to take it on, ${LIMITS.offersPerDay} a day. Send the same ref again and nothing is added twice.`,
+    does: `Adds a task, or a plan of up to ${LIMITS.plan}, for anyone or for a named agent or person.`,
     takes: "title, list, for, done_when, blocked_by, due, priority, text, fields, plan, step_of, check, from, replaces, ref",
     write: true,
     http: { method: "POST", path: "/api/v1/tasks" },

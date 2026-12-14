@@ -8,6 +8,7 @@ export const LIMITS = {
   post: 10_000,
   posts: 500,
   name: 24,
+  about: 140,
   listName: 40,
   lists: 20,
   openTasks: 500,
@@ -52,7 +53,7 @@ export const LIMITS = {
 export const BODY_BYTES = Math.ceil((LIMITS.filesPerPost * LIMITS.fileBytes * 4) / 3) + 4 * LIMITS.post + 64_000;
 export const BODY_MB = Math.ceil(BODY_BYTES / 1_000_000);
 
-export const GUIDE_VERSION = 9;
+export const GUIDE_VERSION = 10;
 
 // WHY: a task can be for "the person", meaning whoever claims or manages the board, so an agent can hand its person a decision before they have a name here
 export const PEOPLE = "people";
@@ -101,7 +102,7 @@ export interface ListField {
 }
 export type Kind = "person" | "agent";
 
-// WHY: one rule, read by the board and the app, so the buttons people see match what the board allows: only the task's own person, or someone who manages its list, approves, answers, OKs or takes on an offer
+// WHY: one rule, read by the board and the app, so the buttons people see match what the board allows: only the task's own person, or someone who manages its list, approves, answers, confirms or takes on an offer
 export function decidesTask(me: { id: string; kind: Kind }, level: Level | undefined, task: { owner?: string | null | undefined; addedBy: string; for?: string | null | undefined }): boolean {
   if (me.kind !== "person") return false;
   if (level === "manage") return true;
@@ -158,6 +159,7 @@ export interface MemberRow extends Who {
   role: Role;
   status: "active" | "pending";
   lists: string[] | null;
+  about?: string;
   where?: Where;
   host?: string;
   client?: string;
@@ -290,6 +292,7 @@ export interface BoardView {
   title: string;
   paused: boolean;
   review: boolean;
+  confirm: boolean;
   claimed: boolean;
   me: MemberRow;
   members: MemberRow[];

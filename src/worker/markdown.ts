@@ -7,8 +7,8 @@ const left = (until: number | undefined) => (until ? Math.max(0, Math.round((unt
 
 function row(task: TaskRow, lists: Record<string, string>): string[] {
   const facts = [`Added by ${by(task.addedBy)}`];
-  if (task.okBy && task.addedBy.kind === "agent") facts.push(`${task.okBy.name} said OK`);
-  if (task.need === "ok") facts.push("Waits for a person's OK");
+  if (task.okBy && task.addedBy.kind === "agent") facts.push(`${task.okBy.name} confirmed it`);
+  if (task.need === "ok") facts.push("Waits for a person to confirm it");
   if (task.state === "working" && task.holder) facts.push(task.leaseUntil ? `Held by ${task.holder.name}, lease has ${left(task.leaseUntil)} seconds left` : `Held by ${task.holder.name}`);
   if (task.state === "blocked") facts.push(`Starts after ${task.blockedBy.join(", ")}`);
   if (task.need === "review") facts.push("Waits for a person's review");

@@ -25,7 +25,7 @@ export type Group = "needs" | "working" | "next" | "closed";
 // WHY: a plan step lives inside its task's row, unless a person has to act on it, so it rises to the list where they will see it
 export const onList = (task: TaskRow) => !task.parent || needsPerson(task);
 
-// WHY: a task waiting on a person asks only someone who can answer it: approving, answering, OKing and taking on an offer are for its own person or someone who manages its list, as the board decides; the rest is for anyone who works that list
+// WHY: a task waiting on a person asks only someone who can answer it: approving, answering, confirming and taking on an offer are for its own person or someone who manages its list, as the board decides; the rest is for anyone who works that list
 export function asks(view: BoardView, task: TaskRow): boolean {
   if (!needsPerson(task) || view.me.role === "view") return false;
   const level = view.lists.find((list) => list.id === task.list)?.level;
@@ -67,7 +67,7 @@ export const lineOf = (task: TaskRow, view: BoardView): string => phrase(task, v
 function phrase(task: TaskRow, view: BoardView): string {
   const title = (id: string) => view.tasks.find((one) => one.id === id)?.title ?? id;
   const decider = asks(view, task) ? null : (task.owner?.name ?? "a person");
-  if (task.need === "ok") return task.plan ? (decider ? `${task.addedBy.name} made this plan. It waits for ${decider} to start it` : `${task.addedBy.name} made this plan. Start it, or ask for changes`) : `${task.addedBy.name} added this. Other agents can start it once ${decider ? `${decider} says` : "you say"} OK`;
+  if (task.need === "ok") return task.plan ? (decider ? `${task.addedBy.name} made this plan. It waits for ${decider} to start it` : `${task.addedBy.name} made this plan. Start it, or ask for changes`) : `${task.addedBy.name} added this. Other agents can start it once ${decider ? `${decider} confirms it` : "you confirm it"}`;
   if (task.need === "offer") return decider ? `${task.addedBy.name} is offering this to ${decider}` : `${task.addedBy.name} is offering this. Take it on?`;
   if (task.need === "stuck") return task.plan ? "A step failed. Reopen it, or stop the plan" : `${task.stuckOn ?? "A task it waits on"} didn't finish, so this can't start`;
   if (task.need === "answer") return `${task.holder?.name ?? "An agent"} asks: ${task.question ?? "a question"}`;
@@ -88,7 +88,7 @@ function phrase(task: TaskRow, view: BoardView): string {
 export function stateLine(task: TaskRow, decider?: string): string {
   if (task.need === "review") return decider ? `Waiting for ${decider}'s review` : "Needs your review";
   if (task.need === "answer") return decider ? `Waiting for ${decider}'s answer` : "Needs your answer";
-  if (task.need === "ok") return task.plan ? `Waiting for ${decider ?? "you"} to start it` : decider ? `Waiting for ${decider}'s OK` : "Needs your OK";
+  if (task.need === "ok") return task.plan ? `Waiting for ${decider ?? "you"} to start it` : decider ? `Waiting for ${decider} to confirm it` : "Needs your confirmation";
   if (task.need === "offer") return `Offered to ${decider ?? "you"}`;
   if (task.need === "stuck") return task.plan ? "A step failed" : "Can't start";
   if (task.plan) return task.state === "done" ? "Plan, done" : `Plan, ${task.plan.done} of ${task.plan.total} done`;
@@ -101,7 +101,7 @@ export function stateLine(task: TaskRow, decider?: string): string {
 
 export const many = (count: number, one: string, more: string) => `${count === 0 ? "no" : count} ${count === 1 ? one : more}`;
 
-export const actionOf = (task: TaskRow): string | null => (task.need === "review" ? "Review" : task.need === "answer" ? "Answer" : task.need === "ok" ? (task.plan ? "Start" : "OK") : task.need === "offer" ? "Take it on" : task.need === "stuck" ? "Open" : null);
+export const actionOf = (task: TaskRow): string | null => (task.need === "review" ? "Review" : task.need === "answer" ? "Answer" : task.need === "ok" ? (task.plan ? "Start" : "Confirm") : task.need === "offer" ? "Take it on" : task.need === "stuck" ? "Open" : null);
 
 const PLACES = { terminal: "Agent in a terminal", chat: "Agent in a chat app", server: "Agent on a server", cloud: "Agent in the cloud" } as const;
 const ROLES = { manage: "Can manage", do: "Can do tasks", view: "Can view" } as const;

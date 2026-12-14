@@ -165,7 +165,7 @@ export function useAttention(view: BoardView | null) {
     const first = fresh[0]!;
     const task = needs.find((one) => first.startsWith(`${one.id}:`));
     const member = view.members.find((one) => first === `join:${one.id}`);
-    const body = task ? `${task.need === "answer" ? "Needs your answer" : task.need === "ok" ? "Needs your OK" : task.need === "review" ? "Ready for your review" : "For you"}: ${task.title}` : member ? `${member.client ?? member.name} wants to join` : "Something needs you";
+    const body = task ? `${task.need === "answer" ? "Needs your answer" : task.need === "ok" ? "Needs your confirmation" : task.need === "review" ? "Ready for your review" : "For you"}: ${task.title}` : member ? `${member.client ?? member.name} wants to join` : "Something needs you";
     // WHY: Android Chrome refuses the constructor and only shows notifications from a service worker; a missed notification must never take the board down
     try {
       const shown = new Notification(view.title, { body: fresh.length > 1 ? `${body}, and ${fresh.length - 1} more` : body, tag: view.id, icon: "/icon-512.png" });

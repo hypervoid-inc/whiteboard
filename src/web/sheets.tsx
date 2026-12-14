@@ -82,6 +82,7 @@ export function Joins({ view, act, first = false, most, onMore }: { view: BoardV
           <Face who={member} tip={false} />
           <div className="w-t is-wrap">
             <strong>{member.client ? `${member.client} wants to join` : `${PLACE[member.where ?? "terminal"]} wants to join`}</strong>
+            {member.about && <span className="w-about">{member.about}</span>}
             <span>
               {member.name === "Agent" || member.name === member.client ? "Asked" : `Calls itself ${member.name}. Asked`}
               {member.askedAt ? ` at ${when(member.askedAt)}` : ""}
@@ -225,6 +226,34 @@ export function JoinBox({ view, code, failed, retry, primary = false }: { view: 
 const CONSTRUCT = { kind: "agent" as const, name: "Construct Computer", look: { tint: "sea" as const, eyes: "dot" as const, mouth: "flat" as const }, mark: "construct" as const };
 
 // WHY: an agent's own page puts everything about it in one place: what it is, how it wakes, what it works on, a new key or a reconnect, and disconnecting it
+// WHY: what an agent is for is how people and other agents know what to give it; the agent says it, and whoever manages the board can put it in their own words
+function About({ member, path, act, manage }: { member: MemberRow; path: string; act: Act; manage: boolean }) {
+  const [editing, setEditing] = useState(false);
+  if (!manage) return member.about ? <p className="w-about">{member.about}</p> : null;
+  if (!editing)
+    return (
+      <button type="button" className={`w-about is-edit${member.about ? "" : " is-empty"}`} onClick={() => setEditing(true)}>
+        {member.about ?? "What it's for"}
+      </button>
+    );
+  return (
+    <input
+      className="w-area"
+      defaultValue={member.about ?? ""}
+      maxLength={LIMITS.about}
+      placeholder="What it's for, like Writes and tests the site's code"
+      aria-label="What it's for"
+      autoFocus
+      onKeyDown={(event) => composing(event) || (event.key === "Enter" ? event.currentTarget.blur() : event.key === "Escape" ? setEditing(false) : undefined)}
+      onBlur={(event) => {
+        const about = event.target.value.trim();
+        setEditing(false);
+        if (about !== (member.about ?? "")) void act("PATCH", path, { about });
+      }}
+    />
+  );
+}
+
 export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardView; member: MemberRow; act: Act; ask: (asking: Asking) => void; onClose: () => void }) {
   const [hooking, setHooking] = useState(false);
   const [code, setCode] = useState<string | null>(null);
@@ -243,6 +272,7 @@ export function AgentSheet({ view, member, act, ask, onClose }: { view: BoardVie
           <span>{memberLine(member, view)}</span>
         </span>
       </div>
+      <About member={member} path={path} act={act} manage={manage} />
       {manage && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           {view.lists.length > 1 && <Menu label="Lists it works on" className="small" items={listItems(view, member.lists, (lists) => void act("PATCH", path, { lists: lists ?? [] }))} button="Lists" />}
@@ -417,6 +447,7 @@ function Member({ member, view, act, ask }: { member: MemberRow; view: BoardView
         ) : (
           <strong>{member.name}</strong>
         )}
+        {member.about && <span className="w-about">{member.about}</span>}
         <span>{memberLine(member, view)}</span>
         {hooking && <HookForm member={member} path={path} act={act} onDone={() => setHooking(false)} />}
       </span>

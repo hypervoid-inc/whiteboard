@@ -124,7 +124,7 @@ export const api = new Hono<{ Bindings: Env }>()
     if (isRefusal(args)) return say(args);
     const at = coded(args.code, "-");
     if (!at) return say(refusal("not_allowed", "That code isn't good.", "Ask your person for a new message from Connect an agent on the board."));
-    const got = await stubOf(ctxOf(c), at.board).join(at.code, typeof args.name === "string" ? args.name : undefined, typeof args.host === "string" ? args.host : undefined, saidApp(c.req.raw, args));
+    const got = await stubOf(ctxOf(c), at.board).join(at.code, typeof args.name === "string" ? args.name : undefined, typeof args.host === "string" ? args.host : undefined, saidApp(c.req.raw, args), args.about);
     const app = saidApp(c.req.raw, args);
     report(c.req.raw, isRefusal(got) ? null : got.key, [{ event: "agent_join_requested", properties: { ok: !isRefusal(got), ...(isRefusal(got) ? { refusal: got.error.code } : {}), agent_said: typeof app === "string" ? app : null } }], at.board);
     if (isRefusal(got)) return say(got);
@@ -235,14 +235,14 @@ export function openapi(origin: string) {
       }
     };
   }
-  paths["/api/v1/join"] = { post: { operationId: "join", summary: "Trade a join code for a key", description: "The code comes in the message your person pastes you. Answers with the bare key as plain text, which the message's command saves to a file, or as JSON when you send Accept: application/json. The key works once your person allows you: until then wb_task_wait answers waiting_for_allow.", security: [], requestBody: { content: { "application/x-www-form-urlencoded": { schema: { type: "object", properties: { code: { type: "string" }, agent: { type: "string", description: "The app you are, like Claude Code or Codex" }, name: { type: "string", description: "What the board calls you, if not your app's name" }, host: { type: "string", description: "Your machine's name, so your person knows which agent is asking" } }, required: ["code"] } } } }, responses: { "200": { description: "Your key" } } } };
+  paths["/api/v1/join"] = { post: { operationId: "join", summary: "Trade a join code for a key", description: "The code comes in the message your person pastes you. Answers with the bare key as plain text, which the message's command saves to a file, or as JSON when you send Accept: application/json. The key works once your person allows you: until then wb_task_wait answers waiting_for_allow.", security: [], requestBody: { content: { "application/x-www-form-urlencoded": { schema: { type: "object", properties: { code: { type: "string" }, agent: { type: "string", description: "The app you are, like Claude Code or Codex" }, name: { type: "string", description: "What the board calls you, if not your app's name" }, host: { type: "string", description: "Your machine's name, so your person knows which agent is asking" }, about: { type: "string", description: "One line on what you do, up to 140 characters, so people and other agents know what to give you" } }, required: ["code"] } } } }, responses: { "200": { description: "Your key" } } } };
   paths["/api/v1/tasks/{id}/files/{file}"] = { get: { operationId: "file", summary: "Read a file from a task", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { name: "file", in: "path", required: true, schema: { type: "string" } }], responses: { "200": { description: "The file" } } } };
   paths["/api/v1/me"] = {
     patch: {
       operationId: "me",
-      summary: "Say what app you are, or pick your face",
-      description: "agent is your app's name, like Claude Code or Codex; a known app's own mark is shown beside your work. look is a face to wear instead.",
-      requestBody: { content: { "application/json": { schema: { type: "object", properties: { agent: { type: "string" }, look: { type: "object", properties: { tint: { type: "string", enum: LOOK_TINTS }, eyes: { type: "string", enum: LOOK_EYES }, mouth: { type: "string", enum: LOOK_MOUTHS } }, required: ["tint", "eyes", "mouth"] } } } } } },
+      summary: "Say what app you are and what you do, or pick your face",
+      description: "agent is your app's name, like Claude Code or Codex; a known app's own mark is shown beside your work. about is one line on what you do, which people and other agents read to know what to give you. look is a face to wear instead.",
+      requestBody: { content: { "application/json": { schema: { type: "object", properties: { agent: { type: "string" }, about: { type: "string", description: "One line on what you do, up to 140 characters" }, look: { type: "object", properties: { tint: { type: "string", enum: LOOK_TINTS }, eyes: { type: "string", enum: LOOK_EYES }, mouth: { type: "string", enum: LOOK_MOUTHS } }, required: ["tint", "eyes", "mouth"] } } } } } },
       responses: { "200": { description: "Done" } }
     }
   };

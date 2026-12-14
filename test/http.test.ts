@@ -560,7 +560,7 @@ describe("what a chat app can read", () => {
     const found = said(await rpc("tools/call", { name: "wb_tasks_find", arguments: { mine: true } }, key));
     expect(found.lists).toEqual(expect.arrayContaining([expect.objectContaining({ name: "Site", fields: [expect.objectContaining({ name: "Owner" })] })]));
     expect(JSON.stringify(found.lists)).not.toContain("Payroll");
-    expect(found.members).toEqual(expect.arrayContaining([{ name: "Builder", kind: "agent" }, { name: "Ines", kind: "person" }]));
+    expect(found.members).toEqual(expect.arrayContaining([expect.objectContaining({ name: "Builder", kind: "agent", awake: true }), { name: "Ines", kind: "person" }]));
   });
 
   it("hands a chat app a PDF inside the answer", async () => {

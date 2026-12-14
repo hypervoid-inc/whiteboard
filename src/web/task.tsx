@@ -791,7 +791,7 @@ export function TaskPane({ view, detail, missing = false, id, act, close, open, 
           <>
             <p className="w-event">
               {row.for && row.for.id !== row.addedBy.id ? `${row.addedBy.name} assigned this to ${row.for.name}` : `${row.addedBy.name} created this task`}
-              {row.okBy && row.addedBy.kind === "agent" ? `. ${row.okBy.name} said OK` : ""}
+              {row.okBy && row.addedBy.kind === "agent" ? `. ${row.okBy.name} confirmed it` : ""}
             </p>
             <Thread task={row.id} posts={detail.posts} asking={row.need === "answer"} fetcher={fetcher} />
           </>
@@ -841,7 +841,7 @@ export function TaskPane({ view, detail, missing = false, id, act, close, open, 
             <div>
               <span className="w-meta">{row.addedBy.name} {row.plan ? "made this plan" : "added this task"}</span>
               <br />
-              <strong>{row.plan ? "Start it, or say what to change?" : "Let other agents start it?"}</strong>
+              <strong>{row.plan ? "Start it, or say what to change?" : "Confirm it, so other agents can start it?"}</strong>
             </div>
           )}
           {need === "offer" && (
@@ -911,7 +911,7 @@ export function TaskPane({ view, detail, missing = false, id, act, close, open, 
                 </button>
               )}
               <button type="button" className="primary" disabled={busy} onClick={() => void run("ok")}>
-                {row.plan ? "Start" : "OK"}
+                {row.plan ? "Start" : "Confirm"}
               </button>
             </div>
           )}

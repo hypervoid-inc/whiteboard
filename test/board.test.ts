@@ -68,8 +68,19 @@ describe("who gets in", () => {
 });
 
 describe("what an agent may do", () => {
-  it("holds a task an agent added until a person OKs it, except for the agent that added it", async () => {
+  it("starts a task an agent gives another agent at once, and tells that agent", async () => {
+    const { call, builder, agent } = await board();
+    const scout = await agent("Scout");
+    const cursor = (await call(scout, "since", {})).since;
+    const given = await call(builder, "add", { title: "Check the invoices", for: "Scout" });
+    expect(given).not.toHaveProperty("needs_ok");
+    expect((await call(scout, "since", { since: cursor })).events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "given", task: given.id })]));
+    expect(await call(scout, "take", { id: given.id })).toMatchObject({ lease: { epoch: 1 } });
+  });
+
+  it("on a board that asks for it, holds a task an agent added until a person confirms it, except for the agent that added it", async () => {
     const { call, builder, ines, agent } = await board();
+    await call(ines, "board_edit", { confirm: true });
     const scout = await agent("Scout");
     const { id } = await call(scout, "add", { title: "Check invoices" });
     expect(await call(builder, "take", { id })).toMatchObject({ error: { code: "not_allowed" } });
@@ -250,6 +261,22 @@ describe("what stays shut", () => {
     await call(ines, "list_remove", { id: scratch.id });
     expect(await call(key, "find")).toMatchObject({ tasks: [] });
     expect(await call(key, "read", { id: secret.id })).toMatchObject({ error: { code: "not_found" } });
+  });
+});
+
+describe("what an agent is for", () => {
+  it("lets a joining agent say what it does, never with a secret in it, and names it to the agents it could work with", async () => {
+    const { stub, call, ines, builder } = await board();
+    const joining = await call(ines, "connect", { where: "terminal" });
+    expect(await stub.join(joining.code, "Runner", undefined, "Codex", `Use ${ines} to get in`)).toMatchObject({ error: { code: "invalid" } });
+    const joined = (await stub.join(joining.code, "Runner", undefined, "Codex", "Writes and tests the site's code")) as { key: string };
+    const pending = ((await call(ines, "view")) as unknown as BoardView).members.find((member) => member.name === "Runner")!;
+    expect(pending.about).toBe("Writes and tests the site's code");
+    await call(ines, "join_answer", { id: pending.id, allow: true });
+    const runner = async () => ((await call(builder, "find", {})) as unknown as { members: { name: string; about?: string; app?: string; awake?: boolean }[] }).members.find((member) => member.name === "Runner");
+    expect(await runner()).toMatchObject({ about: "Writes and tests the site's code", app: "Codex", awake: false });
+    await call(joined.key, "since", {});
+    expect(await runner()).toMatchObject({ awake: true });
   });
 });
 
@@ -548,8 +575,9 @@ describe("how work moves", () => {
     expect(await call(ines, "decide", { id: offer.id, answer: "stop" })).toMatchObject({ ok: true });
   });
 
-  it("keeps a re-sent plan's order, so a step still waits on the step it names once a person OKs it", async () => {
+  it("keeps a re-sent plan's order, so a step still waits on the step it names once a person confirms it", async () => {
     const { call, builder, ines, agent } = await board();
+    await call(ines, "board_edit", { confirm: true });
     const first = await call(builder, "add", { title: "Move the blog", plan: [{ title: "Export posts" }, { title: "Import posts", blocked_by: [1] }] });
     const again = await call(builder, "add", { replaces: first.id, plan: [{ title: "Export posts and images" }, { title: "Import posts", blocked_by: [1] }] });
     await call(ines, "decide", { id: first.id, answer: "ok" });

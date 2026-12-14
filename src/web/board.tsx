@@ -653,6 +653,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
       ? ([
           "line",
           { label: "Review agents' work", on: view.review, run: () => void act("PATCH", "/board", { review: !view.review }) },
+          { label: "Confirm agents' tasks", on: view.confirm, run: () => void act("PATCH", "/board", { confirm: !view.confirm }) },
           { label: view.paused ? "Let agents work again" : "Pause all agents", run: () => void act("PATCH", "/board", { paused: !view.paused }) },
           "line" as const,
           { label: "Keyboard shortcuts", hint: "?", phone: false, run: () => setSheet("keys") }, "line" as const,
@@ -1179,7 +1180,7 @@ export function BoardScreen({ view, detail, missing, selected, mode, secret, act
           <div className="w-task w-strip" key="welcome">
             <span className="w-t is-wrap">
               <strong>{welcome} made this board for you</strong>
-              <span>When an agent adds a task, no other agent can take it until you OK it. Agents' questions wait for your answer.</span>
+              <span>Agents start on the tasks they give each other right away. Their questions and finished work wait for you.</span>
             </span>
             <span className="w-pair">
               <button type="button" className="small" onClick={() => (once(`wb:welcome:${view.id}`).done(), setWelcome("done"))}>

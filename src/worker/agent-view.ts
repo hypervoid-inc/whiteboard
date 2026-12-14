@@ -21,7 +21,7 @@ export function agentTask(row: TaskRow, lists: Record<string, string>) {
     added_by: by(row.addedBy),
     ok_by: row.okBy?.name,
     needs_ok: row.need === "ok" ? true : undefined,
-    waits_for: row.need === "review" ? "a person's review" : row.need === "answer" ? "a person's answer" : row.need === "ok" ? (row.plan ? "a person's OK before other agents can take its steps" : "a person's OK before other agents can take it") : row.need === "offer" ? "a person to take it on" : row.need === "stuck" ? (row.plan ? "a person, since a step failed" : `a person, since it waits on ${row.stuckOn ?? "a task"}, which didn't finish`) : undefined,
+    waits_for: row.need === "review" ? "a person's review" : row.need === "answer" ? "a person's answer" : row.need === "ok" ? (row.plan ? "a person to confirm it before other agents can take its steps" : "a person to confirm it before other agents can take it") : row.need === "offer" ? "a person to take it on" : row.need === "stuck" ? (row.plan ? "a person, since a step failed" : `a person, since it waits on ${row.stuckOn ?? "a task"}, which didn't finish`) : undefined,
     waiting_on: row.next,
     show: row.show ? ("url" in row.show ? row.show.url : row.show.file.name) : undefined,
     check: row.check,
@@ -39,7 +39,7 @@ export function agentTask(row: TaskRow, lists: Record<string, string>) {
   });
 }
 
-export type Found = { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number; waiting?: number; stop?: boolean; seen?: { name: string; fields?: ListField[] }[]; members?: { name: string; kind: string }[] };
+export type Found = { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number; waiting?: number; stop?: boolean; seen?: { name: string; fields?: ListField[] }[]; members?: { name: string; kind: string; about?: string; app?: string; lists?: string[]; awake?: boolean }[] };
 
 export function agentFind(found: Found) {
   return clean({ tasks: found.tasks.map((row) => agentTask(row, found.lists)), next_page: found.next_page, since: `evt_${found.cursor}`, waiting: found.waiting, stop: found.stop, lists: found.seen, members: found.members, ...(found.tasks.length ? { note: NOTE } : {}) });

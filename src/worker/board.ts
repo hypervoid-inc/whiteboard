@@ -66,7 +66,9 @@ const steps: MigrationStep[] = [
   // WHY: when a routine's wake is skipped because its agent was still calling, when that was, so the alarm can wake it once it's quiet
   (sql) => void sql.exec("ALTER TABLE members ADD COLUMN wake_at INTEGER;"),
   // WHY: the agents that handed a task back, as a JSON list, so it isn't offered to them again until a person does something with it, and two agents can't pass it between them forever
-  (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN backed TEXT;")
+  (sql) => void sql.exec("ALTER TABLE tasks ADD COLUMN backed TEXT;"),
+  // WHY: whether this board asks a person to confirm a task an agent adds before other agents start it (off unless a manager turns it on), and each agent's one line on what it's for
+  (sql) => void sql.exec("ALTER TABLE meta ADD COLUMN confirm INTEGER NOT NULL DEFAULT 0; ALTER TABLE members ADD COLUMN about TEXT;")
 ];
 
 // WHY: a socket can close between being listed and being written to; a failed notice must never fail the call that caused it
@@ -122,8 +124,8 @@ function fileName(given: unknown): string {
 
 type Stored = Exclude<State, "blocked">;
 
-type Meta = { board: string; title: string; created_at: number; opened_at: number | null; active_at: number; paused: number; review: number; claim_hash: string | null; task_seq: number };
-type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null; look: string | null; client: string | null; mark: string | null } & HookRow & { hook_ok_at: number | null; sponsor: string | null; cloud: string | null; push: string | null; wake_at: number | null };
+type Meta = { board: string; title: string; created_at: number; opened_at: number | null; active_at: number; paused: number; review: number; confirm: number; claim_hash: string | null; task_seq: number };
+type MemberDb = { id: string; kind: Kind; name: string; role: Role; status: "active" | "pending" | "removed"; token_hash: string | null; lists: string | null; place: Where | null; host: string | null; created_at: number; seen_at: number | null; look: string | null; client: string | null; mark: string | null } & HookRow & { hook_ok_at: number | null; sponsor: string | null; cloud: string | null; push: string | null; wake_at: number | null; about: string | null };
 type Member = Omit<MemberDb, "lists"> & { lists: string[] | null; levels?: Map<string, Level>; only?: string };
 type CloudDb = { service: CloudService; sealed: string | null; origin: string } & Omit<Kept, "key">;
 type RunDb = { task: string; member: string; token_hash: string; until: number; run: string | null; link: string | null; checks: number; next_at: number | null; ended_at: number | null; started_at: number };
@@ -221,7 +223,16 @@ export interface Preview {
 
 const NOBODY: Look = { tint: "stone", eyes: "dot", mouth: "flat" };
 const quote = (title: string) => `"${title.replaceAll('"', "'")}"`;
+type Teammate = { name: string; kind: Kind; about?: string; app?: string; lists?: string[]; awake?: boolean };
+
 const parse = (lists: string | null): string[] | null => (lists ? (JSON.parse(lists) as string[]) : null);
+
+// WHY: what an agent is for is one plain line; a line holding a key, a person's token or a link with its secret is never kept, and the join message's own placeholder, sent as it is, says nothing
+const aboutOf = (value: unknown): string | false | undefined => {
+  const line = oneLine(value, LIMITS.about);
+  if (!line || /^<.*>$/.test(line)) return undefined;
+  return secretsIn(line, KEY_SHAPE).length || secretsIn(line, PERSON_SHAPE).length ? false : line;
+};
 
 export class Board extends DurableObject<Env> {
   #calls = new Map<string, { all: number[]; writes: number[] }>();
@@ -398,9 +409,11 @@ export class Board extends DurableObject<Env> {
     });
   }
 
-  async join(code: string, name?: string, host?: string, agent?: unknown): Promise<{ key: string; board: string } | Refusal> {
+  async join(code: string, name?: string, host?: string, agent?: unknown, about?: unknown): Promise<{ key: string; board: string } | Refusal> {
     const meta = this.meta();
     if (!meta) return refusal("board_gone", "This board was deleted.", "Stop.");
+    const said = aboutOf(about);
+    if (said === false) return refusal("invalid", "about can't hold a key, a token or a link with a secret.", "Say in one line what you do, like \"Writes and tests the site's code\".");
     const key = `${KEY_PREFIX}${meta.board}_${secret()}`;
     const [codeHash, keyHash] = await Promise.all([hash(code), hash(key)]);
     const now = Date.now();
@@ -417,7 +430,7 @@ export class Board extends DurableObject<Env> {
       if (invite.member) {
         const same = this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND status = 'active'", invite.member);
         if (!same) refuse("not_allowed", "The agent this code reconnects was removed.", "Ask your person for a new message from Connect an agent on the board.");
-        this.exec("UPDATE members SET token_hash = ?, host = COALESCE(?, host), seen_at = ? WHERE id = ?", keyHash, oneLine(host, 40) || null, now, same.id);
+        this.exec("UPDATE members SET token_hash = ?, host = COALESCE(?, host), about = COALESCE(?, about), seen_at = ? WHERE id = ?", keyHash, oneLine(host, 40) || null, said ?? null, now, same.id);
         this.exec("UPDATE invites SET used_by = ? WHERE id = ?", same.id, invite.id);
         // WHY: the old key is gone, so what it set up goes too: its waits and a wake-up it subscribed itself
         this.exec("UPDATE members SET hook_url = NULL, hook_secret = NULL, hook_sub = NULL, hook_until = NULL WHERE id = ? AND hook_sub IS NOT NULL", same.id);
@@ -429,7 +442,7 @@ export class Board extends DurableObject<Env> {
       }
       this.room("agent");
       const id = memberId("agent");
-      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, host, created_at) VALUES (?, 'agent', ?, 'do', 'pending', ?, ?, ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || appOf(agent)?.name || "Agent"), keyHash, invite.lists, invite.place ?? "terminal", oneLine(host, 40) || null, now);
+      this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, host, created_at, about) VALUES (?, 'agent', ?, 'do', 'pending', ?, ?, ?, ?, ?, ?)", id, this.unique(plain(name, LIMITS.name) || appOf(agent)?.name || "Agent"), keyHash, invite.lists, invite.place ?? "terminal", oneLine(host, 40) || null, now, said ?? null);
       this.exec("UPDATE invites SET used_by = ? WHERE id = ?", id, invite.id);
       this.dress();
       this.identify(id, agent);
@@ -991,8 +1004,9 @@ export class Board extends DurableObject<Env> {
     return me.kind === "person" && task.for_ === PEOPLE && this.who(task.added_by).kind === "agent";
   }
 
+  // WHY: an agent's task starts at once unless this board asks a person to confirm agents' tasks first
   private okd(task: TaskDb): boolean {
-    return Boolean(task.ok_by) || this.who(task.added_by).kind === "person";
+    return Boolean(task.ok_by) || this.who(task.added_by).kind === "person" || !this.meta()?.confirm;
   }
 
   private blockers(id: string): string[] {
@@ -1038,7 +1052,7 @@ export class Board extends DurableObject<Env> {
     if (!atLevel(this.level(me, task.list), least)) refuse("not_allowed", `You can't ${doing} on ${this.list(task.list).name}.`, "Ask someone who manages that list to share it with you.");
   }
 
-  // WHY: only the task's own person, or someone who manages its list, approves, answers or OKs it
+  // WHY: only the task's own person, or someone who manages its list, approves, answers or confirms it
   // WHY: an agent that handed a task back doesn't get it again on its own, only once a person posts in it, changes it or gives it to that agent
   private backedBy(me: Member, task: TaskDb): boolean {
     return me.kind === "agent" && task.for_ !== me.id && Boolean(task.backed && (JSON.parse(task.backed) as string[]).includes(me.id));
@@ -1088,7 +1102,7 @@ export class Board extends DurableObject<Env> {
 
   private shape(me: Member, task: TaskDb, blockedBy: string[], plan: { done: number; total: number } | undefined, planOkd: boolean, stuckOn?: string): TaskRow {
     const closed = isClosed(task.state);
-    const waitsOk = !closed && planOkd && !task.ok_by && !task.offer_at && this.who(task.added_by).kind === "agent" && task.for_ !== PEOPLE && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
+    const waitsOk = !closed && planOkd && !this.okd(task) && !task.offer_at && task.for_ !== PEOPLE && (plan ? true : task.state === "open" && task.for_ !== task.added_by);
     // WHY: a task waiting on one that failed will never start on its own, so it rises to a person with what it waits on named
     const need: Need | undefined = task.state === "needs-person" ? (task.need ?? "review") : task.offer_at && task.state === "open" && !task.ok_by ? "offer" : stuckOn && task.state === "open" ? "stuck" : waitsOk ? "ok" : undefined;
     const ask = task.ask ? (JSON.parse(task.ask) as AskDb) : undefined;
@@ -1176,6 +1190,7 @@ export class Board extends DurableObject<Env> {
       ...(row.place ? { where: row.place } : {}),
       ...(row.host ? { host: row.host } : {}),
       ...(row.client ? { client: row.client } : {}),
+      ...(row.about ? { about: row.about } : {}),
       // WHY: a cloud agent is started the moment a task reaches it, so it always counts as listening
       live: live.has(row.id) || Boolean(row.cloud) || (row.kind === "agent" && row.seen_at !== null && now - row.seen_at < LIVE_MS),
       ...(row.cloud ? { cloud: CLOUD_NAMES[(JSON.parse(row.cloud) as CloudDb).service] } : {}),
@@ -1213,7 +1228,7 @@ export class Board extends DurableObject<Env> {
     const frames = me.kind === "person" ? this.all<{ lane: string; x: number; y: number }>("SELECT lane, x, y FROM frames").filter((row) => !row.lane.startsWith("list:") || lists.some((list) => list.id === row.lane.slice(5))) : [];
     const closed = { done: 0, failed: 0, stopped: 0 };
     for (const task of tasks) if (!task.parent && (task.state === "done" || task.state === "failed" || task.state === "stopped")) closed[task.state]++;
-    return { id: meta.board, title: meta.title, paused: Boolean(meta.paused), review: Boolean(meta.review), claimed: !meta.claim_hash, me: members.find((row) => row.id === me.id)!, members, lists, tasks: this.rows(me, tasks), closed, invites: me.role === "manage" ? this.one<{ n: number }>("SELECT COUNT(*) AS n FROM invites WHERE kind = 'person' AND used_by IS NULL AND expires_at > ?", Date.now())!.n : 0, cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}), ...(frames.length ? { frames: Object.fromEntries(frames.map((row) => [row.lane, { x: row.x, y: row.y }])) } : {}) };
+    return { id: meta.board, title: meta.title, paused: Boolean(meta.paused), review: Boolean(meta.review), confirm: Boolean(meta.confirm), claimed: !meta.claim_hash, me: members.find((row) => row.id === me.id)!, members, lists, tasks: this.rows(me, tasks), closed, invites: me.role === "manage" ? this.one<{ n: number }>("SELECT COUNT(*) AS n FROM invites WHERE kind = 'person' AND used_by IS NULL AND expires_at > ?", Date.now())!.n : 0, cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}), ...(frames.length ? { frames: Object.fromEntries(frames.map((row) => [row.lane, { x: row.x, y: row.y }])) } : {}) };
   }
 
   // WHY: the lists this caller sees, and those of the tasks it's being shown, so a private list's name reaches no one it isn't shared with
@@ -1228,7 +1243,7 @@ export class Board extends DurableObject<Env> {
   // WHY: every answer an agent reads says how much is waiting for it: tasks given to it that it hasn't taken, and mentions of it it hasn't read
   private pending(me: Member): number {
     if (me.kind !== "agent") return 0;
-    // WHY: only what it could take now counts, so a hand-off still waiting for a person's OK, or a plan given to it, never keeps it waiting
+    // WHY: only what it could take now counts, so a hand-off still waiting for a person to confirm it, or a plan given to it, never keeps it waiting
     const given = this.all<TaskDb>("SELECT * FROM tasks WHERE for_ = ? AND state = 'open'", me.id).filter((task) => !this.kids(task.id) && this.takeable(me, task, this.blockers(task.id).length > 0)).length;
     const mentioned = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM posts p WHERE p.mentions LIKE ? AND p.seq > COALESCE((SELECT post FROM seen s WHERE s.member = ? AND s.task = p.task), 0)", `%"${me.id}"%`, me.id)!.n;
     return given + mentioned;
@@ -1256,15 +1271,22 @@ export class Board extends DurableObject<Env> {
     });
     const page = rows.slice(0, LIMITS.find);
     // WHY: an agent in a chat app can't call the board's HTTP view, so the first page also names the lists it can see, with their fields, and who is on the board
+    const visible = args.page ? [] : this.all<ListDb>("SELECT * FROM lists ORDER BY pos").filter((row) => atLevel(this.level(me, row.id), "view") && (me.kind === "person" || !me.lists || me.lists.includes(row.id)));
     const overview = args.page
       ? {}
       : {
-          seen: this.all<ListDb>("SELECT * FROM lists ORDER BY pos")
-            .filter((row) => atLevel(this.level(me, row.id), "view") && (me.kind === "person" || !me.lists || me.lists.includes(row.id)))
-            .map((row) => ({ name: row.name, ...(row.fields ? { fields: JSON.parse(row.fields) as ListField[] } : {}) })),
-          members: this.all<{ name: string; kind: Kind }>("SELECT name, kind FROM members WHERE status = 'active' ORDER BY kind DESC, created_at")
+          seen: visible.map((row) => ({ name: row.name, ...(row.fields ? { fields: JSON.parse(row.fields) as ListField[] } : {}) })),
+          members: this.all<MemberDb>("SELECT * FROM members WHERE status = 'active' ORDER BY kind DESC, created_at").map((row) => this.teammate(row, visible))
         };
     return { tasks: page, ...(rows.length > page.length ? { next_page: String(page.at(-1)!.n) } : {}), lists: this.names(me, page), cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me), ...(this.meta()!.paused ? { stop: true } : {}) } : {}), ...overview };
+  }
+
+  // WHY: an agent gives work to the agent that fits it, so each agent says what it's for, its app, the lists it works on that the caller can see, and whether it hears a task given to it right away
+  private teammate(row: MemberDb, visible: ListDb[]): Teammate {
+    if (row.kind !== "agent") return { name: row.name, kind: row.kind };
+    const lists = parse(row.lists);
+    const awake = this.ctx.getWebSockets(row.id).length > 0 || (row.seen_at !== null && Date.now() - row.seen_at < LIVE_MS) || Boolean(row.hook_url) || Boolean(row.cloud);
+    return { name: row.name, kind: row.kind, ...(row.about ? { about: row.about } : {}), ...(row.client ? { app: row.client } : {}), ...(lists ? { lists: visible.filter((list) => lists.includes(list.id)).map((list) => list.name) } : {}), awake };
   }
 
   read(me: Member, args: Args): TaskDetail & { lists: Record<string, string>; waiting?: number; fields?: ListField[] } {
@@ -1337,7 +1359,7 @@ export class Board extends DurableObject<Env> {
     if (this.backedBy(me, task)) refuse("not_allowed", "You handed this task back, so it's for someone else now.", "Take another. It can be yours again once a person posts in it, changes it or gives it to you.");
     // WHY: starting on an offer takes it on, and an offer taken on is no longer cleared after its days
     this.offerHeld(me, task, "takes on an offer");
-    if (!this.takeable(me, task, false)) refuse("not_allowed", `${this.who(task.added_by).name} added this and no person has OK'd it yet.`, "Take another. A person OKs it on the board.");
+    if (!this.takeable(me, task, false)) refuse("not_allowed", `${this.who(task.added_by).name} added this, and this board waits for a person to confirm a task an agent adds.`, "Take another. A person confirms it on the board.");
     if (task.offer_at && !task.ok_by) {
       this.exec("UPDATE tasks SET ok_by = ?, offer_at = NULL WHERE id = ?", me.id, task.id);
       this.line(task.id, `${me.name} accepted ${this.who(task.added_by).name}'s offer`);
@@ -1416,8 +1438,8 @@ export class Board extends DurableObject<Env> {
       this.notice(this.answerable(task), task, `${me.name} is offering a task`, task.title, [{ action: "take", title: "Take it on", answer: "take" }]);
       return { id, ok: true, list: list.name, now: `Offered. A person takes it on or not; an offer nobody takes is gone after ${LIMITS.offerDays} days.` };
     }
-    if (waits) this.notice(this.answerable(task), task, kids.length ? `${me.name} made a plan. Start it?` : `${me.name} added a task. Let other agents start it?`, task.title, [{ action: "ok", title: kids.length ? "Start" : "OK", answer: "ok" }]);
-    return { id, ok: true, list: list.name, ...(kids.length ? { steps: kids } : {}), ...(forPerson ? { now: "It waits for your person under Needs you, and no agent can take it. What they decide comes to you through wb_task_wait." } : waits ? { needs_ok: true, now: kids.length ? "Waiting for a person's OK before other agents can take its steps. You can take its steps yourself." : "Waiting for a person's OK before another agent can take it. You can take it yourself." } : {}) };
+    if (waits) this.notice(this.answerable(task), task, kids.length ? `${me.name} made a plan. Start it?` : `${me.name} added a task. Confirm it so other agents can start it?`, task.title, [{ action: "ok", title: kids.length ? "Start" : "Confirm", answer: "ok" }]);
+    return { id, ok: true, list: list.name, ...(kids.length ? { steps: kids } : {}), ...(forPerson ? { now: "It waits for your person under Needs you, and no agent can take it. What they decide comes to you through wb_task_wait." } : waits ? { needs_ok: true, now: kids.length ? "This board asks a person to confirm a plan before other agents take its steps. You can take its steps yourself." : "This board asks a person to confirm it before another agent can take it. You can take it yourself." } : {}) };
   }
 
   // WHY: a plan's steps go in the same way when it's first sent and when it's sent again, so each keeps its list and waits on the steps it names
@@ -1843,7 +1865,7 @@ export class Board extends DurableObject<Env> {
       return { ok: true };
     } else if (answer === "change") {
       // WHY: a plan an agent made can be sent back with what to change; its next version replaces the steps nobody has taken
-      if (!this.kids(task.id) || this.okd(task)) refuse("invalid", "Only a plan waiting for its OK can be sent back for changes.", "Open the task again.");
+      if (!this.kids(task.id) || this.okd(task)) refuse("invalid", "Only a plan waiting to be confirmed can be sent back for changes.", "Open the task again.");
       if (!words) refuse("invalid", "Say what to change.", "Write it in the reply box, then send the plan back.");
       this.line(task.id, words, me.id, "changes");
       this.event("changes", task, task.added_by, `${me.name} asked for changes to your plan ${task.id} ${quote(task.title)}. Read it, then send the plan again with wb_task_add and "replaces": "${task.id}".`);
@@ -1852,7 +1874,7 @@ export class Board extends DurableObject<Env> {
       this.line(task.id, `${me.name} said this is still needed`);
     } else if (answer === "ok") {
       this.exec("UPDATE tasks SET ok_by = ?, updated_at = ? WHERE (id = ? OR parent = ?) AND ok_by IS NULL", me.id, now, task.id, task.id);
-      this.line(task.id, `${me.name} said OK, so agents can start this`);
+      this.line(task.id, `${me.name} confirmed this, so agents can start it`);
       for (const one of this.all<TaskDb>("SELECT * FROM tasks WHERE id = ? OR parent = ?", task.id, task.id)) this.ready(one);
     } else if (answer === "stop") {
       if (isClosed(task.state)) refuse("invalid", `It's already ${task.state}.`, "Nothing to stop.");
@@ -1987,7 +2009,7 @@ export class Board extends DurableObject<Env> {
   private replan(me: Member, args: Args) {
     const plan = this.task(me, args.replaces);
     if (plan.added_by !== me.id || !this.kids(plan.id)) refuse("not_allowed", "You can only replace a plan you made.", "Add a new plan instead.");
-    if (this.okd(plan)) refuse("not_allowed", "That plan is already OK'd.", "Add the changes as new steps with step_of.");
+    if (this.okd(plan)) refuse("not_allowed", "That plan is already confirmed, so agents may be working on it.", "Add the changes as new steps with step_of.");
     const given = Array.isArray(args.plan) ? args.plan : [];
     if (!given.length || given.length > LIMITS.plan) refuse("invalid", `Send the new plan's steps, 1 to ${LIMITS.plan} of them.`, "Send plan with every step that should be in it now.");
     for (const old of this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ? AND state = 'open' AND holder IS NULL", plan.id)) this.remove(me, { id: old.id });
@@ -1999,7 +2021,7 @@ export class Board extends DurableObject<Env> {
     const made = this.steps(me, given, this.list(plan.list), plan.id);
     this.line(plan.id, `${me.name} updated the plan`);
     this.parent(plan.id);
-    return { id: plan.id, ok: true, steps: made, needs_ok: true, now: "The new plan waits for a person's OK." };
+    return { id: plan.id, ok: true, steps: made, needs_ok: true, now: "The new plan waits for a person to confirm it." };
   }
 
   edit(me: Member, args: Args) {
@@ -2187,7 +2209,7 @@ export class Board extends DurableObject<Env> {
       return { code: spare.join, minutes: LIMITS.joinMinutes };
     }
     const id = memberId("agent");
-    this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at, sponsor) VALUES (?, 'agent', ?, 'do', 'active', ?, ?, 'chat', ?, ?)", id, this.unique(plain(args.name, LIMITS.name) || "Agent"), spare.keyHash, lists, now, me.id);
+    this.exec("INSERT INTO members (id, kind, name, role, status, token_hash, lists, place, created_at, sponsor, about) VALUES (?, 'agent', ?, 'do', 'active', ?, ?, 'chat', ?, ?, ?)", id, this.unique(plain(args.name, LIMITS.name) || "Agent"), spare.keyHash, lists, now, me.id, aboutOf(args.about) || null);
     this.inherit(id, me);
     this.dress();
     this.#changed = true;
@@ -2259,7 +2281,7 @@ export class Board extends DurableObject<Env> {
       return { ok: true };
     }
     const name = plain(args.name, LIMITS.name);
-    this.exec("UPDATE members SET status = 'active', name = ?, sponsor = ? WHERE id = ?", name && name !== member.name ? this.unique(name) : member.name, me.id, member.id);
+    this.exec("UPDATE members SET status = 'active', name = ?, sponsor = ?, about = COALESCE(?, about) WHERE id = ?", name && name !== member.name ? this.unique(name) : member.name, me.id, aboutOf(args.about) || null, member.id);
     this.inherit(member.id, me);
     this.event("allowed", null, member.id, `${me.name} allowed you on ${quote(this.meta()!.title)}. Find your work with wb_tasks_find { "mine": true, "mentions": true, "ready": true }.`);
     this.#changed = true;
@@ -2280,6 +2302,10 @@ export class Board extends DurableObject<Env> {
     const look = validLook(args.look);
     if (look) this.exec("UPDATE members SET look = ? WHERE id = ?", JSON.stringify(look), member.id);
     if (member.kind === "agent" && (args.mark === "off" || args.mark === "auto")) this.exec("UPDATE members SET mark = ? WHERE id = ?", args.mark === "off" ? "off" : (appOf(member.client)?.mark ?? null), member.id);
+    if ("about" in args && member.kind === "agent") {
+      if (me.role !== "manage") refuse("not_allowed", "Only someone who manages this board can say what an agent is for.", "Ask the board's owner.");
+      this.exec("UPDATE members SET about = ? WHERE id = ?", aboutOf(args.about) || null, member.id);
+    }
     // WHY: whoever manages the board can say which app an agent is when it never said so itself; it is shown like the agent's own word, and nothing is allowed because of it
     if (member.kind === "agent" && isMark(args.mark)) {
       if (me.role !== "manage") refuse("not_allowed", "Only someone who manages this board can pick an agent's app.", "Ask the board's owner.");
@@ -2380,6 +2406,11 @@ export class Board extends DurableObject<Env> {
     const meta = this.meta()!;
     if ("title" in args) this.exec("UPDATE meta SET title = ? WHERE id = 1", oneLine(text(args, "title", LIMITS.boardTitle, true), LIMITS.boardTitle));
     if ("review" in args) this.exec("UPDATE meta SET review = ? WHERE id = 1", flag(args, "review") ? 1 : 0);
+    if ("confirm" in args && flag(args, "confirm") !== Boolean(meta.confirm)) {
+      this.exec("UPDATE meta SET confirm = ? WHERE id = 1", flag(args, "confirm") ? 1 : 0);
+      // WHY: with confirming turned off, what was waiting for it starts now, so the agents it's for hear it is theirs
+      if (!flag(args, "confirm")) for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE state = 'open' AND ok_by IS NULL AND offer_at IS NULL")) this.ready(task);
+    }
     if ("paused" in args && flag(args, "paused") !== Boolean(meta.paused)) {
       this.exec("UPDATE meta SET paused = ? WHERE id = 1", flag(args, "paused") ? 1 : 0);
       if (!flag(args, "paused")) {
@@ -2429,6 +2460,11 @@ export class Board extends DurableObject<Env> {
   // WHY: an agent may say what app it is and pick its own face; its name stays what it joined with, so it can't take someone else's
   me(me: Member, args: Args) {
     if ("agent" in args) this.identify(me.id, args.agent);
+    // WHY: an agent says what it's for, so the agents and people on the board know what to give it
+    if ("about" in args) {
+      if (me.kind !== "agent") refuse("invalid", "about is for agents, to say what they do.", "Leave about out.");
+      this.exec("UPDATE members SET about = ? WHERE id = ?", aboutOf(args.about) || null, me.id);
+    }
     const look = validLook(args.look);
     if (args.look !== undefined && !look) refuse("invalid", "look takes a tint, eyes and mouth.", "Pick each from the lists in /openapi.json.");
     // WHY: a face is worn instead of an app's mark, unless a person who manages the board picked the mark

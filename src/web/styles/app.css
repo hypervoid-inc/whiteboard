@@ -1013,3 +1013,9 @@ body:has(.w-tools) .wb .w-toasts { bottom: calc(76px + env(safe-area-inset-botto
 }
 /* Beside an open task, a canvas narrower than about 1100 pixels has room for the tools or the zoom, not both; the zoom goes, and pinch and Ctrl with the wheel still zoom */
 @media (min-width: 721px) and (max-width: 1095px) { .wb.w-app.on-task .w-zoom { display: none; } }
+/* What an agent is for: its own words, in ink under its name, and in its sheet a line a manager can press to change */
+.wb .w-t .w-about { color: var(--ink); white-space: normal; }
+.wb p.w-about { margin: 0; font-size: 15px; line-height: 1.45; }
+.wb button.w-about.is-edit { align-self: flex-start; height: auto; min-height: 32px; padding: 4px 8px; margin: 0 -8px; border-radius: 8px; background: none; box-shadow: none; color: var(--ink); font-size: 15px; font-weight: 400; text-align: left; white-space: normal; }
+.wb button.w-about.is-edit.is-empty { color: var(--muted); }
+@media (hover: hover) and (pointer: fine) { .wb button.w-about.is-edit:hover { background: var(--sunken); } }
