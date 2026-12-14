@@ -70,11 +70,12 @@ export async function mcp(request: Request, ctx: ExecutionContext, pathKey?: str
   // WHY: arguments sent as a string or a list would otherwise read as none, and a call with none can mean "the next ready task"
   if (params.arguments !== undefined && params.arguments !== null && !isRecord(params.arguments)) return rpc(id, { result: toolResult(refusal("invalid", `arguments takes an object, and yours is ${Array.isArray(params.arguments) ? "a list" : `a ${typeof params.arguments}`}.`, 'Send arguments as a JSON object, like { "id": "tsk_4fk9m" }, not as a string of JSON.')) });
   const args = isRecord(params.arguments) ? params.arguments : {};
-  if (name === "wb_task_read" && typeof args.file === "string") {
+  if (name === "wb_task_read" && typeof args.file === "string" && args.file) {
     const got = await runTool(request, ctx, token, name, args, LIMITS.waitMost);
     if (!isStoredFile(got)) return answer(got);
     if (got.type.startsWith("image/")) return rpc(id, { result: { content: [{ type: "image", data: base64(got.data), mimeType: got.type }], isError: false } });
-    if (got.type === "application/pdf") return rpc(id, { result: toolResult({ name: got.name, type: got.type, size: got.size, now: `Fetch it over HTTP with your key: GET ${new URL(request.url).origin}/api/v1/tasks/${String(args.id)}/files/${args.file}` }) });
+    // WHY: a chat app has no way to fetch over HTTP, so a PDF comes inside the answer as an embedded file, with its address for any client that can
+    if (got.type === "application/pdf") return rpc(id, { result: { content: [{ type: "resource", resource: { uri: `${origin}/api/v1/tasks/${String(args.id)}/files/${args.file}`, mimeType: got.type, blob: base64(got.data) } }], isError: false } });
     return rpc(id, { result: { content: [{ type: "text", text: new TextDecoder().decode(got.data) }], isError: false } });
   }
   if (name !== "wb_task_wait") return answer(await runTool(request, ctx, token, name, args, LIMITS.waitMost));

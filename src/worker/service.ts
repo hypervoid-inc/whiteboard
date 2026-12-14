@@ -1,7 +1,7 @@
-import { BODY_BYTES, BODY_MB, KEY_PREFIX, KEY_SHAPE, LIMITS, PERSON_SHAPE, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type ListField, type TaskDetail, type TaskRow } from "../shared/contract.ts";
+import { BODY_BYTES, BODY_MB, KEY_PREFIX, KEY_SHAPE, LIMITS, PERSON_SHAPE, STATUS, boardOf, isRefusal, type BoardView, type Refusal, type ListField, type TaskDetail } from "../shared/contract.ts";
 import { appOfUserAgent } from "../shared/agents.ts";
 import { redacted } from "../shared/analytics.ts";
-import { agentBoard, agentFind, agentRead } from "./agent-view.ts";
+import { agentBoard, agentFind, agentRead, type Found } from "./agent-view.ts";
 import { boardId } from "./ids.ts";
 import { Refused, count, isRecord, oneLine, refusal, secretsIn, type Args } from "./input.ts";
 import { changed, crashed, report, toolCalled, type Said } from "./analytics.ts";
@@ -49,7 +49,7 @@ const network = (ip: string | null) => (!ip ? "local" : ip.includes(":") ? ip.sp
 export function shaped(token: string, op: string, result: unknown): unknown {
   if (!isAgent(token) || isRefusal(result)) return result;
   if (op === "view") return agentBoard(result as BoardView);
-  if (op === "find") return agentFind(result as { tasks: TaskRow[]; next_page?: string; lists: Record<string, string>; cursor: number; waiting?: number });
+  if (op === "find") return agentFind(result as Found);
   if (op === "read") return agentRead(result as TaskDetail & { lists: Record<string, string>; waiting?: number; fields?: ListField[] });
   return result;
 }
@@ -172,7 +172,7 @@ async function runToolNow(request: Request, ctx: ExecutionContext, token: string
     if (name === "wb_feedback") return feedback(request, ctx, token, args);
     if (!token) return keyless(request);
     if (name === "wb_task_wait") return await wait(ctx, token, args, waitMost, stop);
-    if (name === "wb_task_read" && typeof args.file === "string") return await call(ctx, token, "file", args);
+    if (name === "wb_task_read" && typeof args.file === "string" && args.file) return await call(ctx, token, "file", args);
     const op = OPS[name];
     if (!op) return refusal("invalid", `There's no tool called ${name}.`, "Read the guide at /skill.md.");
     return shaped(token, op, await call(ctx, token, op, args));

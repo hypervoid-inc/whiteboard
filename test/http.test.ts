@@ -537,3 +537,26 @@ describe("secrets where they don't belong", () => {
     expect(refused.headers.get("WWW-Authenticate")).toContain("resource_metadata");
   });
 });
+
+describe("what a chat app can read", () => {
+  it("names the lists an agent can see, with their fields, and who is on the board, on find's first page", async () => {
+    const { key, person } = await agentBoard();
+    const site = await http("/api/v1/lists", { token: person, json: { name: "Site" } });
+    await http(`/api/v1/lists/${site.body.id}`, { method: "PATCH", token: person, json: { fields: [{ name: "Owner", type: "text", required: true }] } });
+    const payroll = await http("/api/v1/lists", { token: person, json: { name: "Payroll" } });
+    await http(`/api/v1/lists/${payroll.body.id}`, { method: "PATCH", token: person, json: { private: true } });
+    const found = said(await rpc("tools/call", { name: "wb_tasks_find", arguments: { mine: true } }, key));
+    expect(found.lists).toEqual(expect.arrayContaining([expect.objectContaining({ name: "Site", fields: [expect.objectContaining({ name: "Owner" })] })]));
+    expect(JSON.stringify(found.lists)).not.toContain("Payroll");
+    expect(found.members).toEqual(expect.arrayContaining([{ name: "Builder", kind: "agent" }, { name: "Ines", kind: "person" }]));
+  });
+
+  it("hands a chat app a PDF inside the answer", async () => {
+    const { key, person } = await agentBoard();
+    const task = await http("/api/v1/tasks", { token: person, json: { title: "Read the spec" } });
+    const pdf = btoa("%PDF-1.7\n");
+    const posted = await http(`/api/v1/tasks/${task.body.id}/reply`, { token: person, json: { text: "The spec", files: [{ name: "spec.pdf", base64: pdf }] } });
+    const read = await rpc("tools/call", { name: "wb_task_read", arguments: { id: task.body.id, file: posted.body.files[0].id } }, key);
+    expect(read.content[0]).toMatchObject({ type: "resource", resource: { mimeType: "application/pdf", blob: pdf } });
+  });
+});

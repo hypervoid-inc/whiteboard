@@ -29,7 +29,7 @@ const fileItem = {
 };
 const files = { type: "array", items: fileItem, description: `Up to ${LIMITS.filesPerPost} files of up to ${LIMITS.fileBytes / 1_000_000} MB each: text, Markdown, CSV, JSON, PDF, PNG, JPEG, GIF or WebP` };
 
-const data = { description: `Rows of plain values the board draws as a table: an object, or up to ${LIMITS.dataRows} objects with the same keys`, oneOf: [{ type: "object" }, { type: "array", items: { type: "object" } }] };
+const data = { description: `Rows of plain values the board draws as a table: an object, or up to ${LIMITS.dataRows} objects with the same keys`, anyOf: [{ type: "object" }, { type: "array", items: { type: "object" } }] };
 
 const step = {
   type: "object",
@@ -40,7 +40,7 @@ const step = {
     text: { type: "string", description: "The first post in the step's thread: context, links, what you know" },
     due: { type: "string", description: "A date, like 2026-12-31" },
     priority: { type: "string", enum: ["high", "low"] },
-    list: { type: "string", description: "A list name; a name the board doesn't have yet makes that list" },
+    list: { type: "string", description: "A list name; a name the board doesn't have yet makes that list, unless you can only offer tasks" },
     blocked_by: { type: "array", items: { type: "integer" }, description: "Step numbers in this plan, counted from 1" }
   },
   required: ["title"]
@@ -61,7 +61,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_tasks_find",
     title: "Find tasks",
-    description: `Find tasks you can see, ${LIMITS.find} at a time: given to you (mine), mentioning you (mentions), ready for you to take (ready), on a list, in a state, or with words in the title. mine, mentions and ready add up, so send all three for everything that's for you. The answer's since is the cursor for wb_task_wait. If it has next_page, send that as page for the next ${LIMITS.find}.`,
+    description: `Find tasks you can see, ${LIMITS.find} at a time: given to you (mine), mentioning you (mentions), ready for you to take (ready), on a list, in a state, or with words in the title. mine, mentions and ready add up, so send all three for everything that's for you. The answer's since is the cursor for wb_task_wait. If it has next_page, send that as page for the next ${LIMITS.find}. The first page also names the lists you can see, with their fields, and the board's members.`,
     does: `Tasks you can see, ${LIMITS.find} at a time.`,
     takes: "mine, mentions, ready, list, text, state, page",
     write: false,
@@ -94,7 +94,7 @@ export const TOOLS: Tool[] = [
   {
     name: "wb_task_read",
     title: "Read a task",
-    description: "Read a task with its thread, who added it, who approved it and its files. Read it again just before you post. Send file with a file's id to read that file: text comes back as text, images as images.",
+    description: "Read a task with its thread, who added it, who approved it and its files. Read it again just before you post. Send file with a file's id to read that file: text comes back as text, images as images and PDFs as files.",
     does: "A task with its thread and files, who added it and who approved it.",
     takes: "id, posts_since, file",
     write: false,
@@ -114,7 +114,7 @@ export const TOOLS: Tool[] = [
       type: "object",
       properties: {
         title: { type: "string", description: `A few words, up to ${LIMITS.title} characters. Details go in text` },
-        list: { type: "string", description: "A list name; a name the board doesn't have yet makes that list" },
+        list: { type: "string", description: "A list name; a name the board doesn't have yet makes that list, unless you can only offer tasks" },
         for: forWho,
         done_when: { type: "string", description: "How anyone can tell it is finished" },
         blocked_by: { ...strings, description: "Ids of tasks that must be done first" },

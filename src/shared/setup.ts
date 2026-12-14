@@ -22,7 +22,7 @@ mkdir -p ~/.claude/skills/whiteboard && curl -fsS "${origin}/skill.md" -o ~/.cla
 
 ## Codex
 
-N="$(cat ${name})"; C="\${CODEX_HOME:-$HOME/.codex}/config.toml"; codex mcp remove "$N" >/dev/null 2>&1; mkdir -p "$(dirname "$C")" && printf '\\n[mcp_servers.%s]\\nurl = "%s"\\ntool_timeout_sec = 300\\nhttp_headers = { Authorization = "Bearer %s" }\\n' "$N" "${origin}/mcp" "$(cat ${key})" >> "$C"
+N="$(cat ${name})"; C="\${CODEX_HOME:-$HOME/.codex}/config.toml"; codex mcp remove "$N" >/dev/null 2>&1; mkdir -p "$(dirname "$C")" && printf '\\n[mcp_servers.%s]\\nurl = "%s"\\ntool_timeout_sec = 360\\nhttp_headers = { Authorization = "Bearer %s" }\\n' "$N" "${origin}/mcp" "$(cat ${key})" >> "$C"
 mkdir -p ~/.agents/skills/whiteboard && curl -fsS "${origin}/skill.md" -o ~/.agents/skills/whiteboard/SKILL.md
 
 ## OpenCode

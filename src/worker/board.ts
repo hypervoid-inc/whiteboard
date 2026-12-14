@@ -621,13 +621,13 @@ export class Board extends DurableObject<Env> {
       // WHY: a fresh session has read the words in its brief, so its first post isn't refused for them; a resumed one reads the thread first, since more may have been said
       if (!resumed && first && words) this.touch(this.memberOf(runMember), task, first.seq);
       const asker = this.who(task.owner ?? task.added_by);
-      return { task: { ...task, epoch: task.epoch + (resumed ? 0 : 1) }, asker: asker.name, words };
+      return { task: { ...task, epoch: task.epoch + (resumed ? 0 : 1) }, asker: asker.name, words, resumed };
     });
     if (isRefusal(started)) return;
     const member = this.one<MemberDb>("SELECT * FROM members WHERE id = ?", runMember)!;
     const cloud = JSON.parse(member.cloud!) as CloudDb;
     const service = SERVICES[cloud.service];
-    const brief = cloudBrief({ origin: cloud.origin, board: meta.board, id: started.task.id, title: started.task.title, asker: started.asker, ...(started.task.done_when ? { doneWhen: started.task.done_when } : {}), ...(started.words ? { words: started.words } : {}), token, secret: cloud.service === "devin", lease: started.task.epoch });
+    const brief = cloudBrief({ origin: cloud.origin, board: meta.board, id: started.task.id, title: started.task.title, asker: started.asker, resumed: started.resumed, ...(started.task.done_when ? { doneWhen: started.task.done_when } : {}), ...(started.words ? { words: started.words } : {}), token, secret: cloud.service === "devin", lease: started.task.epoch });
     try {
       const key = cloud.sealed ? await unseal(this.env.WB_SECRET, `cloud:${member.id}`, cloud.sealed) : undefined;
       const made = await service.start({ ...cloud, ...(key ? { key } : {}) }, brief, { id: started.task.id, title: started.task.title }, token);
@@ -1193,7 +1193,16 @@ export class Board extends DurableObject<Env> {
       return states.length ? states.includes(row.state) : !isClosed(row.state);
     });
     const page = rows.slice(0, LIMITS.find);
-    return { tasks: page, ...(rows.length > page.length ? { next_page: String(page.at(-1)!.n) } : {}), lists: this.names(me, page), cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}) };
+    // WHY: an agent in a chat app can't call the board's HTTP view, so the first page also names the lists it can see, with their fields, and who is on the board
+    const overview = args.page
+      ? {}
+      : {
+          seen: this.all<ListDb>("SELECT * FROM lists ORDER BY pos")
+            .filter((row) => atLevel(this.level(me, row.id), "view") && (me.kind === "person" || !me.lists || me.lists.includes(row.id)))
+            .map((row) => ({ name: row.name, ...(row.fields ? { fields: JSON.parse(row.fields) as ListField[] } : {}) })),
+          members: this.all<{ name: string; kind: Kind }>("SELECT name, kind FROM members WHERE status = 'active' ORDER BY kind DESC, created_at")
+        };
+    return { tasks: page, ...(rows.length > page.length ? { next_page: String(page.at(-1)!.n) } : {}), lists: this.names(me, page), cursor: this.cursor(), ...(me.kind === "agent" ? { waiting: this.pending(me) } : {}), ...overview };
   }
 
   read(me: Member, args: Args): TaskDetail & { lists: Record<string, string>; waiting?: number; fields?: ListField[] } {
@@ -1373,6 +1382,8 @@ export class Board extends DurableObject<Env> {
     const lists = this.all<ListDb>("SELECT * FROM lists ORDER BY pos");
     const found = lists.find((row) => row.id === name) ?? lists.find((row) => row.name.toLowerCase() === name.toLowerCase());
     if (found) return found;
+    // WHY: an agent kept to offering adds one task at a time for a person to take on, so it doesn't get to reshape the board with new lists
+    if (me.role === "view") refuse("not_allowed", `This board has no list called ${quote(name)}, and you can only offer tasks.`, `Use one of: ${lists.filter((row) => !row.private_).map((row) => row.name).join(", ")}.`);
     if (lists.length >= LIMITS.lists) refuse("full", `This board has ${LIMITS.lists} lists, the most it holds.`, `Use one of: ${lists.filter((row) => !row.private_).map((row) => row.name).join(", ")}.`);
     const made: ListDb = { id: shortId(), name: oneLine(name, LIMITS.listName), tint: TINTS[lists.length % TINTS.length]!, pos: (lists.at(-1)?.pos ?? 0) + 1, review: 0, private_: 0, fields: null };
     this.exec("INSERT INTO lists (id, name, tint, pos) VALUES (?, ?, ?, ?)", made.id, made.name, made.tint, made.pos);
