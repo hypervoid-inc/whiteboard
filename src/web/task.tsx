@@ -827,7 +827,7 @@ export function TaskPane({ view, detail, id, act, close, open, ask, fetcher }: {
           )}
           {need === "stuck" && (
             <div>
-              <strong>{row.plan ? "A step failed" : `${row.stuckOn ?? "A task it waits on"} failed, so this can't start`}</strong>
+              <strong>{row.plan ? "A step failed" : `${row.stuckOn ?? "A task it waits on"} didn't finish, so this can't start`}</strong>
               <br />
               <span className="w-meta">{row.plan ? "Reopen the step above, or stop the plan." : "Let it start without that task, give it to someone, or stop it."}</span>
             </div>

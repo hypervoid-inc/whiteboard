@@ -43,7 +43,8 @@ export function text(args: Args, key: string, most: number, required = false): s
     return undefined;
   }
   if (typeof value !== "string") refuse("invalid", `${key} takes text.`, `Send ${key} as a string.`);
-  const clean = value.replace(/\r\n/g, "\n").trim();
+  // WHY: control characters other than a newline or a tab are never meant, and text made only of them would be stored empty
+  const clean = value.replace(/\r\n/g, "\n").replace(/(?![\n\t])\p{Cc}/gu, "").trim();
   if (!clean) {
     if (required) refuse("invalid", `${key} is empty.`, `Send ${key}, up to ${most} characters.`);
     return undefined;

@@ -133,7 +133,7 @@ const RUN_OPS = new Set(["read", "reply", "settle", "ask", "file", "ping", "hell
 type ListDb = { id: string; name: string; tint: Tint; pos: number; review: number; private_: number; fields: string | null };
 type TaskDb = { id: string; n: number; title: string; list: string; state: Stored; for_: string | null; holder: string | null; epoch: number; lease_until: number | null; parent: string | null; done_when: string | null; due: string | null; priority: Priority | null; added_by: string; ok_by: string | null; need: "review" | "answer" | "stuck" | null; ask: string | null; asked_by: string | null; asked_at: number | null; result: string | null; checked: string | null; version: number; result_by: string | null; result_at: number | null; why: string | null; approved_by: string | null; approved_version: number | null; approved_at: number | null; note: string | null; summary: string | null; created_at: number; updated_at: number; closed_at: number | null; nudged_at: number | null; show: string | null; next_step: string | null; chain: string | null; check_: number; fixes: string | null; offer_at: number | null; owner: string | null; private_: number; fields: string | null; place: string | null };
 type PostDb = { seq: number; task: string; by: string | null; kind: PostKind; text: string; mentions: string | null; ref: string | null; at: number; data: string | null };
-type AskDb = { question: string; choices: string[]; multi?: true; fields?: AskField[]; recommend?: string; board?: true };
+type AskDb = { question: string; choices: string[]; multi?: true; fields?: AskField[]; recommend?: string; board?: true; why?: string };
 
 // WHY: a note's place on the canvas is a frame's name and a spot inside it, in whole pixels, small enough that nothing can be parked out of reach
 function placeOf(given: unknown): string | null {
@@ -405,8 +405,11 @@ export class Board extends DurableObject<Env> {
         if (!same) refuse("not_allowed", "The agent this code reconnects was removed.", "Ask your person for a new message from Connect an agent on the board.");
         this.exec("UPDATE members SET token_hash = ?, host = COALESCE(?, host), seen_at = ? WHERE id = ?", keyHash, oneLine(host, 40) || null, now, same.id);
         this.exec("UPDATE invites SET used_by = ? WHERE id = ?", same.id, invite.id);
+        // WHY: the old key is gone, so what it set up goes too: its waits and a wake-up it subscribed itself
+        this.exec("UPDATE members SET hook_url = NULL, hook_secret = NULL, hook_sub = NULL, hook_until = NULL WHERE id = ? AND hook_sub IS NOT NULL", same.id);
+        for (const socket of this.ctx.getWebSockets(same.id)) shut(socket, "new key");
         this.identify(same.id, agent);
-        this.event("allowed", null, same.id, `You're back on ${quote(meta.title)} as ${same.name}, with your lists and tasks. Find your work with wb_tasks_find { "mine": true } and { "ready": true }.`);
+        this.event("allowed", null, same.id, `You're back on ${quote(meta.title)} as ${same.name}, with your lists and tasks. Find your work with wb_tasks_find { "mine": true, "mentions": true, "ready": true }.`);
         this.#changed = true;
         return { key, board: meta.title };
       }
@@ -652,6 +655,7 @@ export class Board extends DurableObject<Env> {
     this.exec("UPDATE tasks SET state = 'open', holder = NULL, for_ = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, runTask);
     this.line(runTask, `${member.name} couldn't finish this (${why}), so it's back in Up next`);
     this.ready({ ...task, state: "open", holder: null, for_: null });
+    this.parent(task.parent);
   }
 
   // WHY: a vendor that reports how its session went is asked 5 minutes after the start, then every 10, and what it says settles the task when the agent itself didn't
@@ -713,7 +717,7 @@ export class Board extends DurableObject<Env> {
 
   private nextAlarm(meta: Meta, now: number): number {
     const deletion = meta.opened_at ? meta.active_at + LIMITS.idleDays * DAY : meta.created_at + LIMITS.unopenedDays * DAY;
-    const quiet = this.one<{ at: number | null }>("SELECT MIN(updated_at) AS at FROM tasks t WHERE state = 'working' AND (nudged_at IS NULL OR nudged_at < updated_at) AND EXISTS (SELECT 1 FROM members m WHERE m.id = t.holder AND m.kind = 'agent')")?.at;
+    const quiet = this.one<{ at: number | null }>("SELECT MIN(updated_at) AS at FROM tasks t WHERE state = 'working' AND next_step IS NULL AND (nudged_at IS NULL OR nudged_at < updated_at) AND EXISTS (SELECT 1 FROM members m WHERE m.id = t.holder AND m.kind = 'agent')")?.at;
     const check = this.one<{ at: number | null }>("SELECT MIN(next_at) AS at FROM runs WHERE ended_at IS NULL")?.at;
     // WHY: a lapsed hold goes back to Up next on time even on a board nobody is calling, and a routine skipped while its agent was busy is looked at once the agent is quiet
     const lapse = this.one<{ at: number | null }>("SELECT MIN(lease_until) AS at FROM tasks WHERE state = 'working' AND lease_until IS NOT NULL")?.at;
@@ -724,7 +728,7 @@ export class Board extends DurableObject<Env> {
   // WHY: an agent that holds a task and goes quiet for 2 hours is asked how it's going, once, in the task and on its wait, so a stuck task shows before anyone has to look
   private mind(now: number) {
     this.run(() => {
-      for (const task of this.all<TaskDb>("SELECT t.* FROM tasks t WHERE state = 'working' AND updated_at < ? AND (nudged_at IS NULL OR nudged_at < updated_at) AND EXISTS (SELECT 1 FROM members m WHERE m.id = t.holder AND m.kind = 'agent' AND m.status = 'active')", now - QUIET_MS)) {
+      for (const task of this.all<TaskDb>("SELECT t.* FROM tasks t WHERE state = 'working' AND next_step IS NULL AND updated_at < ? AND (nudged_at IS NULL OR nudged_at < updated_at) AND EXISTS (SELECT 1 FROM members m WHERE m.id = t.holder AND m.kind = 'agent' AND m.status = 'active')", now - QUIET_MS)) {
         const holder = this.who(task.holder);
         this.exec("UPDATE tasks SET nudged_at = ? WHERE id = ?", now, task.id);
         this.line(task.id, `How is this going, ${holder.name}? It's been quiet for 2 hours`, null, "line", [holder.id]);
@@ -867,6 +871,7 @@ export class Board extends DurableObject<Env> {
       this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
       this.line(task.id, `${this.who(task.holder).name} stopped responding, so this is back in Up next`);
       this.ready({ ...task, state: "open", holder: null });
+      this.parent(task.parent);
     }
   }
 
@@ -1029,7 +1034,8 @@ export class Board extends DurableObject<Env> {
     for (const dep of this.all<{ task: string; on_: string }>("SELECT d.task, d.on_ FROM deps d JOIN tasks t ON t.id = d.on_ WHERE t.state != 'done'")) open.set(dep.task, [...(open.get(dep.task) ?? []), dep.on_]);
     const plans = new Map(this.all<{ parent: string; total: number; done: number }>("SELECT parent, COUNT(*) AS total, SUM(state = 'done') AS done FROM tasks WHERE parent IS NOT NULL GROUP BY parent").map((plan) => [plan.parent, { done: plan.done, total: plan.total }]));
     const settled = new Set(this.all<TaskDb>("SELECT * FROM tasks WHERE id IN (SELECT DISTINCT parent FROM tasks WHERE parent IS NOT NULL)").filter((plan) => this.okd(plan)).map((plan) => plan.id));
-    const failed = new Set(this.all<{ id: string }>("SELECT id FROM tasks WHERE state = 'failed'").map((row) => row.id));
+    // WHY: a task waiting on one that failed or was stopped will never start on its own, so a person is asked
+    const failed = new Set(this.all<{ id: string }>("SELECT id FROM tasks WHERE state IN ('failed', 'stopped')").map((row) => row.id));
     return tasks.map((task) => {
       const blockedBy = [...(open.get(task.id) ?? []), ...(task.parent ? (open.get(task.parent) ?? []) : [])];
       return { ...this.shape(me, task, blockedBy, plans.get(task.id), !task.parent || settled.has(task.parent), blockedBy.find((id) => failed.has(id))), ...(task.note ? { note: task.note } : {}) };
@@ -1259,8 +1265,10 @@ export class Board extends DurableObject<Env> {
     if (this.kids(task.id)) refuse("not_allowed", "That task is a plan. Its steps are the work.", "Read it with wb_task_read and take one of its steps.");
     this.can(me, task, "do", "take tasks");
     if (task.holder === me.id && task.state === "working") {
-      if (me.kind === "agent") this.exec("UPDATE tasks SET lease_until = ? WHERE id = ?", now + LEASE, task.id);
-      return this.lease(me, { ...task, lease_until: now + LEASE });
+      // WHY: taking a task you already hold renews it, and never cuts short a longer hold, like the day a waiting task keeps
+      const until = Math.max(task.lease_until ?? 0, now + LEASE);
+      if (me.kind === "agent") this.exec("UPDATE tasks SET lease_until = ? WHERE id = ?", until, task.id);
+      return this.lease(me, { ...task, lease_until: until });
     }
     if (task.state === "working") refuse("taken", `${this.who(task.holder).name} holds it${task.lease_until ? ` until ${new Date(task.lease_until).toISOString()}` : ""}.`, `Take another, or mention ${this.who(task.holder).name} in it.`);
     if (task.state === "needs-person") refuse("not_allowed", "It's waiting on a person.", "Take another.");
@@ -1279,7 +1287,8 @@ export class Board extends DurableObject<Env> {
       this.event("decided", task, task.added_by, `${me.name} took on your offer ${task.id} ${quote(task.title)}.`);
     }
     const lease = me.kind === "agent" ? now + LEASE : null;
-    this.exec("UPDATE tasks SET state = 'working', holder = ?, epoch = epoch + 1, lease_until = ?, updated_at = ? WHERE id = ?", me.id, lease, now, task.id);
+    // WHY: what the last holder was waiting for is theirs, not the new holder's
+    this.exec("UPDATE tasks SET state = 'working', holder = ?, epoch = epoch + 1, lease_until = ?, next_step = NULL, updated_at = ? WHERE id = ?", me.id, lease, now, task.id);
     if (me.kind === "agent") this.#mind = true;
     const seq = this.line(task.id, `${me.name} started working on this`);
     this.exec("INSERT INTO seen (member, task, post) VALUES (?, ?, ?) ON CONFLICT(member, task) DO UPDATE SET post = excluded.post", me.id, task.id, seq);
@@ -1317,6 +1326,8 @@ export class Board extends DurableObject<Env> {
     if (me.kind === "agent" && me.lists && !me.lists.includes(list.id)) refuse("not_allowed", `You don't work on ${list.name}.`, `Add it to one of your lists: ${me.lists.map((id) => this.list(id).name).join(", ")}.`);
     if (!atLevel(this.level(me, list.id), me.role === "view" ? "view" : "do")) refuse("not_allowed", `You can't add tasks to ${list.name}.`, "Ask someone who manages that list to share it with you.");
     const blockedBy = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
+    // WHY: a plan is done when its steps are, so a step that waits on its own plan would wait forever
+    if (under && blockedBy.includes(under.id)) refuse("cycle", `A step of ${under.id} can't wait on ${under.id} itself.`, "Leave the plan out of blocked_by.");
     const offer = me.role === "view";
     if (offer) {
       if (plan.length || under) refuse("not_allowed", "You can offer one task at a time.", "Offer it without steps; a person takes it on or not.");
@@ -1426,6 +1437,8 @@ export class Board extends DurableObject<Env> {
         this.exec("UPDATE tasks SET for_ = ?, holder = CASE WHEN holder = ? THEN NULL ELSE holder END, state = CASE WHEN holder = ? AND state = 'working' THEN 'open' ELSE state END, updated_at = ? WHERE id = ?", owner.id, id, id, now, task.id);
         this.line(task.id, `${gone.name} left the board, so ${owner.name} is looking after this now`);
       }
+      // WHY: the tasks a departing person answered for answer to the board's first manager, so their approvals, pushes and private tasks don't land on nobody
+      this.exec("UPDATE tasks SET owner = ? WHERE owner = ? AND closed_at IS NULL", owner.id, id);
     }
     this.exec("UPDATE members SET status = 'removed', token_hash = NULL WHERE id = ?", id);
     this.exec("DELETE FROM grants WHERE member = ?", id);
@@ -1433,6 +1446,7 @@ export class Board extends DurableObject<Env> {
     for (const task of this.all<TaskDb>("SELECT * FROM tasks WHERE holder = ? AND closed_at IS NULL", id)) {
       this.exec("UPDATE tasks SET state = CASE WHEN state = 'working' THEN 'open' ELSE state END, holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", now, task.id);
       if (task.state === "working") this.ready({ ...task, state: "open", holder: null });
+      this.parent(task.parent);
     }
     this.exec("UPDATE tasks SET for_ = NULL WHERE for_ = ? AND closed_at IS NULL", id);
     // WHY: the screen hears it was removed before its connection closes, since a close isn't always passed on by everything between the board and the browser
@@ -1458,7 +1472,7 @@ export class Board extends DurableObject<Env> {
   reply(me: Member, args: Args) {
     const task = this.task(me, args.id);
     const hasFiles = Array.isArray(args.files) && args.files.length > 0;
-    const words = text(args, "text", LIMITS.post, !hasFiles) ?? "";
+    const words = text(args, "text", LIMITS.post, !hasFiles && args.data === undefined) ?? "";
     const ref = text(args, "ref", 100);
     const before = ref ? this.one<{ seq: number }>("SELECT seq FROM posts WHERE task = ? AND by = ? AND ref = ?", task.id, me.id, ref) : undefined;
     if (before) return { ok: true, id: `pst_${before.seq}`, again: true };
@@ -1577,7 +1591,7 @@ export class Board extends DurableObject<Env> {
       const why = text(args, "why", LIMITS.post, true)!;
       if (task.check_ && this.fix(task, me, why)) return { ok: true, now: "The check failed, so the work it checks goes back to be fixed, and this check runs again after" };
       this.exec("UPDATE tasks SET state = 'failed', why = ?, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", why, now, now, task.id);
-      this.line(task.id, why, me.id, "result", [], null, dataOf(args.data));
+      this.attach(me, task, this.line(task.id, why, me.id, "result", [], null, dataOf(args.data)), args.files);
       this.closed({ ...task, state: "failed" });
       return { ok: true, now: "Closed as failed" };
     }
@@ -1591,8 +1605,9 @@ export class Board extends DurableObject<Env> {
     if (args.fields !== undefined) this.exec("UPDATE tasks SET fields = ? WHERE id = ?", this.values(task.list, args.fields, task.fields), task.id);
     const review = how === "review" || (me.kind === "agent" && (Boolean(meta.review) || Boolean(list.review))) || (me.kind === "person" && Boolean(list.review) && me.role !== "manage");
     this.exec("UPDATE tasks SET state = ?, need = ?, result = ?, checked = ?, summary = ?, version = version + ?, result_by = ?, result_at = ?, why = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", review ? "needs-person" : "done", review ? "review" : null, result ?? task.result, checked ?? null, summary ?? null, result ? 1 : 0, me.id, now, now, review ? null : now, task.id);
-    const attached = result || data ? this.attach(me, task, this.line(task.id, result ? (checked ? `${result}\n\nChecked: ${checked}` : result) : `${me.name} posted the result`, me.id, "result", [], null, data), args.files) : [];
-    if (!result && !data) this.line(task.id, `${me.name} completed this`);
+    const sent = Array.isArray(args.files) && args.files.length > 0;
+    const attached = result || data || sent ? this.attach(me, task, this.line(task.id, result ? (checked ? `${result}\n\nChecked: ${checked}` : result) : `${me.name} posted the result`, me.id, "result", [], null, data), args.files) : [];
+    if (!result && !data && !sent) this.line(task.id, `${me.name} completed this`);
     this.exec("UPDATE tasks SET show = ? WHERE id = ?", this.showOf(args.show, attached) ?? task.show, task.id);
     if (review) {
       this.notice(this.answerable(task), task, `${me.name} finished ${task.title}`, summary ?? headline(result ?? "Ready for your review"), [{ action: "approve", title: "Approve", answer: "approve", extra: { version: task.version + (result ? 1 : 0) } }]);
@@ -1617,14 +1632,19 @@ export class Board extends DurableObject<Env> {
     const now = Date.now();
     const rounds = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM deps d JOIN tasks t ON t.id = d.on_ WHERE d.task = ? AND t.fixes IS NOT NULL", check.id)!.n;
     const wrong = this.one<TaskDb>("SELECT t.* FROM deps d JOIN tasks t ON t.id = d.on_ WHERE d.task = ? AND t.fixes IS NULL AND t.state = 'done' ORDER BY t.closed_at DESC LIMIT 1", check.id);
-    this.line(check.id, why, me.id, "result");
+    // WHY: the failure is the checker's report; when a person picks Fix it again, their answer is already in the thread
+    if (!force) this.line(check.id, why, me.id, "result");
     if ((rounds >= LIMITS.fixRounds && !force) || !wrong) {
-      const ask: AskDb = { question: `${check.title} ${rounds ? `still fails after ${rounds} ${rounds === 1 ? "fix" : "fixes"}` : "failed"}: ${headline(why)}. What now?`, choices: ["Fix it again", "Accept it as it is", "Stop it"], board: true };
-      this.exec("UPDATE tasks SET state = 'needs-person', need = 'answer', ask = ?, asked_by = ?, asked_at = ?, lease_until = NULL, updated_at = ? WHERE id = ?", JSON.stringify(ask), me.id, now, now, check.id);
+      // WHY: with nothing done to send back, fixing again isn't a choice; the failure is kept so a later fix carries it
+      const ask: AskDb = { question: `${check.title} ${rounds ? `still fails after ${rounds} ${rounds === 1 ? "fix" : "fixes"}` : "failed"}: ${headline(why)}. What now?`, choices: wrong ? ["Fix it again", "Accept it as it is", "Stop it"] : ["Accept it as it is", "Stop it"], board: true, why };
+      this.exec("UPDATE tasks SET state = 'needs-person', need = 'answer', ask = ?, asked_by = ?, asked_at = ?, holder = NULL, lease_until = NULL, updated_at = ? WHERE id = ?", JSON.stringify(ask), me.id, now, now, check.id);
+      this.notice(this.answerable(check), check, `${check.title} needs you`, ask.question);
+      this.parent(check.parent);
       return true;
     }
-    const worker = wrong.result_by ?? wrong.holder;
-    const fixId = this.insert(me, { title: `Fix ${wrong.title}`, ...(worker ? { for: worker } : {}) }, check.list, check.parent);
+    // WHY: the fix goes to whoever did the work if they're still on the board, and its title is cut to fit
+    const worker = [wrong.result_by, wrong.holder].find((one) => one && this.one("SELECT 1 AS x FROM members WHERE id = ? AND status = 'active'", one));
+    const fixId = this.insert(me, { title: cut(`Fix ${wrong.title}`, LIMITS.title), ...(worker ? { for: worker } : {}) }, check.list, check.parent);
     this.exec("UPDATE tasks SET fixes = ?, ok_by = COALESCE(ok_by, ?) WHERE id = ?", wrong.id, wrong.ok_by ?? check.ok_by, fixId);
     this.line(fixId, why, me.id, "post");
     this.exec("INSERT OR IGNORE INTO deps (task, on_) VALUES (?, ?)", check.id, fixId);
@@ -1637,10 +1657,10 @@ export class Board extends DurableObject<Env> {
     return task.owner ?? this.one<{ id: string }>("SELECT id FROM members WHERE kind = 'person' AND role = 'manage' AND status = 'active' ORDER BY created_at")?.id ?? null;
   }
 
+  // WHY: the person who reviews is the one the task answers to, as the board asks them
   private reviewer(task: TaskDb): string {
-    const adder = this.who(task.added_by);
-    if (adder.kind === "person") return adder.name;
-    return this.one<{ name: string }>("SELECT name FROM members WHERE kind = 'person' AND status = 'active' AND role = 'manage' ORDER BY created_at")?.name ?? "a person";
+    const id = this.answerable(task);
+    return id ? this.who(id).name : "a person";
   }
 
   private closed(task: TaskDb) {
@@ -1736,7 +1756,7 @@ export class Board extends DurableObject<Env> {
         } else if (pick.startsWith("stop")) {
           this.exec("UPDATE tasks SET state = 'stopped', holder = NULL, lease_until = NULL, updated_at = ?, closed_at = ? WHERE id = ?", now, now, task.id);
           this.parent(task.parent);
-        } else this.fix({ ...task, state: "working" }, me, said, true);
+        } else this.fix({ ...task, state: "working" }, me, asked.why ?? said, true);
       } else {
         this.line(task.id, said, me.id, "answer", [], null, values ? JSON.stringify(values) : null);
         resume("answered", `${me.name} answered your question on ${task.id} ${quote(task.title)}. It's yours again with lease ${task.epoch}: read the answer, then carry on.`);
@@ -1777,13 +1797,18 @@ export class Board extends DurableObject<Env> {
       else this.parent(task.parent);
     } else if (answer === "reopen") {
       if (!isClosed(task.state)) refuse("invalid", "It isn't closed.", "Nothing to reopen.");
-      for (const one of kids ? this.all<TaskDb>("SELECT * FROM tasks WHERE parent = ?", task.id) : [task]) {
-        this.exec("UPDATE tasks SET state = 'open', holder = NULL, need = NULL, ask = NULL, lease_until = NULL, approved_by = NULL, approved_version = NULL, approved_at = NULL, updated_at = ?, closed_at = NULL WHERE id = ?", now, one.id);
+      // WHY: reopening a plan brings back the steps that didn't finish and keeps the ones that did, approvals and all; a plan whose steps were all done reopens every one
+      const theirs = kids ? this.all<TaskDb>("SELECT * FROM tasks WHERE parent = ?", task.id) : [];
+      const again = !kids ? [task] : theirs.every((one) => one.state === "done") ? theirs : theirs.filter((one) => one.state !== "done");
+      for (const one of again) {
+        this.exec("UPDATE tasks SET state = 'open', holder = NULL, need = NULL, ask = NULL, why = NULL, lease_until = NULL, approved_by = NULL, approved_version = NULL, approved_at = NULL, updated_at = ?, closed_at = NULL WHERE id = ?", now, one.id);
         this.line(one.id, `${me.name} reopened this task`);
         this.ready({ ...one, state: "open", holder: null });
       }
-      if (kids) this.exec("UPDATE tasks SET state = 'open', closed_at = NULL, updated_at = ? WHERE id = ?", now, task.id);
-      else this.parent(task.parent);
+      if (kids) {
+        this.exec("UPDATE tasks SET why = NULL, updated_at = ? WHERE id = ?", now, task.id);
+        this.parent(task.id);
+      } else this.parent(task.parent);
     } else if (answer === "done") {
       if (isClosed(task.state) || kids) refuse("invalid", kids ? "A plan is done when its steps are." : `It's already ${task.state}.`, "Open the task again.");
       // WHY: work waiting for review is finished only by approving it, so every approval names the person and the version they saw
@@ -1818,6 +1843,7 @@ export class Board extends DurableObject<Env> {
         if (field.required) refuse("invalid", `${field.name} is required.`, "Fill it in, then answer again.");
         continue;
       }
+      if (field.type === "text" && typeof value !== "string") refuse("invalid", `${field.name} takes text.`, "Fill it in as text.");
       if (field.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) refuse("invalid", `${field.name} takes a number.`, "Fill it in as a number.");
       if (field.type === "yes" && typeof value !== "boolean") refuse("invalid", `${field.name} takes yes or no.`, "Pick one.");
       if (field.type === "date" && (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value))) refuse("invalid", `${field.name} takes a date like 2026-12-31.`, "Pick a date.");
@@ -1895,6 +1921,10 @@ export class Board extends DurableObject<Env> {
     const given = Array.isArray(args.plan) ? args.plan : [];
     if (!given.length || given.length > LIMITS.plan) refuse("invalid", `Send the new plan's steps, 1 to ${LIMITS.plan} of them.`, "Send plan with every step that should be in it now.");
     for (const old of this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ? AND state = 'open' AND holder IS NULL", plan.id)) this.remove(me, { id: old.id });
+    // WHY: a re-sent plan counts toward the board's limits like a new one
+    const open = this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE closed_at IS NULL")!.n;
+    if (open + given.length > LIMITS.openTasks) refuse("full", `This board holds ${LIMITS.openTasks} open tasks and has ${open}.`, "Settle something first.");
+    if (this.one<{ n: number }>("SELECT COUNT(*) AS n FROM tasks")!.n + given.length > LIMITS.tasks) refuse("full", `This board holds ${LIMITS.tasks} tasks, counting closed ones.`, "Ask a person to remove old ones.");
     if (typeof args.title === "string" && args.title.trim()) this.exec("UPDATE tasks SET title = ? WHERE id = ?", oneLine(args.title, LIMITS.title), plan.id);
     const made = this.steps(me, given, this.list(plan.list), plan.id);
     this.line(plan.id, `${me.name} updated the plan`);
@@ -1935,8 +1965,9 @@ export class Board extends DurableObject<Env> {
       this.exec("UPDATE tasks SET for_ = ? WHERE id = ?", who?.id ?? null, task.id);
       if (who && who.id !== task.for_) this.line(task.id, `${me.name} assigned this to ${who.name}`);
       // WHY: giving a task someone holds takes it out of their hands, so the old holder's lease ends and the new one starts from Up next
-      if (who && task.state === "working" && task.holder && task.holder !== who.id) {
-        this.exec("UPDATE tasks SET state = 'open', holder = NULL, lease_until = NULL WHERE id = ?", task.id);
+      if (who && (task.state === "working" || task.state === "needs-person") && task.holder && task.holder !== who.id) {
+        // WHY: a task waiting on a person keeps waiting, but the answer goes to whoever it's given to now
+        this.exec("UPDATE tasks SET state = CASE WHEN state = 'working' THEN 'open' ELSE state END, holder = NULL, lease_until = NULL WHERE id = ?", task.id);
         if (task.holder !== me.id) this.event("stopped", task, task.holder, `${me.name} gave ${task.id} ${quote(task.title)} to ${who.name}. Stop work on it.`);
         this.parent(task.parent);
       }
@@ -1960,13 +1991,14 @@ export class Board extends DurableObject<Env> {
     }
     if ("blocked_by" in args) {
       const on = strings(args, "blocked_by", LIMITS.blockedBy).map((id) => this.task(me, id).id);
-      for (const one of on) if (one === task.id || this.reaches(one, task.id)) refuse("cycle", `${task.id} and ${one} would wait on each other.`, "Drop one of them.");
+      for (const one of on) if (one === task.id || this.reaches(one, task.id) || one === task.parent || this.one("SELECT 1 AS x FROM tasks WHERE id = ? AND parent = ?", one, task.id)) refuse("cycle", `${task.id} and ${one} would wait on each other.`, "Drop one of them.");
       this.exec("DELETE FROM deps WHERE task = ?", task.id);
       for (const one of on) this.exec("INSERT INTO deps (task, on_) VALUES (?, ?)", task.id, one);
     }
     this.exec("UPDATE tasks SET updated_at = ? WHERE id = ?", now, task.id);
     this.#changed = true;
-    this.ready(this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", task.id)!);
+    // WHY: only who it's for, where it lives or what it waits on can make a task ready for someone, so a new title or date wakes nobody; a plan's steps follow what it waits on
+    if ("blocked_by" in args || "for" in args || "list" in args) for (const one of this.all<TaskDb>("SELECT * FROM tasks WHERE id = ? OR parent = ?", task.id, task.id)) this.ready(one);
     return { ok: true };
   }
 
@@ -1983,6 +2015,8 @@ export class Board extends DurableObject<Env> {
     if (me.kind === "person" && task.offer_at && !this.decides(me, task)) refuse("not_allowed", `Only ${task.owner ? this.who(task.owner).name : "whoever added it"}, or someone who manages ${this.list(task.list).name}, turns down an offer.`, "Ask them on the board.");
     if (me.kind === "person" && !task.offer_at) this.can(me, task, "do", "remove tasks");
     const ids = [task.id, ...this.all<{ id: string }>("SELECT id FROM tasks WHERE parent = ?", task.id).map((row) => row.id)];
+    // WHY: what waited on a removed task may now be free to start, as when a blocker is done
+    const freed = [...new Set(ids.flatMap((id) => this.all<{ task: string }>("SELECT task FROM deps WHERE on_ = ?", id).map((row) => row.task)))];
     for (const id of ids) {
       const one = this.one<TaskDb>("SELECT * FROM tasks WHERE id = ?", id)!;
       if (one.holder && one.holder !== me.id && one.state === "working") this.event("stopped", one, one.holder, `${me.name} removed ${one.id} ${quote(one.title)}. Stop work on it.`);
@@ -1990,6 +2024,7 @@ export class Board extends DurableObject<Env> {
       this.exec("DELETE FROM deps WHERE on_ = ?", id);
       this.exec("DELETE FROM tasks WHERE id = ?", id);
     }
+    for (const dep of freed) for (const waiting of this.all<TaskDb>("SELECT * FROM tasks WHERE id = ? OR parent = ?", dep, dep)) this.ready(waiting);
     this.parent(task.parent);
     this.#changed = true;
     return { ok: true };
@@ -2020,7 +2055,11 @@ export class Board extends DurableObject<Env> {
       const fields = fieldsOf(args.fields);
       this.exec("UPDATE lists SET fields = ? WHERE id = ?", fields.length ? JSON.stringify(fields) : null, list.id);
     }
-    if ("name" in args) this.exec("UPDATE lists SET name = ? WHERE id = ?", oneLine(text(args, "name", LIMITS.listName, true), LIMITS.listName), list.id);
+    if ("name" in args) {
+      const name = oneLine(text(args, "name", LIMITS.listName, true), LIMITS.listName);
+      if (this.all<ListDb>("SELECT * FROM lists").some((row) => row.id !== list.id && row.name.toLowerCase() === name.toLowerCase())) refuse("invalid", `There's already a list called ${quote(name)}.`, "Pick another name.");
+      this.exec("UPDATE lists SET name = ? WHERE id = ?", name, list.id);
+    }
     if (TINTS.includes(args.tint as Tint)) this.exec("UPDATE lists SET tint = ? WHERE id = ?", args.tint, list.id);
     if ("review" in args) this.exec("UPDATE lists SET review = ? WHERE id = ?", flag(args, "review") ? 1 : 0, list.id);
     this.#changed = true;
@@ -2060,12 +2099,13 @@ export class Board extends DurableObject<Env> {
     const place: Where = args.where === "chat" || args.where === "server" ? args.where : "terminal";
     const lists = this.scope(args);
     const now = Date.now();
-    this.room("agent");
     this.exec("DELETE FROM invites WHERE kind = 'agent' AND (used_by IS NOT NULL OR expires_at < ?)", now);
     // WHY: reconnecting an agent from a new machine or app keeps its name, its lists and its tasks: the code is tied to it, and using it replaces its key
     const again = typeof args.again === "string" ? this.one<MemberDb>("SELECT * FROM members WHERE id = ? AND kind = 'agent' AND status = 'active'", args.again) : undefined;
     if (args.again !== undefined && !again) refuse("not_found", "No agent here has that id.", "Open Share again.");
     if (again && me.role !== "manage") refuse("not_allowed", "Only someone who manages this board reconnects an agent.", "Ask the board's owner.");
+    // WHY: reconnecting keeps the agent it had, so it fits on a board that's full
+    if (!again) this.room("agent");
     if (place !== "chat" || again) {
       this.exec("INSERT INTO invites (id, hash, kind, lists, place, expires_at, created_by, created_at, member) VALUES (?, ?, 'agent', ?, ?, ?, ?, ?, ?)", shortId(), spare.joinHash, again ? again.lists : lists, again ? again.place : place, now + LIMITS.joinMinutes * MINUTE, me.id, now, again?.id ?? null);
       return { code: spare.join, minutes: LIMITS.joinMinutes };
@@ -2143,7 +2183,7 @@ export class Board extends DurableObject<Env> {
     const name = plain(args.name, LIMITS.name);
     this.exec("UPDATE members SET status = 'active', name = ?, sponsor = ? WHERE id = ?", name && name !== member.name ? this.unique(name) : member.name, me.id, member.id);
     this.inherit(member.id, me);
-    this.event("allowed", null, member.id, `${me.name} allowed you on ${quote(this.meta()!.title)}. Find your work with wb_tasks_find { "mine": true } and { "ready": true }.`);
+    this.event("allowed", null, member.id, `${me.name} allowed you on ${quote(this.meta()!.title)}. Find your work with wb_tasks_find { "mine": true, "mentions": true, "ready": true }.`);
     this.#changed = true;
     return { ok: true };
   }
@@ -2303,7 +2343,8 @@ export class Board extends DurableObject<Env> {
     if ("agent" in args) this.identify(me.id, args.agent);
     const look = validLook(args.look);
     if (args.look !== undefined && !look) refuse("invalid", "look takes a tint, eyes and mouth.", "Pick each from the lists in /openapi.json.");
-    if (look) this.exec("UPDATE members SET look = ? WHERE id = ?", JSON.stringify(look), me.id);
+    // WHY: a face is worn instead of an app's mark, unless a person who manages the board picked the mark
+    if (look) this.exec("UPDATE members SET look = ?, mark = CASE WHEN kind = 'agent' AND (mark IS NULL OR mark NOT LIKE 'set:%') THEN 'off' ELSE mark END WHERE id = ?", JSON.stringify(look), me.id);
     this.#changed = true;
     return { ok: true };
   }

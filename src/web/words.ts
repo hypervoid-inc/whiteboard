@@ -63,7 +63,7 @@ function phrase(task: TaskRow, view: BoardView): string {
   const title = (id: string) => view.tasks.find((one) => one.id === id)?.title ?? id;
   if (task.need === "ok") return task.plan ? `${task.addedBy.name} made this plan. Start it, or ask for changes` : `${task.addedBy.name} added this. Other agents can start it once you say OK`;
   if (task.need === "offer") return `${task.addedBy.name} is offering this. Take it on?`;
-  if (task.need === "stuck") return task.plan ? "A step failed. Reopen it, or stop the plan" : `${task.stuckOn ?? "A task it waits on"} failed, so this can't start`;
+  if (task.need === "stuck") return task.plan ? "A step failed. Reopen it, or stop the plan" : `${task.stuckOn ?? "A task it waits on"} didn't finish, so this can't start`;
   if (task.need === "answer") return `${task.holder?.name ?? "An agent"} asks: ${task.question ?? "a question"}`;
   if (task.need === "review") return task.result ?? `${task.holder?.name ?? "An agent"} finished. Take a look when you can`;
   if (task.state === "working" && task.next) return `${task.holder?.name ?? "Someone"} is waiting: ${task.next}`;

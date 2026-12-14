@@ -571,3 +571,45 @@ describe("where a note sits", () => {
     expect(await call(ines, "view")).not.toHaveProperty("frames");
   });
 });
+
+describe("how work keeps moving", () => {
+  it("keeps a waiting hold for its day when the agent takes the task again, and doesn't check in on it", async () => {
+    const { stub, call, ines, builder } = await board();
+    const task = await call(ines, "add", { title: "Ship the build" });
+    const taken = await call(builder, "take", { id: task.id });
+    await call(builder, "settle", { id: task.id, lease: taken.lease.epoch, state: "waiting", next: "The build finishes" });
+    expect((await call(builder, "take", { id: task.id })).lease.seconds_left).toBeGreaterThan(LIMITS.waitingHours * 3600 - 60);
+    vi.setSystemTime(Date.now() + 3 * 3_600_000);
+    await runDurableObjectAlarm(stub);
+    expect(JSON.stringify(await call(ines, "read", { id: task.id }))).not.toContain("How is this going");
+  });
+
+  it("asks a person when a task waits on one that was stopped, and frees it when that one is removed", async () => {
+    const { call, ines, agent } = await board();
+    const scout = await agent("Scout");
+    const first = await call(ines, "add", { title: "Draft the copy" });
+    const second = await call(ines, "add", { title: "Lay out the page", blocked_by: [first.id] });
+    await call(ines, "decide", { id: first.id, answer: "stop" });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    expect(view.tasks.find((task) => task.id === second.id)).toMatchObject({ need: "stuck" });
+    const third = await call(ines, "add", { title: "Write the alt text" });
+    const fourth = await call(ines, "add", { title: "Check the alt text", blocked_by: [third.id] });
+    const cursor = (await call(scout, "since", {})).since;
+    await call(ines, "remove", { id: third.id });
+    expect(JSON.stringify(await call(scout, "since", { since: cursor }))).toContain(fourth.id);
+  });
+
+  it("sends failed checked work back even when its title is as long as titles go", async () => {
+    const { call, ines, builder, agent } = await board();
+    const tester = await agent("Tester");
+    const work = await call(ines, "add", { title: "B".repeat(78) });
+    const check = await call(ines, "add", { title: "Check it", blocked_by: [work.id], check: true });
+    const built = await call(builder, "take", { id: work.id });
+    await call(builder, "settle", { id: work.id, lease: built.lease.epoch, state: "done", result: "Built", checked: "Looked" });
+    await call(ines, "decide", { id: work.id, answer: "approve", version: 1 });
+    const checking = await call(tester, "take", { id: check.id });
+    expect(await call(tester, "settle", { id: check.id, lease: checking.lease.epoch, state: "failed", why: "It breaks on phones" })).toMatchObject({ ok: true });
+    const view = (await call(ines, "view")) as unknown as BoardView;
+    expect(view.tasks.find((task) => task.title.startsWith("Fix B"))).toMatchObject({ for: { name: "Builder" } });
+  });
+});

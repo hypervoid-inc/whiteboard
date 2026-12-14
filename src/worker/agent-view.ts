@@ -21,7 +21,7 @@ export function agentTask(row: TaskRow, lists: Record<string, string>) {
     added_by: by(row.addedBy),
     ok_by: row.okBy?.name,
     needs_ok: row.need === "ok" ? true : undefined,
-    waits_for: row.need === "review" ? "a person's review" : row.need === "answer" ? "a person's answer" : row.need === "ok" ? (row.plan ? "a person's OK before other agents can take its steps" : "a person's OK before other agents can take it") : row.need === "offer" ? "a person to take it on" : row.need === "stuck" ? (row.plan ? "a person, since a step failed" : `a person, since it waits on ${row.stuckOn ?? "a task"}, which failed`) : undefined,
+    waits_for: row.need === "review" ? "a person's review" : row.need === "answer" ? "a person's answer" : row.need === "ok" ? (row.plan ? "a person's OK before other agents can take its steps" : "a person's OK before other agents can take it") : row.need === "offer" ? "a person to take it on" : row.need === "stuck" ? (row.plan ? "a person, since a step failed" : `a person, since it waits on ${row.stuckOn ?? "a task"}, which didn't finish`) : undefined,
     waiting_on: row.next,
     show: row.show ? ("url" in row.show ? row.show.url : row.show.file.name) : undefined,
     check: row.check,
